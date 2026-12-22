@@ -169,7 +169,13 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator TrimmingPreservesPackedGaussianProfile() => CheckTrimming(true);
 
-        private static IEnumerator CheckTrimming(bool packed)
+        [UnityTest]
+        public IEnumerator BackdropCropOnlyAffectsDenseShell() => CheckTrimming(false, true);
+
+        [UnityTest]
+        public IEnumerator PackedBackdropCropOnlyAffectsDenseShell() => CheckTrimming(true, true);
+
+        private static IEnumerator CheckTrimming(bool packed, bool backdrop = false)
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
                 !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
@@ -182,7 +188,8 @@ namespace SplatXR.Tests
             const int size = 128;
             var target = new RenderTexture(size, size, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
             var pixels = new Texture2D(size, size, TextureFormat.RGBAFloat, false, true);
-            var input = new TextAsset(Header + "0,0,2,0.25,1,0,0,0.0625,0,0,0.0625,0,0.0625\n");
+            var opacity = backdrop ? "1" : "0.25";
+            var input = new TextAsset(Header + $"0,0,2,{opacity},1,0,0,0.0625,0,0,0.0625,0,0.0625\n");
             var source = new Material(Shader.Find("SplatXR/SplatShader"));
             var originalCamera = Camera.main;
             if (originalCamera) originalCamera.enabled = false;
@@ -193,6 +200,13 @@ namespace SplatXR.Tests
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.fieldOfView = 60;
             var scene = new GameObject("Trim test scene");
+            if (backdrop)
+            {
+                // A local radius of 2 must still match after a material scale
+                // and translation. Both world and camera distances differ.
+                source.SetFloat("_ScaleFactor", 2f);
+                camera.transform.position = scene.transform.position = Vector3.right * 10f;
+            }
             try
             {
                 scene.AddComponent<MeshRenderer>().sharedMaterial = source;
@@ -208,6 +222,7 @@ namespace SplatXR.Tests
                 {
                     renderer.questTrimEdges = trim;
                     source.SetFloat("_Transparency", alpha);
+                    if (backdrop) yield return null; // Allow an SRP frame even when center opacity is unchanged.
                     for (int i = 0; i < 30; ++i)
                     {
                         yield return null;
@@ -220,9 +235,40 @@ namespace SplatXR.Tests
                         }
                         finally { RenderTexture.active = old; }
                         sample = pixels.GetPixels();
-                        if (Mathf.Abs(sample[64 * size + 64].r - 0.25f * alpha) < 0.001f) yield break;
+                        float expected = backdrop ? alpha : 0.25f * alpha;
+                        if (Mathf.Abs(sample[64 * size + 64].r - expected) < (backdrop ? 0.003f : 0.001f)) yield break;
                     }
                     Assert.Fail("Unexpected center opacity.");
+                }
+
+                if (backdrop)
+                {
+                    Assert.AreEqual(0f, renderer.questBackdropStart);
+                    yield return Capture(true, 1f);
+                    var full = sample;
+                    renderer.questBackdropStart = 2f; // Equal to the splat's asset-space radius.
+                    yield return Capture(true, 1f);
+                    CollectionAssert.AreEqual(full, sample);
+                    renderer.questBackdropStart = 1f;
+                    yield return Capture(true, 1f);
+                    // The full red Gaussian extends 39 pixels from center. A 60% cap
+                    // retains its core but excludes samples 30 pixels off center.
+                    int core = 64 * size + 76, tail = 64 * size + 94;
+                    Assert.Greater(full[tail].r, 0.05f);
+                    Assert.AreEqual(0f, sample[tail].r);
+                    Assert.AreEqual(full[core].r, sample[core].r, 0.001f);
+                    yield return Capture(false, 1f);
+                    CollectionAssert.AreEqual(full, sample);
+                    // The cap widens to 80% at alpha 0.94, then disappears below 0.90.
+                    yield return Capture(true, 0.94f);
+                    Assert.AreEqual(full[tail].r * 0.94f, sample[tail].r, 0.001f);
+                    yield return Capture(true, 0.85f);
+                    Assert.AreEqual(full[tail].r * 0.85f, sample[tail].r, 0.001f);
+                    renderer.questBackdropStart = 0f;
+                    yield return Capture(true, 1f);
+                    CollectionAssert.AreEqual(full, sample);
+                    Assert.AreEqual(1, renderer.QuestSubmittedCount);
+                    yield break;
                 }
 
                 // Global transparency brings this otherwise opaque-enough splat below the trim threshold.

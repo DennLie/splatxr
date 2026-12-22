@@ -35,6 +35,8 @@ namespace SplatXR
         public bool questPacked;
         [Tooltip("Shrink the bounds of faint splats to reduce raster work. Contributions below 0.5/255 alpha can be lost and accumulate across layers.")]
         public bool questTrimEdges;
+        [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
+        public float questBackdropStart;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
         public QuestLodAsset questLod;
         [Min(0), Tooltip("Target instances per view with a baked hierarchy. Zero disables the limit.")]
@@ -292,7 +294,7 @@ namespace SplatXR
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode, questTrimEdges);
+                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode, questTrimEdges, questBackdropStart);
                 return true;
             }
             catch (System.Exception exception)

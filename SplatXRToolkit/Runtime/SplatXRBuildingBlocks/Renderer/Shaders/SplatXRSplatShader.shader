@@ -85,6 +85,7 @@ Shader "SplatXR/SplatShader"
 
             StructuredBuffer<SplatData> _SplatData;
             StructuredBuffer<uint> _SplatOrder;
+            float _SplatBackdropStartSq;
             float4x4 _SplatLocalToWorld;
             #endif
 
@@ -279,10 +280,16 @@ Shader "SplatXR/SplatShader"
                 float2 corner = v.vertex.xy;
             #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_TRIM)
                 // At a normalized axis distance r the alpha is a * exp(-4*r*r).
-                // Bound it at 0.5/255 per splat. Scale both coordinates after
+                // Ordinary trim bounds it at 0.5/255. Scale both coordinates after
                 // the axis cap so the retained Gaussian keeps its original shape.
                 float radiusSquared = 0.25 * log(510.0 * o.colorOpacity.a);
-                corner *= sqrt(saturate(radiusSquared + 1e-5));
+                // Optional dense shell in asset coordinates. Both eyes use the same
+                // cutoff, even while the viewer moves. Release the extra crop as
+                // opacity falls from 0.98 to 0.90 to accommodate material fades.
+                float cap = 1.0;
+                if (_SplatBackdropStartSq > 0 && dot(centerPos, centerPos) > _SplatBackdropStartSq)
+                    cap = 1.0 - 0.4 * saturate((o.colorOpacity.a - 0.90) * 12.5);
+                corner *= min(cap, sqrt(saturate(radiusSquared + 1e-5)));
                 o.vpositionScaled = sqrt8 * corner;
             #endif
                 float pixelToView = viewCenter.z / focal;

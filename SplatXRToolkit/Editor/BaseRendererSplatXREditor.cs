@@ -117,7 +117,7 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questTrimEdges", "questLod", "questSplatBudget", "questPixelBudget", "questTurnMode"
+            "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget", "questTurnMode"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -175,7 +175,14 @@ namespace SplatXR
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questTurnMode"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questFrustumPadding"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty("questTrimEdges"));
+            var trim = serializedObject.FindProperty("questTrimEdges");
+            EditorGUILayout.PropertyField(trim);
+            if (trim.boolValue || trim.hasMultipleDifferentValues)
+            {
+                EditorGUI.indentLevel++;
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questBackdropStart"));
+                EditorGUI.indentLevel--;
+            }
             DrawQuestLodSettings();
 
             var renderer = (BaseRendererSplatXR)target;
