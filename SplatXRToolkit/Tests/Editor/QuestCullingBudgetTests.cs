@@ -5,6 +5,64 @@ namespace SplatXR.Tests
 {
     public class QuestCullingBudgetTests
     {
+        [TestCase(8)]
+        [TestCase(9)]
+        [TestCase(10)]
+        [TestCase(11)]
+        [TestCase(66)]
+        public void TiedCellsRefineInIndexOrderAcrossPartialHeapLevels(int length)
+        {
+            var cells = new QuestLodCell[length];
+            for (int i = 0; i < length; ++i) cells[i] = new QuestLodCell(64 * i, 64, 21 * i);
+            var planner = new QuestLodPlanner(cells, 64 * length, new Vector4[length]);
+            // All priorities are zero. Three full cells and one 16-splat level fit.
+            planner.Begin(new QuestLodView { SplatBudget = length + 3 * 63 + 15 }, Matrix4x4.identity);
+            for (int i = length - 1; i >= 0; --i) planner.Consider(i, default, Matrix4x4.identity, true, false);
+            planner.Refine();
+            for (int i = 0; i < length; ++i)
+            {
+                Assert.IsTrue(planner.Range(i, out _, out int count, out _));
+                Assert.AreEqual(i < 3 ? 64 : i == 3 ? 16 : 1, count);
+            }
+        }
+
+        [Test]
+        public void ProxyOutsideOriginalCenterBoundsKeepsItsOwnSphereAndBothEyes()
+        {
+            var tree = new QuestLodTree(new int[256], new[] { new QuestLodCell(0, 256, 0) },
+                new QuestSplatData[84]);
+            var centers = new Vector3[340];
+            var radii = new float[centers.Length];
+            for (int i = 0; i < centers.Length; ++i) centers[i] = Vector3.right;
+            centers[257] = 3f * Vector3.left;
+            centers[258] = Vector3.left;
+            radii[258] = 1f; // Tangent to x = 0.
+            centers[259] = 0.75f * Vector3.left;
+            var selection = new QuestSplatSelection(centers, radii, tree, new Vector4[1]);
+            var a = new[] { new Plane(Vector3.right, 0f) };
+            var b = new[] { new Plane(Vector3.left, -2f) };
+            var inside = new[] { new Plane(Vector3.up, 0.25f) };
+
+            void Check(Plane[] left, Plane[] right, int expected, bool farVisible, bool all)
+            {
+                int count = selection.Select(Matrix4x4.identity, Vector3.zero, left, right, 0, false,
+                    default, default, Quaternion.identity, new QuestLodView { SplatBudget = 64 });
+                Assert.AreEqual(expected, count);
+                Assert.AreEqual(count, selection.ProxyCount);
+                bool Has(int id) => System.Array.IndexOf(selection.Order, id, 0, count) >= 0;
+                Assert.AreEqual(farVisible, Has(257));
+                Assert.IsTrue(Has(258));
+                Assert.AreEqual(all, Has(259));
+            }
+
+            Check(a, null, 62, false, false);
+            Check(a, b, 63, true, false);
+            Check(b, a, 63, true, false);
+            Check(a, inside, 64, true, true);
+            Check(inside, b, 64, true, true);
+            Check(a, null, 62, false, false);
+        }
+
         [Test]
         public void CellPlaneMasksFollowBothEyesAndAreResetOnEveryView()
         {

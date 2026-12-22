@@ -20,6 +20,9 @@ namespace SplatXR
         private struct BlockMasks
         {
             public int Left, Right;
+            // Tight center limits across all four levels. The conservative
+            // block used for rejection also includes the support radii.
+            public Vector3 Min, Max;
         }
         private readonly Frustum leftEye = new Frustum();
         private readonly Frustum rightEye = new Frustum();
@@ -52,12 +55,13 @@ namespace SplatXR
                 for (int i = 0; i < blocks.Length; ++i)
                 {
                     var cell = tree.Cells[i];
+                    blockMasks[i].Min = blockMasks[i].Max = centers[cell.Start];
                     var bounds = new Bounds(centers[cell.Start], Vector3.zero);
                     for (int j = cell.Start + 1; j < cell.Start + cell.Count; ++j)
                         bounds.Encapsulate(centers[j]);
                     centerBounds[i] = bounds;
-                    Extend(ref bounds, cell.Start, cell.Count);
-                    Extend(ref bounds, capacity + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3));
+                    Extend(ref bounds, cell.Start, cell.Count, i);
+                    Extend(ref bounds, capacity + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3), i);
                     blocks[i] = bounds;
                 }
                 return;
@@ -74,11 +78,17 @@ namespace SplatXR
             }
         }
 
-        private void Extend(ref Bounds bounds, int start, int count)
+        private void Extend(ref Bounds bounds, int start, int count, int cell = -1)
         {
             for (int i = start; i < start + count; ++i)
             {
                 var extent = Vector3.one * radii[i];
+                if (cell >= 0)
+                {
+                    ref BlockMasks range = ref blockMasks[cell];
+                    range.Min = Vector3.Min(range.Min, centers[i]);
+                    range.Max = Vector3.Max(range.Max, centers[i]);
+                }
                 bounds.Encapsulate(centers[i] - extent);
                 bounds.Encapsulate(centers[i] + extent);
             }
@@ -138,8 +148,11 @@ namespace SplatXR
                 bool clip = leftMask != 0 && rightMask != 0;
                 if (clip)
                 {
-                    if (leftMask > 0) leftEye.Prepare(leftMask);
-                    if (rightMask > 0) rightEye.Prepare(rightMask);
+                    // Skip the extra box test for tiny ranges. An eye containing
+                    // every center makes the whole range visible in the stereo union.
+                    var limits = size >= 16 ? blockMasks : null;
+                    if (leftMask > 0) clip = leftEye.Prepare(leftMask, limits, b);
+                    if (clip && rightMask > 0) clip = rightEye.Prepare(rightMask, limits, b);
                 }
 
                 int end = start + size;
@@ -243,11 +256,18 @@ namespace SplatXR
                 return mask;
             }
 
-            public void Prepare(int mask)
+            // A large radius can push the block through a plane even when
+            // every center, including all proxies, is on the visible side.
+            public bool Prepare(int mask, BlockMasks[] limits, int block)
             {
                 crossingCount = 0;
                 for (int i = 0; mask != 0; ++i, mask >>= 1)
-                    if ((mask & 1) != 0) crossing[crossingCount++] = planes[i];
+                {
+                    if ((mask & 1) == 0) continue;
+                    if (limits != null && planes[i].ContainsCenters(limits[block].Min, limits[block].Max)) continue;
+                    crossing[crossingCount++] = planes[i];
+                }
+                return crossingCount != 0;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -281,6 +301,13 @@ namespace SplatXR
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public float At(Vector3 center) =>
                 normal.x * center.x + normal.y * center.y + normal.z * center.z + distance;
+
+            // Evaluate the minimum corner with the very same plane equation
+            // used by Intersects. Radius can only expand the visible interval.
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool ContainsCenters(Vector3 low, Vector3 high) =>
+                At(new Vector3(normal.x >= 0 ? low.x : high.x, normal.y >= 0 ? low.y : high.y,
+                    normal.z >= 0 ? low.z : high.z)) >= 0f;
         }
     }
 }
