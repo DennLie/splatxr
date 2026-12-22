@@ -42,6 +42,9 @@ namespace SplatXR
         private QuestLodAsset loadedLod;
         private MeshRenderer meshRenderer;
         private bool questFailed;
+        // The TextAsset owns the binary payload. Reopen its slices only for
+        // synchronous work on the main thread, never inside a sorting task.
+        private int binaryCount;
         public bool QuestRendererActive => questRenderer != null;
         public int QuestSubmittedCount => questRenderer != null && meshRenderer != null &&
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? questRenderer.SubmittedCount : 0;
@@ -176,17 +179,42 @@ namespace SplatXR
         {
             ReleaseQuestRenderer();
             questFailed = false;
+            binaryCount = 0;
+            ClearMeshData();
             if (splatFilePath == null)
             {
-                this.positions = null;
                 if (mesh != null) mesh.Clear();
                 Debug.LogError("Assign a SplatXR CSV or binary asset in the inspector.");
                 return;
             }
 
+            if (useQuestRenderer && Application.IsPlaying(gameObject) &&
+                QuestSplatBinary.TryOpen(splatFilePath, out var view))
+            {
+                binaryCount = view.Count;
+                lastSortTime = float.NegativeInfinity;
+                return;
+            }
+            LoadMeshData();
+        }
+
+        private void ClearMeshData()
+        {
+            // Legacy workers finish against their own snapshots. Ignore their
+            // stale results and release large completed mesh and sorting arrays.
+            sortingTask = null;
+            meshArraysTask = null;
+            isSorting = isCreatingMeshArrays = false;
+            sortedPositions = positions = colors = covariances0_3 = covariances3_6 = null;
+            opacities = null;
+        }
+
+        private void LoadMeshData()
+        {
             if (!SplatCsvLoader.Load(splatFilePath, out positions, out colors, out opacities,
                 out covariances0_3, out covariances3_6) || positions.Length == 0)
             {
+                binaryCount = 0;
                 if (mesh != null) mesh.Clear();
                 return;
             }
@@ -217,7 +245,7 @@ namespace SplatXR
                 return false;
             }
             if (questFailed || !Application.IsPlaying(gameObject) ||
-                positions == null || positions.Length == 0 || meshRenderer == null ||
+                LoadedSplatCount == 0 || meshRenderer == null ||
                 isSorting || isCreatingMeshArrays)
                 return false;
 
@@ -237,11 +265,19 @@ namespace SplatXR
                         throw new System.NotSupportedException("Requires the SplatXR shader, GPU instancing and vertex buffers.");
 
                     loadedLod = questLod;
-                    var tree = questLod != null ? questLod.Read(splatFilePath, positions.Length) : null;
+                    var tree = questLod != null ? questLod.Read(splatFilePath, LoadedSplatCount) : null;
                     if (questLod != null && tree == null)
                         Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Using full detail.", this);
-                    questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
-                        covariances3_6, questPacked, tree);
+                    if (binaryCount > 0)
+                    {
+                        if (!QuestSplatBinary.TryOpen(splatFilePath, out var view) || view.Count != binaryCount)
+                            throw new System.InvalidOperationException("The binary splat asset changed. Reload the renderer.");
+                        questRenderer = new QuestSplatRenderer(source, view, questPacked, tree);
+                        ClearMeshData();
+                    }
+                    else
+                        questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
+                            covariances3_6, questPacked, tree);
                     // An existing edit-mode preview or legacy draw must not blend a second time.
                     mesh.Clear();
                     sortingTask = null;
@@ -273,6 +309,7 @@ namespace SplatXR
             }
             if (TryRenderQuest()) return;
             ReleaseQuestRenderer();
+            if (binaryCount > 0 && positions == null) LoadMeshData();
 
            #if UNITY_EDITOR
             double time = UnityEditor.EditorApplication.timeSinceStartup;
@@ -693,18 +730,19 @@ namespace SplatXR
             enableCropping = enabled;
         }
     
-        public int LoadedSplatCount => positions?.Length ?? 0;
+        public int LoadedSplatCount => positions?.Length ?? binaryCount;
 
         public int GetVisibleSplatCount()
         {
-            if (positions == null) return 0;
-        
-            if (!enableCropping) return positions.Length;
-        
+            int total = LoadedSplatCount;
+            if (!enableCropping || total == 0) return total;
+            QuestSplatBinary.View view = default;
+            if (positions == null && (!QuestSplatBinary.TryOpen(splatFilePath, out view) ||
+                view.Count != total)) return 0;
             int count = 0;
-            for (int i = 0; i < positions.Length; i++)
+            for (int i = 0; i < total; i++)
             {
-                Vector3 pos = positions[i];
+                Vector3 pos = positions == null ? view.GetPosition(i) : positions[i];
                 pos.x = -pos.x;
                 if (IsPositionWithinCropBounds(pos))
                     count++;

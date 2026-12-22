@@ -34,13 +34,25 @@ namespace SplatXR
     {
         public readonly int[] OriginalIds;
         public readonly QuestLodCell[] Cells;
-        public readonly QuestSplatData[] Proxies;
+        // Builder output is typed. At runtime borrow the asset's serialized bytes
+        // during upload instead of allocating a second copy of all proxy records.
+        private readonly QuestSplatData[] built;
+        private readonly byte[] serialized;
+        public ReadOnlySpan<QuestSplatData> Proxies => built != null
+            ? built.AsSpan() : MemoryMarshal.Cast<byte, QuestSplatData>(serialized.AsSpan());
 
         public QuestLodTree(int[] originalIds, QuestLodCell[] cells, QuestSplatData[] proxies)
         {
             OriginalIds = originalIds;
             Cells = cells;
-            Proxies = proxies;
+            built = proxies;
+        }
+
+        internal QuestLodTree(int[] originalIds, QuestLodCell[] cells, byte[] proxies)
+        {
+            OriginalIds = originalIds;
+            Cells = cells;
+            serialized = proxies;
         }
 
         public bool IsValid(int originalCount)
@@ -65,7 +77,7 @@ namespace SplatXR
         }
     }
 
-    // Store the permutation and proxy levels only. Keep the CSV as the source of
+    // Store the permutation and proxy levels only. Keep the splat asset as the source of
     // full detail and the fallback. Binary storage avoids millions of YAML fields.
     [PreferBinarySerialization]
     public sealed class QuestLodAsset : ScriptableObject
@@ -85,7 +97,7 @@ namespace SplatXR
             sourceHash = Hash128.Compute(source.GetData<byte>());
             ids = tree.OriginalIds;
             cells = MemoryMarshal.AsBytes(tree.Cells.AsSpan()).ToArray();
-            proxies = MemoryMarshal.AsBytes(tree.Proxies.AsSpan()).ToArray();
+            proxies = MemoryMarshal.AsBytes(tree.Proxies).ToArray();
         }
 
         internal QuestLodTree Read(TextAsset source, int count)
@@ -96,8 +108,7 @@ namespace SplatXR
                 return null;
 
             var tree = new QuestLodTree(ids,
-                MemoryMarshal.Cast<byte, QuestLodCell>(cells.AsSpan()).ToArray(),
-                MemoryMarshal.Cast<byte, QuestSplatData>(proxies.AsSpan()).ToArray());
+                MemoryMarshal.Cast<byte, QuestLodCell>(cells.AsSpan()).ToArray(), proxies);
             return tree.IsValid(count) ? tree : null;
         }
     }

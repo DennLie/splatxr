@@ -56,36 +56,78 @@ namespace SplatXR
             return new string(guid);
         }
 
+        // The TextAsset owns all five slices. Keep it loaded for the entire synchronous
+        // operation. A stack-only view cannot be stored on the renderer or in a Task.
+        internal readonly ref struct View
+        {
+            private readonly NativeArray<Vector3> positions, colors, covA, covB;
+            private readonly NativeArray<float> opacities;
+            public int Count { get; }
+
+            internal View(TextAsset file)
+            {
+                this = default;
+                if (file == null) return;
+                var bytes = file.GetData<byte>();
+                if (!ReadHeader(bytes, out int count)) return;
+                int offset = HeaderSize;
+                positions = Slice<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
+                colors = Slice<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
+                opacities = Slice<float>(bytes, ref offset, count, sizeof(float));
+                covA = Slice<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
+                covB = Slice<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
+                Count = count;
+            }
+
+            private static NativeArray<T> Slice<T>(NativeArray<byte> bytes, ref int offset, int count,
+                int stride) where T : struct
+            {
+                int length = count * stride;
+                var slice = bytes.GetSubArray(offset, length).Reinterpret<T>(sizeof(byte));
+                offset += length;
+                return slice;
+            }
+
+            // NativeArray's own bounds checks may be disabled in player builds.
+            public Vector3 GetPosition(int index)
+            {
+                if ((uint)index >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+                return positions[index];
+            }
+
+            public QuestSplatData this[int index] => new QuestSplatData(GetPosition(index),
+                colors[index], opacities[index], covA[index], covB[index]);
+
+            internal void CopyTo(out Vector3[] p, out Vector3[] rgb, out float[] alpha,
+                out Vector3[] a, out Vector3[] b)
+            {
+                p = positions.ToArray();
+                rgb = colors.ToArray();
+                alpha = opacities.ToArray();
+                a = covA.ToArray();
+                b = covB.ToArray();
+            }
+        }
+
+        public static bool TryOpen(TextAsset file, out View view)
+        {
+            view = new View(file);
+            return view.Count > 0;
+        }
+
         public static bool TryRead(TextAsset file, out Vector3[] positions, out Vector3[] colors,
             out float[] opacities, out Vector3[] covA, out Vector3[] covB)
         {
-            // GetData and its typed slices borrow the asset's storage. Only the
-            // five final arrays are copied, and no borrowed views leave this call.
-            var bytes = file.GetData<byte>();
-            if (!ReadHeader(bytes, out int count))
+            if (!TryOpen(file, out var view))
             {
                 positions = colors = covA = covB = null;
                 opacities = null;
-                Debug.LogWarning($"[SplatXR] Invalid Quest splat binary {file.name}. Rebuild it from the original CSV.", file);
+                if (file != null)
+                    Debug.LogWarning($"[SplatXR] Invalid Quest splat binary {file.name}. Rebuild it from the original CSV.", file);
                 return false;
             }
-
-            int offset = HeaderSize;
-            positions = Copy<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
-            colors = Copy<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
-            opacities = Copy<float>(bytes, ref offset, count, sizeof(float));
-            covA = Copy<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
-            covB = Copy<Vector3>(bytes, ref offset, count, 3 * sizeof(float));
+            view.CopyTo(out positions, out colors, out opacities, out covA, out covB);
             return true;
-        }
-
-        private static T[] Copy<T>(NativeArray<byte> bytes, ref int offset, int count, int stride) where T : struct
-        {
-            int length = count * stride;
-            var result = new T[count];
-            bytes.GetSubArray(offset, length).Reinterpret<T>(sizeof(byte)).CopyTo(result);
-            offset += length;
-            return result;
         }
 
         public static void Write(Stream destination, string sourceGuid, Vector3[] positions, Vector3[] colors,

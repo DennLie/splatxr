@@ -43,6 +43,7 @@ namespace SplatXR
         private static readonly int OrderId = Shader.PropertyToID("_SplatOrder");
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int ScaleId = Shader.PropertyToID("_ScaleFactor");
+        private static readonly ProfilerMarker PackMarker = new ProfilerMarker("SplatXR.Quest.PackAndUpload");
         private static readonly ProfilerMarker SelectMarker = new ProfilerMarker("SplatXR.Quest.SelectAndSort");
         private static readonly ProfilerMarker UploadMarker = new ProfilerMarker("SplatXR.Quest.UploadOrder");
         private static readonly ProfilerMarker DrawMarker = new ProfilerMarker("SplatXR.Quest.Submit");
@@ -76,50 +77,78 @@ namespace SplatXR
 
         public QuestSplatRenderer(Material source, Vector3[] positions, Vector3[] colors,
             float[] opacities, Vector3[] covA, Vector3[] covB, bool packed = false, QuestLodTree tree = null)
+            : this(source, default, positions, colors, opacities, covA, covB, packed, tree) { }
+
+        public QuestSplatRenderer(Material source, QuestSplatBinary.View view,
+            bool packed = false, QuestLodTree tree = null)
+            : this(source, view, null, null, null, null, null, packed, tree) { }
+
+        private QuestSplatRenderer(Material source, QuestSplatBinary.View view, Vector3[] positions,
+            Vector3[] colors, float[] opacities, Vector3[] covA, Vector3[] covB, bool packed, QuestLodTree tree)
         {
             Packed = packed;
             LodActive = tree != null;
-            int originalCount = positions.Length;
-            int count = checked(originalCount + (tree?.Proxies.Length ?? 0));
+            bool direct = view.Count > 0;
+            int originalCount = direct ? view.Count : positions?.Length ?? 0;
+            if (originalCount == 0) throw new ArgumentException("Expected a nonempty splat source.");
+            ReadOnlySpan<QuestSplatData> proxies = tree == null ? default : tree.Proxies;
+            int count = checked(originalCount + proxies.Length);
             int chunk = Math.Min(16384, count);
             var full = packed ? null : new QuestSplatData[chunk];
             var compact = packed ? new QuestPackedSplatData[chunk] : null;
             var centers = new Vector3[count];
             var radii = new float[count];
-            var area = tree == null ? null : new float[count];
+            var weights = tree == null ? null : new CellWeights(tree.Cells);
             var bounds = new Bounds();
+
+            void Store(int i, int j, in QuestSplatData record)
+            {
+                if (packed) compact[j] = new QuestPackedSplatData(record);
+                else full[j] = record;
+                centers[i] = record.CenterOpacity;
+                radii[i] = record.Radius * (packed ? 1.001f : 1f);
+                if (weights != null) weights.Add(QuestLodPlanner.Weight(record));
+                var box = new Bounds(centers[i], Vector3.one * (2 * radii[i]));
+                if (i == 0) bounds = box;
+                else bounds.Encapsulate(box);
+            }
+
             try
             {
                 data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, packed ? QuestPackedSplatData.Stride : 64);
-                // Stream fixed-size upload chunks. Store full-detail splats in the
-                // baked spatial order to keep selection and GPU reads contiguous.
-                for (int offset = 0; offset < count; offset += chunk)
+                // Choose the source once per chunk. OriginalIds indexes the source
+                // order, while proxies are already reflected and in spatial order.
+                using (PackMarker.Auto())
                 {
-                    int length = Math.Min(chunk, count - offset);
-                    for (int j = 0; j < length; ++j)
+                    for (int offset = 0; offset < count; offset += chunk)
                     {
-                        int i = offset + j;
-                        QuestSplatData record;
-                        if (i >= originalCount) record = tree.Proxies[i - originalCount];
+                        int length = Math.Min(chunk, count - offset);
+                        int originals = Math.Clamp(originalCount - offset, 0, length);
+                        if (direct)
+                        {
+                            for (int j = 0; j < originals; ++j)
+                            {
+                                int i = offset + j;
+                                Store(i, j, view[tree == null ? i : tree.OriginalIds[i]]);
+                            }
+                        }
                         else
                         {
-                            int id = tree == null ? i : tree.OriginalIds[i];
-                            record = new QuestSplatData(positions[id], colors[id], opacities[id], covA[id], covB[id]);
+                            for (int j = 0; j < originals; ++j)
+                            {
+                                int i = offset + j;
+                                int id = tree == null ? i : tree.OriginalIds[i];
+                                Store(i, j, new QuestSplatData(positions[id], colors[id], opacities[id], covA[id], covB[id]));
+                            }
                         }
-                        if (packed) compact[j] = new QuestPackedSplatData(record);
-                        else full[j] = record;
-                        centers[i] = record.CenterOpacity;
-                        radii[i] = record.Radius * (packed ? 1.001f : 1f);
-                        if (area != null) area[i] = QuestLodPlanner.Weight(record);
-                        var box = new Bounds(centers[i], Vector3.one * (2 * radii[i]));
-                        if (i == 0) bounds = box;
-                        else bounds.Encapsulate(box);
+                        for (int j = originals; j < length; ++j)
+                            Store(offset + j, j, proxies[offset + j - originalCount]);
+                        if (packed) data.SetData(compact, 0, offset, length);
+                        else data.SetData(full, 0, offset, length);
                     }
-                    if (packed) data.SetData(compact, 0, offset, length);
-                    else data.SetData(full, 0, offset, length);
                 }
                 localBounds = bounds;
-                selection = new QuestSplatSelection(centers, radii, tree, SumWeights(tree, area));
+                selection = new QuestSplatSelection(centers, radii, tree, weights?.Values);
                 for (int i = 0; i < orders.Length; ++i)
                     orders[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured, originalCount, sizeof(uint));
                 properties.SetBuffer(DataId, data);
@@ -136,23 +165,39 @@ namespace SplatXR
             }
         }
 
-        private static Vector4[] SumWeights(QuestLodTree tree, float[] area)
+        // The upload visits all original cells, then levels 1, 2 and 3 of
+        // each cell in turn. Accumulate without a float scratch array per splat.
+        internal sealed class CellWeights
         {
-            if (tree == null) return null;
-            var weights = new Vector4[tree.Cells.Length];
-            for (int i = 0; i < weights.Length; ++i)
+            private readonly QuestLodCell[] cells;
+            private int index, level, remaining;
+            private float sum;
+            internal readonly Vector4[] Values;
+
+            internal CellWeights(QuestLodCell[] cells)
             {
-                var cell = tree.Cells[i];
-                for (int level = 0; level < 4; ++level)
-                {
-                    int start = cell.Offset(level) + (level > 0 ? tree.OriginalIds.Length : 0);
-                    int end = start + cell.Size(level);
-                    float sum = 0;
-                    for (int j = start; j < end; ++j) sum += area[j];
-                    weights[i][level] = sum;
-                }
+                this.cells = cells;
+                Values = new Vector4[cells.Length];
+                remaining = cells[0].Count;
             }
-            return weights;
+
+            internal void Add(float weight)
+            {
+                sum += weight;
+                if (--remaining > 0) return;
+                Values[index][level] = sum;
+                sum = 0;
+                if (level == 0)
+                {
+                    if (++index == cells.Length) { index = 0; level = 1; }
+                }
+                else if (++level == 4)
+                {
+                    if (++index == cells.Length) return;
+                    level = 1;
+                }
+                remaining = cells[index].Size(level);
+            }
         }
 
         private struct View
@@ -310,8 +355,21 @@ namespace SplatXR
             // without blocking the main thread or writing to a replacement renderer.
             data?.Dispose();
             foreach (var order in orders) order?.Dispose();
-            if (quad != null) Object.Destroy(quad);
-            if (material != null) Object.Destroy(material);
+            DestroyOwned(quad);
+            DestroyOwned(material);
+        }
+
+        private static void DestroyOwned(Object owned)
+        {
+            if (owned == null) return;
+#if UNITY_EDITOR
+            if (!Application.isPlaying)
+            {
+                Object.DestroyImmediate(owned);
+                return;
+            }
+#endif
+            Object.Destroy(owned);
         }
     }
 }

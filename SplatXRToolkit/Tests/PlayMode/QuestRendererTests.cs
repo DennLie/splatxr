@@ -13,7 +13,35 @@ namespace SplatXR.Tests
         private const string Outside = "200,0,2,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
 
         [UnityTest]
-        public IEnumerator DrawsSelectedIdAndRestoresMeshAfterSwitch()
+        public IEnumerator DrawsSelectedIdAndRestoresMeshAfterSwitch() => CheckRenderer(false);
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator BinarySupportsCroppingAndLazyMeshFallback() => CheckRenderer(true);
+
+        private static TextAsset CreateBinary(string path)
+        {
+            using (var stream = new System.IO.FileStream(path, System.IO.FileMode.CreateNew))
+            using (var writer = new System.IO.BinaryWriter(stream))
+            {
+                writer.Write(System.Text.Encoding.ASCII.GetBytes("SXRQBIN\0"));
+                writer.Write(1);
+                writer.Write(2);
+                writer.Write(new byte[32]);
+                foreach (float value in new float[] {
+                    200, 0, 2, 0, 0, 2, // positions
+                    0, 1, 0, 1, 0, 0,   // colors
+                    1, 1,               // opacity
+                    0.01f, 0, 0, 0.01f, 0, 0,
+                    0.01f, 0, 0.01f, 0.01f, 0, 0.01f })
+                    writer.Write(value);
+            }
+            UnityEditor.AssetDatabase.ImportAsset(path, UnityEditor.ImportAssetOptions.ForceSynchronousImport);
+            return UnityEditor.AssetDatabase.LoadAssetAtPath<TextAsset>(path);
+        }
+#endif
+
+        private static IEnumerator CheckRenderer(bool binary)
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
                 !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
@@ -33,10 +61,16 @@ namespace SplatXR.Tests
             camera.targetTexture = target;
             var pixel = new Texture2D(1, 1, TextureFormat.RGBA32, false);
             var scene = new GameObject("Quest test scene");
-            var input = new TextAsset(Header + Outside + Red);
+            TextAsset input = null;
+            string path = $"Assets/SplatXR-{System.Guid.NewGuid():N}.bytes";
             var replacement = new TextAsset(Header + Red + Red);
             try
             {
+#if UNITY_EDITOR
+                if (binary) input = CreateBinary(path);
+#endif
+                if (!binary) input = new TextAsset(Header + Outside + Red);
+                Assert.IsNotNull(input);
                 scene.AddComponent<MeshRenderer>().sharedMaterial = source;
                 var renderer = scene.AddComponent<BaseRendererSplatXR>();
                 renderer.splatFilePath = input;
@@ -75,11 +109,21 @@ namespace SplatXR.Tests
                 renderer.SetCropBounds(Vector3.zero, Vector3.one);
                 renderer.SetCroppingEnabled(true);
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                Assert.AreEqual(0, renderer.GetVisibleSplatCount());
+                Assert.AreEqual(2, renderer.LoadedSplatCount);
                 yield return null;
                 if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
                 Assert.Less(ReadCenter(target, pixel).r, 0.1f);
 
                 renderer.SetCroppingEnabled(false);
+                if (binary)
+                {
+                    renderer.useQuestRenderer = false;
+                    yield return WaitFor(() => filter.sharedMesh.vertexCount == 8);
+                    renderer.useQuestRenderer = true;
+                    yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                    Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                }
                 renderer.splatFilePath = replacement;
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
                 camera.transform.rotation = Quaternion.Euler(0, 180, 0);
@@ -111,7 +155,10 @@ namespace SplatXR.Tests
                 Object.Destroy(target);
                 Object.Destroy(pixel);
                 Object.Destroy(source);
-                Object.Destroy(input);
+                if (!binary) Object.Destroy(input);
+#if UNITY_EDITOR
+                if (binary) UnityEditor.AssetDatabase.DeleteAsset(path);
+#endif
                 Object.Destroy(replacement);
             }
         }

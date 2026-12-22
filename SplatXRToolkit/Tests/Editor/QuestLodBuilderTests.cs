@@ -39,7 +39,7 @@ namespace SplatXR.Tests
             var tree = QuestLodBuilder.Build(input);
             var repeat = QuestLodBuilder.Build(input);
             CollectionAssert.AreEqual(tree.OriginalIds, repeat.OriginalIds);
-            CollectionAssert.AreEqual(tree.Proxies, repeat.Proxies);
+            CollectionAssert.AreEqual(tree.Proxies.ToArray(), repeat.Proxies.ToArray());
             Assert.AreEqual(1 - System.Math.Pow(0.9, 4), tree.Proxies[2].CenterOpacity.w, 1e-6);
             var coarse = tree.Proxies[tree.Cells[0].Offset(2)];
             Assert.AreEqual(10f / 11f, coarse.Color.x, 1e-6);

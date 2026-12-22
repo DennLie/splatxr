@@ -106,6 +106,8 @@ With the original CSV assigned, click **Bake Quest Binary** in the Inspector out
 
 Keep the original CSV and its Unity metadata in the project for physics conversion and **Rebuild Quest Binary**. After editing the CSV, rebuild the snapshot explicitly. Each bake preserves earlier files. Undo restores the previous assignment. To return to text input, assign the CSV and rebake any LoD. Check other references and `Resources` folders if both files are included in a player build.
 
+In Play Mode the Quest path packs GPU records directly from the snapshot. It also reads the LoD proxy records in place. The five managed input arrays are allocated only if the legacy mesh path needs them. For one million original splats this avoids a 52 MB copy of input attributes. The snapshot itself remains resident. Use the `SplatXR.Quest.PackAndUpload` profiler marker to inspect initialization.
+
 #### Spatial detail and memory options
 
 1. Select the Base Renderer with **Quest Renderer** enabled. Click **Bake Quest LoD** outside Play Mode. This creates a separate Unity asset beside the assigned CSV or binary snapshot, or in `Assets` for a package source. Keep the source assigned. Rebake after changing its contents. A mismatched asset falls back to original splats.
@@ -121,7 +123,7 @@ The bake groups nearby centers into cells, each with original splats and three c
 | Original data only | 72 MB | 40 MB |
 | With all three proxy levels | ~93 MB | ~50.5 MB |
 
-These are decimal MB for the buffers alone. CPU arrays, the CSV, baked asset, import scratch space and driver memory are additional. The entire dataset still loads at startup. The CSV parser scans spans without allocating per-field strings. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
+These are decimal MB for the buffers alone. CPU arrays, the source asset, baked LoD, import scratch space and driver memory are additional. The entire dataset still loads at startup. The CSV parser scans spans without allocating per-field strings. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
 
 #### Validation
 
