@@ -53,31 +53,85 @@ namespace SplatXR
                 blocks = new Bounds[tree.Cells.Length];
                 centerBounds = new Bounds[tree.Cells.Length];
                 blockMasks = new BlockMasks[tree.Cells.Length];
-                for (int i = 0; i < blocks.Length; ++i)
-                {
-                    var cell = tree.Cells[i];
-                    blockMasks[i].Min = blockMasks[i].Max = centers[cell.Start];
-                    var bounds = new Bounds(centers[cell.Start], Vector3.zero);
-                    for (int j = cell.Start + 1; j < cell.Start + cell.Count; ++j)
-                        bounds.Encapsulate(centers[j]);
-                    centerBounds[i] = bounds;
-                    Extend(ref bounds, cell.Start, cell.Count, i);
-                    Extend(ref bounds, originalCount + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3), i);
-                    blocks[i] = bounds;
-                }
-                return;
             }
-            EnsureCapacity(originalCount);
-            blocks = new Bounds[(centers.Length + BlockSize - 1) / BlockSize];
-            // Contiguous blocks preserve source IDs even for input without spatial ordering.
-            for (int b = 0; b < blocks.Length; ++b)
+            else
             {
-                int start = b * BlockSize;
-                int end = Math.Min(start + BlockSize, centers.Length);
-                var bounds = new Bounds(centers[start], Vector3.zero);
-                Extend(ref bounds, start, end - start);
-                blocks[b] = bounds;
+                EnsureCapacity(originalCount);
+                blocks = new Bounds[(centers.Length + BlockSize - 1) / BlockSize];
             }
+
+            if (blocks.Length == 0) return;
+            Vector3 low = centers[0], high = low;
+            for (int i = 0; i < blocks.Length; ++i)
+            {
+                // Without a hierarchy retain the contiguous blocks and source IDs.
+                int start = i * BlockSize;
+                var cell = tree != null ? tree.Cells[i] :
+                    new QuestLodCell(start, Math.Min(BlockSize, originalCount - start), 0);
+                Vector3 first = centers[cell.Start];
+                var x = new AxisBounds(first.x);
+                var y = new AxisBounds(first.y);
+                var z = new AxisBounds(first.z);
+                var originals = new Bounds(first, Vector3.zero);
+                for (int range = 0; range < (tree == null ? 1 : 2); ++range)
+                {
+                    int begin = range == 0 ? cell.Start : originalCount + cell.ProxyStart;
+                    int count = range == 0 ? cell.Count : cell.Size(1) + cell.Size(2) + cell.Size(3);
+                    for (int j = begin; j < begin + count; ++j)
+                    {
+                        Vector3 p = centers[j];
+                        float radius = radii[j];
+                        x.Include(p.x, radius);
+                        y.Include(p.y, radius);
+                        z.Include(p.z, radius);
+                        // Preserve the planner's floating-point order on the original centers.
+                        if (tree != null && range == 0 && j != begin) originals.Encapsulate(p);
+                    }
+                }
+                if (tree != null)
+                {
+                    centerBounds[i] = originals;
+                    blockMasks[i].Min = new Vector3(x.MinCenter, y.MinCenter, z.MinCenter);
+                    blockMasks[i].Max = new Vector3(x.MaxCenter, y.MaxCenter, z.MaxCenter);
+                }
+                var min = new Vector3(x.Min, y.Min, z.Min);
+                var max = new Vector3(x.Max, y.Max, z.Max);
+                blocks[i] = Support(min, max);
+                low = Vector3.Min(low, min);
+                high = Vector3.Max(high, max);
+            }
+            LocalBounds = Support(low, high);
+        }
+
+        internal Bounds LocalBounds { get; }
+
+        // Accumulate both intervals in one pass without building temporary boxes
+        // or repeatedly converting their extrema back to centers and extents.
+        private struct AxisBounds
+        {
+            public float Min, Max, MinCenter, MaxCenter;
+
+            public AxisBounds(float first) => Min = Max = MinCenter = MaxCenter = first;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Include(float point, float radius)
+            {
+                if (point < MinCenter) MinCenter = point;
+                if (point > MaxCenter) MaxCenter = point;
+                if (point - radius < Min) Min = point - radius;
+                if (point + radius > Max) Max = point + radius;
+            }
+        }
+
+        private static Bounds Support(Vector3 low, Vector3 high)
+        {
+            Vector3 middle = low * .5f + high * .5f;
+            Vector3 half = Vector3.Max(middle - low, high - middle);
+            // Cover rounding of center +/- radius and the conversion back to
+            // center and extents. Scale by endpoint magnitude even for a tiny
+            // support far from the origin. Do not feed this pad to the planner.
+            const float guard = 2f / (1 << 23);
+            return new Bounds { center = middle, extents = half + guard * Vector3.Max(-low, high) };
         }
 
         // Power-of-two growth keeps small pose changes from allocating every frame.
@@ -91,22 +145,6 @@ namespace SplatXR
             Order = new int[capacity];
             candidates = new int[capacity];
             keys = new ushort[capacity];
-        }
-
-        private void Extend(ref Bounds bounds, int start, int count, int cell = -1)
-        {
-            for (int i = start; i < start + count; ++i)
-            {
-                var extent = Vector3.one * radii[i];
-                if (cell >= 0)
-                {
-                    ref BlockMasks range = ref blockMasks[cell];
-                    range.Min = Vector3.Min(range.Min, centers[i]);
-                    range.Max = Vector3.Max(range.Max, centers[i]);
-                }
-                bounds.Encapsulate(centers[i] - extent);
-                bounds.Encapsulate(centers[i] + extent);
-            }
         }
 
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,

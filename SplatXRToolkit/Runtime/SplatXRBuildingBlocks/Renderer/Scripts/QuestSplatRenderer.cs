@@ -53,7 +53,6 @@ namespace SplatXR
         private readonly Plane[] left = new Plane[6], right = new Plane[6];
         private readonly GraphicsBuffer[] orders = new GraphicsBuffer[2];
         private readonly QuestSplatSelection selection;
-        private readonly Bounds localBounds;
         private GraphicsBuffer data;
         private Material material;
         private Mesh quad;
@@ -116,7 +115,6 @@ namespace SplatXR
             var centers = new Vector3[count];
             var radii = new float[count];
             var weights = tree == null ? null : new CellWeights(tree.Cells);
-            var bounds = new Bounds();
 
             void Store(int i, int j, in QuestSplatData record)
             {
@@ -125,9 +123,6 @@ namespace SplatXR
                 centers[i] = record.CenterOpacity;
                 radii[i] = record.Radius * (packed ? 1.001f : 1f);
                 if (weights != null) weights.Add(QuestLodPlanner.Weight(record));
-                var box = new Bounds(centers[i], Vector3.one * (2 * radii[i]));
-                if (i == 0) bounds = box;
-                else bounds.Encapsulate(box);
             }
 
             try
@@ -164,7 +159,6 @@ namespace SplatXR
                         else data.SetData(full, 0, offset, length);
                     }
                 }
-                localBounds = bounds;
                 selection = new QuestSplatSelection(centers, radii, tree, weights?.Values);
                 properties.SetBuffer(DataId, data);
                 properties.SetInteger(OriginalCountId, originalCount);
@@ -392,7 +386,7 @@ namespace SplatXR
                 {
                     camera = pair ? portalLeft : camera,
                     layer = transform.gameObject.layer,
-                    worldBounds = WorldBounds(localBounds, view.Matrix, padding),
+                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, padding),
                     matProps = properties,
                     shadowCastingMode = ShadowCastingMode.Off,
                     receiveShadows = false,

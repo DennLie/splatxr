@@ -74,6 +74,50 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void BlockRoundingDoesNotCullAPointJustInsideTheFrustum()
+        {
+            // Converting the extrema to a center and extents can round the upper
+            // endpoint down, even though the point itself passes the plane test.
+            var centers = new[] { -8f * Vector3.right, 4e-7f * Vector3.right };
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            var left = new[] { new Plane(Vector3.right, -3.5e-7f) };
+            AssertOrder(selection, Select(selection, left), 1);
+            Assert.That(selection.LocalBounds.max.x, Is.GreaterThanOrEqualTo(centers[1].x));
+        }
+
+        [Test]
+        public void LocalBoundsIncludeTheLastPartialBlockAndSupportAtBothEnds()
+        {
+            var centers = new Vector3[257];
+            var radii = new float[centers.Length];
+            centers[0] = new Vector3(-3, 5, 0);
+            radii[0] = 2;
+            centers[256] = new Vector3(7, -1, 4);
+            radii[256] = 3;
+            var selection = new QuestSplatSelection(centers, radii);
+            var bounds = selection.LocalBounds;
+            Assert.IsTrue(bounds.Contains(new Vector3(-5, 7, -2)));
+            Assert.IsTrue(bounds.Contains(new Vector3(10, -4, 7)));
+            AssertOrder(selection, Select(selection, new[] { new Plane(Vector3.right, -10f) }), 256);
+            AssertOrder(selection, Select(selection, new[] { new Plane(Vector3.right, -10.001f) }));
+        }
+
+        [Test]
+        public void LocalBoundsIncludeAllProxyLevelsEvenWhenDrawingOriginals()
+        {
+            var tree = new QuestLodTree(new[] { 0 }, new[] { new QuestLodCell(0, 1, 0) },
+                new QuestSplatData[3]);
+            var centers = new[] { Vector3.zero, 4f * Vector3.right, 5f * Vector3.up, 6f * Vector3.back };
+            var selection = new QuestSplatSelection(centers, new[] { 1f, 2f, 3f, 4f }, tree,
+                new[] { Vector4.one });
+            AssertOrder(selection, Select(selection), 0);
+            var bounds = selection.LocalBounds;
+            Assert.IsTrue(bounds.Contains(6f * Vector3.right));
+            Assert.IsTrue(bounds.Contains(8f * Vector3.up));
+            Assert.IsTrue(bounds.Contains(10f * Vector3.back));
+        }
+
+        [Test]
         public void UsesWorldPositionForBothFrustumAndCameraDistance()
         {
             var centers = new[] { 2f * Vector3.left, Vector3.right, 4f * Vector3.right };
