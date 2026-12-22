@@ -6,12 +6,14 @@ namespace SplatXR.Tests
     public class QuestTurnTests
     {
         private QuestTurnTracker tracker;
+        private readonly object firstCamera = new object();
+        private readonly object otherCamera = new object();
 
         [SetUp]
         public void Reset() => tracker = default;
 
-        private QuestTurn Yaw(int frame, float degrees, int camera = 1) =>
-            tracker.Sample(camera, frame / 72.0, Quaternion.Euler(0, degrees, 0));
+        private QuestTurn Yaw(int frame, float degrees, object camera = null) =>
+            tracker.Sample(camera ?? firstCamera, frame / 72.0, Quaternion.Euler(0, degrees, 0));
 
         [Test]
         public void LeadRequiresTwoConsistentSamplesAndStopsAtReversal()
@@ -38,15 +40,15 @@ namespace SplatXR.Tests
         {
             Yaw(0, 0);
             Yaw(1, 2);
-            Assert.IsFalse(Yaw(2, 4, 2).Predicting);
-            Assert.IsFalse(Yaw(3, 6, 2).Predicting);
-            Assert.IsTrue(Yaw(4, 8, 2).Predicting);
-            Assert.IsFalse(Yaw(4, 9, 2).Predicting);
-            Yaw(5, 11, 2);
-            Assert.IsFalse(Yaw(6, 120, 2).Predicting);
-            Yaw(7, 122, 2);
-            Assert.IsFalse(Yaw(20, 124, 2).Predicting);
-            Assert.IsFalse(Yaw(21, 126, 2).Predicting);
+            Assert.IsFalse(Yaw(2, 4, otherCamera).Predicting);
+            Assert.IsFalse(Yaw(3, 6, otherCamera).Predicting);
+            Assert.IsTrue(Yaw(4, 8, otherCamera).Predicting);
+            Assert.IsFalse(Yaw(4, 9, otherCamera).Predicting);
+            Yaw(5, 11, otherCamera);
+            Assert.IsFalse(Yaw(6, 120, otherCamera).Predicting);
+            Yaw(7, 122, otherCamera);
+            Assert.IsFalse(Yaw(20, 124, otherCamera).Predicting);
+            Assert.IsFalse(Yaw(21, 126, otherCamera).Predicting);
         }
 
         [Test]
@@ -55,7 +57,7 @@ namespace SplatXR.Tests
             Yaw(0, 177);
             Yaw(1, 179);
             var q = Quaternion.Euler(0, -179, 0);
-            QuestTurn turn = tracker.Sample(1, 2 / 72.0, new Quaternion(-q.x, -q.y, -q.z, -q.w));
+            QuestTurn turn = tracker.Sample(firstCamera, 2 / 72.0, new Quaternion(-q.x, -q.y, -q.z, -q.w));
             Assert.IsTrue(turn.Predicting);
             Assert.Greater(turn.Limits(Matrix4x4.identity, false).y, 1.15f);
             Assert.AreEqual(0.033f, Yaw(3, -179.1f).Interval(0.033f));
@@ -66,7 +68,7 @@ namespace SplatXR.Tests
         {
             for (int i = 0; i < 10; ++i)
             {
-                var motion = tracker.Sample(1, i / 72.0, Quaternion.Euler(0, 0, i * 4));
+                var motion = tracker.Sample(firstCamera, i / 72.0, Quaternion.Euler(0, 0, i * 4));
                 Assert.AreEqual(0.033f, motion.Interval(0.033f));
                 Assert.IsFalse(motion.Predicting);
             }

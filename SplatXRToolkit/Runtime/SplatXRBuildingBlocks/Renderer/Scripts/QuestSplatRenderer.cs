@@ -242,7 +242,7 @@ namespace SplatXR
             sampledStereo = view.Stereo;
             if (turnMode != QuestTurnMode.Standard && LodActive && !camera.orthographic)
             {
-                var motion = turnTracker.Sample(camera.GetInstanceID(), Time.realtimeSinceStartupAsDouble, camera.transform.rotation);
+                var motion = turnTracker.Sample(camera, Time.realtimeSinceStartupAsDouble, camera.transform.rotation);
                 interval = motion.Interval(interval);
                 hint = motion.DetailHint(turnMode);
                 view.Predicting = hint.Predicting;

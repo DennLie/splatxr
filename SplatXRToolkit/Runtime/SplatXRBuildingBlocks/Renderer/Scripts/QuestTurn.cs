@@ -15,19 +15,19 @@ namespace SplatXR
     internal struct QuestTurnTracker
     {
         private double time;
-        private int camera;
+        private object camera;
         private Vector3 forward;
         private Vector2 velocity;
         private bool initialized;
 
-        public QuestTurn Sample(int cameraId, double now, Quaternion rotation)
+        public QuestTurn Sample(object cameraKey, double now, Quaternion rotation)
         {
             double dt = now - time;
             Vector3 old = forward;
             Vector2 previous = velocity;
-            bool continuous = initialized && camera == cameraId && dt >= 0.003 && dt <= 0.05;
+            bool continuous = initialized && ReferenceEquals(camera, cameraKey) && dt >= 0.003 && dt <= 0.05;
             time = now;
-            camera = cameraId;
+            camera = cameraKey;
             forward = rotation * Vector3.forward;
             initialized = true;
             velocity = default;
