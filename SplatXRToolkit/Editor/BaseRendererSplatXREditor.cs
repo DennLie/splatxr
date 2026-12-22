@@ -204,7 +204,7 @@ namespace SplatXR
                 }
                 else if (renderer.questLod != null)
                 {
-                    EditorGUILayout.HelpBox("Quest LoD is inactive. The renderer uses the original splats without budgets. Bake a new asset from the current CSV.", MessageType.Warning);
+                    EditorGUILayout.HelpBox("Quest LoD is inactive. The renderer uses the original splats without budgets. Bake a new asset from the current splat data.", MessageType.Warning);
                 }
             }
         }
@@ -216,12 +216,36 @@ namespace SplatXR
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questPacked"),
                     new GUIContent("Packed GPU Data", "Use 32 bytes per splat instead of 64. Lower precision may affect appearance."));
-                EditorGUILayout.PropertyField(lod, new GUIContent("Quest LoD", "Assign detail levels baked from this CSV. Leave empty to render the original splats without budgets."));
+                EditorGUILayout.PropertyField(lod, new GUIContent("Quest LoD", "Assign detail levels baked from this splat asset. Leave empty to render the original splats without budgets."));
 
-                var source = serializedObject.FindProperty("splatFilePath").objectReferenceValue as TextAsset;
+                var file = serializedObject.FindProperty("splatFilePath");
+                var source = file.objectReferenceValue as TextAsset;
                 using (new EditorGUI.DisabledScope(serializedObject.isEditingMultipleObjects || source == null))
                 {
-                    if (GUILayout.Button(new GUIContent("Bake Quest LoD", "Create and assign a new asset from the selected renderer's CSV. Existing assets are preserved.")))
+                    bool binary = source != null && QuestSplatBinary.IsBinary(source);
+                    if (binary)
+                        EditorGUILayout.HelpBox("Binary snapshot active. Rebuild after editing the original CSV. Older assets are preserved.", MessageType.Info);
+                    string binaryLabel = binary ? "Rebuild Quest Binary" : "Bake Quest Binary";
+                    if (GUILayout.Button(new GUIContent(binaryLabel,
+                        "Create and assign a .bytes asset from the CSV to skip runtime text parsing. Rebuild assigned LoD levels as well.")))
+                    {
+                        try
+                        {
+                            EditorUtility.DisplayProgressBar(binaryLabel, "Encoding splats", 0.1f);
+                            var baked = QuestLodBaker.BakeBinary(source);
+                            var levels = lod.objectReferenceValue == null ? null : QuestLodBaker.BakeAndSave(baked);
+                            file.objectReferenceValue = baked;
+                            lod.objectReferenceValue = levels;
+                            Undo.SetCurrentGroupName("Assign binary splat data");
+                        }
+                        catch (System.Exception exception)
+                        {
+                            Debug.LogException(exception, source);
+                            EditorUtility.DisplayDialog("Binary bake failed", exception.Message, "OK");
+                        }
+                        finally { EditorUtility.ClearProgressBar(); }
+                    }
+                    if (GUILayout.Button(new GUIContent("Bake Quest LoD", "Create and assign a new asset from the selected renderer's splat data. Existing assets are preserved.")))
                     {
                         try
                         {

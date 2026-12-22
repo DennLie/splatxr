@@ -20,6 +20,14 @@ namespace SplatXR
 
             if (csvFile == null) return false;
 
+            if (QuestSplatBinary.IsBinary(csvFile))
+            {
+                if (!QuestSplatBinary.TryRead(csvFile, out positions, out colors, out opacities,
+                        out covariances0_3, out covariances3_6)) return false;
+                WarnIfLarge(csvFile, positions.Length);
+                return true;
+            }
+
             ReadOnlySpan<char> rows = csvFile.text.AsSpan();
             TakeUntil(ref rows, '\n'); // Header
             // Count non-blank rows so a final newline doesn't force five large array copies.
@@ -73,13 +81,17 @@ namespace SplatXR
                                  $"Each line needs {ColumnCount} comma-separated numbers.", csvFile);
             }
 
+            WarnIfLarge(csvFile, count);
+            return true;
+        }
+
+        private static void WarnIfLarge(TextAsset csvFile, int count)
+        {
             if (count > RecommendedMaxSplats)
             {
                 Debug.LogWarning($"[SplatXR] {csvFile.name} has {count:N0} splats, which is more than the recommended maximum of " +
                                  $"{RecommendedMaxSplats:N0}. Rendering may be slow; consider cropping, decimating the splat, or using the LoD Renderer.", csvFile);
             }
-
-            return true;
         }
 
         private static int CountRows(ReadOnlySpan<char> rows)

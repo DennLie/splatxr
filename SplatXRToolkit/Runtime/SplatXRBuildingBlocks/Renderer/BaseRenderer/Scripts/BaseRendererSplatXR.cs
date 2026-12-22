@@ -16,7 +16,7 @@ namespace SplatXR
     {
 
         [Header("Splat Settings")]
-        [SerializeField]
+        [SerializeField, Tooltip("USplat CSV or a binary snapshot created with Bake Quest Binary.")]
         public TextAsset splatFilePath;
 
         [SerializeField]
@@ -31,7 +31,7 @@ namespace SplatXR
         public float questFrustumPadding = 0.1f;
         [Tooltip("Pack GPU attributes into 32 bytes per splat. Requires extra shader math.")]
         public bool questPacked;
-        [Tooltip("Optional spatial detail levels baked from this renderer's CSV.")]
+        [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
         public QuestLodAsset questLod;
         [Min(0), Tooltip("Target instances per view with a baked hierarchy. Zero disables the limit.")]
         public int questSplatBudget = 300000;
@@ -180,18 +180,16 @@ namespace SplatXR
             {
                 this.positions = null;
                 if (mesh != null) mesh.Clear();
-                Debug.LogError("No CSV file assigned. Please assign a CSV file in the inspector.");
+                Debug.LogError("Assign a SplatXR CSV or binary asset in the inspector.");
                 return;
             }
 
-            SplatCsvLoader.Load(splatFilePath, out Vector3[] positions, out Vector3[] colors, out float[] opacities,
-                out Vector3[] covariances0_3, out Vector3[] covariances3_6);
-
-            this.positions = positions;
-            this.colors = colors;
-            this.opacities = opacities;
-            this.covariances0_3 = covariances0_3;
-            this.covariances3_6 = covariances3_6;
+            if (!SplatCsvLoader.Load(splatFilePath, out positions, out colors, out opacities,
+                out covariances0_3, out covariances3_6) || positions.Length == 0)
+            {
+                if (mesh != null) mesh.Clear();
+                return;
+            }
 
             this.lastSortTime = -sortingRate;
         }
@@ -241,7 +239,7 @@ namespace SplatXR
                     loadedLod = questLod;
                     var tree = questLod != null ? questLod.Read(splatFilePath, positions.Length) : null;
                     if (questLod != null && tree == null)
-                        Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this CSV. Using full detail.", this);
+                        Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Using full detail.", this);
                     questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
                         covariances3_6, questPacked, tree);
                     // An existing edit-mode preview or legacy draw must not blend a second time.

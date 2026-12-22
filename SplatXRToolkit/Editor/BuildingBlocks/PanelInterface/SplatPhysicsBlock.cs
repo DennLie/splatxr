@@ -377,7 +377,7 @@ namespace SplatXR
 
             if (baseRenderer != null && baseRenderer.splatFilePath != null)
             {
-                return AssetDatabase.GetAssetPath(baseRenderer.splatFilePath);
+                return QuestLodBaker.CsvPath(baseRenderer.splatFilePath);
             }
 
             LoDRendererSplatXR lodRenderer = targetSplat.GetComponent<LoDRendererSplatXR>();
@@ -394,7 +394,7 @@ namespace SplatXR
                                        : lodRenderer.splatFilePathHigh;
                 if (lodSplatFile != null)
                 {
-                    return AssetDatabase.GetAssetPath(lodSplatFile);
+                    return QuestLodBaker.CsvPath(lodSplatFile);
                 }
             }
 

@@ -100,9 +100,15 @@ Select **Base Renderer** and check **Quest Renderer (Experimental)** in the buil
 
 The renderer uploads static attributes once in chunks of up to 16,384 records. A worker checks blocks of up to 256 against both eye frusta, tests individual bounds and cropping, then uses a stable 16-bit counting sort on distance from the head. Only the resulting 32-bit IDs are uploaded to alternating buffers. One instanced quad draw uses the same order for both eyes and projects each eye separately.
 
+#### Optional binary loading
+
+With the original CSV assigned, click **Bake Quest Binary** in the Inspector outside Play Mode. This assigns a new `.bytes` snapshot and rebuilds any assigned Quest LoD. It stores the five arrays of parsed float32 attributes directly (52 bytes per splat plus a 48-byte header). Loading skips CSV decoding and parsing. This affects startup and leaves the GPU format independent.
+
+Keep the original CSV and its Unity metadata in the project for physics conversion and **Rebuild Quest Binary**. After editing the CSV, rebuild the snapshot explicitly. Each bake preserves earlier files. Undo restores the previous assignment. To return to text input, assign the CSV and rebake any LoD. Check other references and `Resources` folders if both files are included in a player build.
+
 #### Spatial detail and memory options
 
-1. Select the Base Renderer with **Quest Renderer** enabled. Click **Bake Quest LoD** outside Play Mode. This creates a separate binary Unity asset beside the CSV, or in `Assets` for a package source. Keep the CSV assigned. Rebake after changing its contents. A mismatched asset falls back to original splats.
+1. Select the Base Renderer with **Quest Renderer** enabled. Click **Bake Quest LoD** outside Play Mode. This creates a separate Unity asset beside the assigned CSV or binary snapshot, or in `Assets` for a package source. Keep the source assigned. Rebake after changing its contents. A mismatched asset falls back to original splats.
 2. Start with **Splat Budget** at 300,000 and **Pixel Budget (MP)** at 0. Tune the budgets in Play Mode. Each setting applies per renderer. Zero disables that limit. Clear **Quest LoD** for the original unbudgeted order. The existing distance-based LoD Renderer remains separate.
 3. Optionally enable **Packed GPU Data** before entering Play Mode. This halves the attribute stride from 64 to 32 bytes. Positions retain float32 precision. Colors and opacity use half precision. A scaled triangular factor represents the covariance. Compare image quality and GPU time on the target device because decoding costs additional vertex operations.
 

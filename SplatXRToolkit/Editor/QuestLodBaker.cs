@@ -10,6 +10,59 @@ namespace SplatXR
         // Scripts and tests own the returned asset. Baking alone never opens UI or writes files.
         internal static QuestLodAsset Bake(TextAsset source) => BuildAsset(source, null);
 
+        internal static string CsvPath(TextAsset source)
+        {
+            if (source == null) return null;
+            if (!QuestSplatBinary.IsBinary(source)) return AssetDatabase.GetAssetPath(source);
+            string guid = QuestSplatBinary.SourceGuid(source);
+            if (string.IsNullOrEmpty(guid)) return null;
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            return !string.IsNullOrEmpty(path) && path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
+                ? path : null;
+        }
+
+        private static string NewPath(TextAsset source, string suffix)
+        {
+            string path = AssetDatabase.GetAssetPath(source);
+            string directory = path.StartsWith("Assets/", StringComparison.Ordinal) &&
+                !path.StartsWith("Assets/StreamingAssets/", StringComparison.OrdinalIgnoreCase)
+                ? path.Substring(0, path.LastIndexOf('/') + 1) : "Assets/";
+            string fileName = Path.GetFileNameWithoutExtension(path);
+            return AssetDatabase.GenerateUniqueAssetPath($"{directory}{fileName}{suffix}");
+        }
+
+        internal static TextAsset BakeBinary(TextAsset source)
+        {
+            if (source == null) throw new ArgumentNullException(nameof(source));
+            string path = CsvPath(source);
+            if (string.IsNullOrEmpty(path) || !path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Select the original SplatXR CSV before baking binary data.");
+            var csv = AssetDatabase.LoadAssetAtPath<TextAsset>(path);
+            if (!SplatCsvLoader.Load(csv, out var positions, out var colors, out var opacities,
+                    out var covA, out var covB) || positions.Length == 0)
+                throw new InvalidDataException("The selected CSV has no valid splats.");
+
+            string destination = NewPath(csv, "_Quest.bytes");
+            // Write privately before importing. A partial write must not become an asset.
+            string temp = Path.Combine("Library", "SplatXR-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                    QuestSplatBinary.Write(stream, AssetDatabase.AssetPathToGUID(path),
+                        positions, colors, opacities, covA, covB);
+                File.Move(temp, destination);
+            }
+            finally
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            AssetDatabase.ImportAsset(destination, ImportAssetOptions.ForceSynchronousImport);
+            var binary = AssetDatabase.LoadAssetAtPath<TextAsset>(destination);
+            if (binary == null || !QuestSplatBinary.IsBinary(binary))
+                throw new IOException($"Could not import {destination}.");
+            return binary;
+        }
+
         private static QuestSplatData[] ReadSplats(TextAsset source)
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
@@ -52,12 +105,7 @@ namespace SplatXR
             try
             {
                 asset = BuildAsset(source, ShowProgress);
-                string path = AssetDatabase.GetAssetPath(source);
-                string directory = path.StartsWith("Assets/", StringComparison.Ordinal) &&
-                    !path.StartsWith("Assets/StreamingAssets/", StringComparison.OrdinalIgnoreCase)
-                    ? path.Substring(0, path.LastIndexOf('/') + 1) : "Assets/";
-                string fileName = Path.GetFileNameWithoutExtension(path);
-                string destination = AssetDatabase.GenerateUniqueAssetPath($"{directory}{fileName}_QuestLoD.asset");
+                string destination = NewPath(source, "_QuestLoD.asset");
                 ShowProgress($"Saving {destination}", 0.95f);
                 AssetDatabase.CreateAsset(asset, destination);
                 if (!EditorUtility.IsPersistent(asset))
