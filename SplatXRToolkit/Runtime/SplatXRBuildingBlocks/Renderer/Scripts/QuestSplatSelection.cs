@@ -187,6 +187,10 @@ namespace SplatXR
             localToWorld.m03 -= cameraPosition.x;
             localToWorld.m13 -= cameraPosition.y;
             localToWorld.m23 -= cameraPosition.z;
+            // Use the short path only for exactly diagonal linear transforms.
+            bool diagonal = localToWorld.m01 == 0 && localToWorld.m02 == 0 &&
+                localToWorld.m10 == 0 && localToWorld.m12 == 0 &&
+                localToWorld.m20 == 0 && localToWorld.m21 == 0;
             Array.Clear(buckets, 0, buckets.Length);
             int count = 0;
 
@@ -211,6 +215,19 @@ namespace SplatXR
 
                 int end = start + size;
                 int before = count;
+                if (diagonal && !clip && !crop)
+                {
+                    for (int i = start; i < end; ++i)
+                    {
+                        Vector3 center = centers[i];
+                        float x = localToWorld.m00 * center.x + localToWorld.m03;
+                        float y = localToWorld.m11 * center.y + localToWorld.m13;
+                        float z = localToWorld.m22 * center.z + localToWorld.m23;
+                        AddCandidate(i, count++, x, y, z, preciseDistance);
+                    }
+                    if (proxy) ProxyCount += size;
+                    continue;
+                }
                 for (int i = start; i < end; ++i)
                 {
                     Vector3 center = centers[i];
@@ -227,11 +244,7 @@ namespace SplatXR
                     float x = localToWorld.m00 * center.x + localToWorld.m01 * center.y + localToWorld.m02 * center.z + localToWorld.m03;
                     float y = localToWorld.m10 * center.x + localToWorld.m11 * center.y + localToWorld.m12 * center.z + localToWorld.m13;
                     float z = localToWorld.m20 * center.x + localToWorld.m21 * center.y + localToWorld.m22 * center.z + localToWorld.m23;
-                    float squared = x * x + y * y + z * z;
-                    ushort key = preciseDistance ? PreciseDistanceKey(squared) : DistanceKey(squared);
-                    ++buckets[key];
-                    keys[count] = key;
-                    candidates[count++] = i;
+                    AddCandidate(i, count++, x, y, z, preciseDistance);
                 }
                 if (proxy) ProxyCount += count - before;
             }
@@ -248,6 +261,16 @@ namespace SplatXR
             for (int i = 0; i < count; ++i)
                 Order[buckets[keys[i]]++] = candidates[i];
             return count;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AddCandidate(int i, int position, float x, float y, float z, bool preciseDistance)
+        {
+            float squared = x * x + y * y + z * z;
+            ushort key = preciseDistance ? PreciseDistanceKey(squared) : DistanceKey(squared);
+            ++buckets[key];
+            keys[position] = key;
+            candidates[position] = i;
         }
 
         // Also works on Unity profiles without BitConverter.SingleToInt32Bits.

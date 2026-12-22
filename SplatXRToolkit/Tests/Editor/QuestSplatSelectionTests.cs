@@ -117,6 +117,35 @@ namespace SplatXR.Tests
             Assert.IsTrue(bounds.Contains(10f * Vector3.back));
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void DiagonalDistanceOrderMatchesTheGeneralPathWithCrop(bool precise)
+        {
+            var centers = new Vector3[769];
+            for (int i = 0; i < centers.Length; ++i)
+                centers[i] = new Vector3((i * 13 % 47 - 17) * .125f, (i * 17 % 29) * .25f,
+                    (i * 7 % 83 - 33) * .0625f);
+            centers[583] = centers[1];
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            var eye = new Vector3(4, -2, 1);
+            var matrix = Matrix4x4.TRS(new Vector3(3, -1, 5), Quaternion.identity,
+                new Vector3(-2, .5f, 3));
+            int Run(bool crop) => selection.Select(matrix, eye, null, null, 0,
+                crop, -10 * Vector3.one, 10 * Vector3.one, Quaternion.identity, preciseDistance: precise);
+            Assert.AreEqual(centers.Length, Run(true));
+            var expected = (int[])selection.Order.Clone();
+            AssertOrder(selection, Run(false), expected);
+
+            // A small but nonzero shear must not enter the diagonal path.
+            matrix = Matrix4x4.identity;
+            matrix.m01 = 1e-6f;
+            var points = new[] { new Vector3(1, -1, 0), new Vector3(1, 1, 0) };
+            var shear = new QuestSplatSelection(points, new float[2]);
+            int count = shear.Select(matrix, Vector3.zero, null, null, 0, false,
+                default, default, Quaternion.identity, preciseDistance: precise);
+            AssertOrder(shear, count, 1, 0);
+        }
+
         [Test]
         public void UsesWorldPositionForBothFrustumAndCameraDistance()
         {
