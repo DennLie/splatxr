@@ -28,6 +28,190 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator BinarySupportsCroppingAndLazyMeshFallback() => CheckRenderer(true);
 
+        [UnityTest]
+        public IEnumerator SlicedBinaryUploadCancelsAndRecoversWithoutDrawingPartialData()
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                Assert.Ignore("Requires instancing and vertex-stage structured buffers.");
+
+            const int count = 16385;
+            string path = $"Assets/SplatXR-{System.Guid.NewGuid():N}.bytes";
+            var originalCamera = Camera.main;
+            if (originalCamera != null) originalCamera.enabled = false;
+            var camera = new GameObject("Sliced preparation camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            var scene = new GameObject("Sliced preparation test");
+            var shader = Shader.Find("SplatXR/SplatShader");
+            var source = new Material(shader);
+            var replacement = new TextAsset(Header + Red + Red);
+            var target = new RenderTexture(64, 64, 24);
+            camera.targetTexture = target;
+            try
+            {
+                var positions = new Vector3[count];
+                var colors = new Vector3[count];
+                var opacity = new float[count];
+                var a = new Vector3[count];
+                var b = new Vector3[count];
+                for (int i = 0; i < count; ++i)
+                {
+                    positions[i] = new Vector3(i == count - 1 ? 0 : 200, 0, 2);
+                    colors[i] = Vector3.right;
+                    opacity[i] = 1;
+                    a[i] = new Vector3(.01f, 0, 0);
+                    b[i] = new Vector3(.01f, 0, .01f);
+                }
+                using (var stream = new System.IO.FileStream(path, System.IO.FileMode.CreateNew))
+                    QuestSplatBinary.Write(stream, null, positions, colors, opacity, a, b);
+                UnityEditor.AssetDatabase.ImportAsset(path, UnityEditor.ImportAssetOptions.ForceSynchronousImport);
+                var input = UnityEditor.AssetDatabase.LoadAssetAtPath<TextAsset>(path);
+                Assert.IsNotNull(input);
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                var filter = scene.GetComponent<MeshFilter>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = true;
+                renderer.questInitializationBudgetMs = .0001f;
+                renderer.questSortInterval = 0;
+                void CheckPartial()
+                {
+                    Assert.IsTrue(renderer.QuestInitializing);
+                    Assert.IsFalse(renderer.QuestRendererActive);
+                    Assert.IsFalse(renderer.QuestLodActive);
+                    Assert.AreEqual(count, renderer.LoadedSplatCount);
+                    Assert.AreEqual(0, renderer.QuestSubmittedCount);
+                    Assert.AreEqual(0, renderer.QuestProxyCount);
+                    Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                }
+
+                yield return WaitFor(() => renderer.QuestInitializing);
+                CheckPartial();
+                scene.SetActive(false);
+                Assert.IsFalse(renderer.QuestInitializing);
+                scene.SetActive(true);
+                yield return WaitFor(() => renderer.QuestInitializing);
+                CheckPartial();
+
+                renderer.questPacked = true;
+                yield return null;
+                CheckPartial();
+                source.shader = Shader.Find("SplatXR/SplatEffectRadialReveal");
+                yield return null;
+                CheckPartial();
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                Assert.IsFalse(renderer.QuestInitializing);
+                Assert.IsTrue(renderer.QuestRendererActive);
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+
+                renderer.LoadFromCSV();
+                yield return WaitFor(() => renderer.QuestInitializing);
+                CheckPartial();
+                renderer.splatFilePath = replacement;
+                source.shader = shader;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                Assert.IsFalse(renderer.QuestInitializing);
+                Assert.AreEqual(2, renderer.LoadedSplatCount);
+
+                renderer.splatFilePath = input;
+                yield return WaitFor(() => renderer.QuestInitializing);
+                CheckPartial();
+                renderer.questInitializationBudgetMs = 0;
+                yield return null;
+                Assert.IsTrue(renderer.QuestRendererActive);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+
+                // Change a previously uploaded record without changing the source size.
+                renderer.questInitializationBudgetMs = .0001f;
+                renderer.LoadFromCSV();
+                yield return WaitFor(() => renderer.QuestInitializing);
+                CheckPartial();
+                positions[0] = 2 * Vector3.forward;
+                using (var stream = new System.IO.FileStream(path, System.IO.FileMode.Truncate))
+                    QuestSplatBinary.Write(stream, null, positions, colors, opacity, a, b);
+                UnityEditor.AssetDatabase.ImportAsset(path,
+                    UnityEditor.ImportAssetOptions.ForceSynchronousImport | UnityEditor.ImportAssetOptions.ForceUpdate);
+                renderer.splatFilePath = UnityEditor.AssetDatabase.LoadAssetAtPath<TextAsset>(path);
+                yield return WaitFor(() => renderer.QuestSubmittedCount > 0);
+                Assert.AreEqual(2, renderer.QuestSubmittedCount);
+            }
+            finally
+            {
+                scene.SetActive(false);
+                camera.enabled = false;
+                camera.targetTexture = null;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(source);
+                Object.Destroy(replacement);
+                if (originalCamera != null) originalCamera.enabled = true;
+                UnityEditor.AssetDatabase.DeleteAsset(path);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator SlicedLodUsesTheCurrentPoseAndCanBeDisabledDuringBoundsWork()
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                Assert.Ignore("Requires instancing and vertex-stage structured buffers.");
+
+            string path = $"Assets/SplatXR-{System.Guid.NewGuid():N}.bytes";
+            var originalCamera = Camera.main;
+            if (originalCamera != null) originalCamera.enabled = false;
+            var camera = new GameObject("Sliced LoD camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.fieldOfView = 90;
+            var scene = new GameObject("Sliced LoD test");
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var asset = ScriptableObject.CreateInstance<QuestLodAsset>();
+            var target = new RenderTexture(64, 64, 24);
+            camera.targetTexture = target;
+            try
+            {
+                var input = CreateBinary(path);
+                var proxy = new QuestSplatData(Vector3.forward * 2f, Vector3.right, 1f,
+                    new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+                asset.Initialize(input, new QuestLodTree(new[] { 0, 1 },
+                    new[] { new QuestLodCell(0, 2, 0) }, new[] { proxy, proxy, proxy }));
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = renderer.questRequireBuffered = true;
+                renderer.questInitializationBudgetMs = 1000;
+                renderer.questLod = asset;
+                renderer.questSortInterval = 30;
+                yield return WaitFor(() => renderer.QuestInitializing);
+                Assert.IsFalse(renderer.QuestRendererActive);
+                renderer.enabled = false;
+                Assert.IsFalse(renderer.QuestInitializing);
+                Assert.AreEqual(0, renderer.QuestSubmittedCount);
+
+                renderer.enabled = true;
+                yield return WaitFor(() => renderer.QuestInitializing);
+                Assert.AreEqual(0, renderer.QuestSubmittedCount);
+                // Both originals are visible in the new pose, only one in the old pose.
+                camera.transform.position = 300 * Vector3.back;
+                renderer.questInitializationBudgetMs = 0;
+                yield return WaitFor(() => renderer.QuestSubmittedCount > 0);
+                Assert.AreEqual(2, renderer.QuestSubmittedCount);
+                Assert.IsTrue(renderer.QuestLodActive);
+                Assert.IsFalse(renderer.QuestInitializing);
+            }
+            finally
+            {
+                scene.SetActive(false);
+                camera.enabled = false;
+                camera.targetTexture = null;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(source);
+                Object.Destroy(asset);
+                if (originalCamera != null) originalCamera.enabled = true;
+                UnityEditor.AssetDatabase.DeleteAsset(path);
+            }
+        }
+
         private static TextAsset CreateBinary(string path)
         {
             using (var stream = new System.IO.FileStream(path, System.IO.FileMode.CreateNew))

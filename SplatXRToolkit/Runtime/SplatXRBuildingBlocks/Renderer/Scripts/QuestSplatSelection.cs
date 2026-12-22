@@ -37,7 +37,12 @@ namespace SplatXR
         public float EstimatedPixels => planner?.EstimatedPixels ?? 0;
         public bool OverBudget => planner?.OverBudget ?? false;
 
-        public QuestSplatSelection(Vector3[] centers, float[] radii, QuestLodTree tree = null, Vector4[] weights = null)
+        private readonly QuestLodCell[] cells;
+        private int nextBlock;
+        private Vector3 low, high;
+
+        public QuestSplatSelection(Vector3[] centers, float[] radii, QuestLodTree tree = null,
+            Vector4[] weights = null, bool deferBounds = false)
         {
             this.centers = centers ?? throw new ArgumentNullException(nameof(centers));
             this.radii = radii ?? throw new ArgumentNullException(nameof(radii));
@@ -45,6 +50,7 @@ namespace SplatXR
                 throw new ArgumentException("Expected one radius per splat.", nameof(radii));
 
             originalCount = tree?.OriginalIds.Length ?? centers.Length;
+            cells = tree?.Cells;
             Order = candidates = Array.Empty<int>();
             keys = Array.Empty<ushort>();
             if (tree != null)
@@ -61,19 +67,29 @@ namespace SplatXR
             }
 
             if (blocks.Length == 0) return;
-            Vector3 low = centers[0], high = low;
-            for (int i = 0; i < blocks.Length; ++i)
+            low = high = centers[0];
+            if (!deferBounds) BuildBounds(blocks.Length);
+        }
+
+        // Only the initialization path calls this. Each step finishes whole cells,
+        // keeping partial bounds private until the last block is complete.
+        internal bool BuildBounds(int batch)
+        {
+            if (batch <= 0) throw new ArgumentOutOfRangeException(nameof(batch));
+            if (nextBlock == blocks.Length) return true;
+            int end = nextBlock + Math.Min(batch, blocks.Length - nextBlock);
+            for (int i = nextBlock; i < end; ++i)
             {
                 // Without a hierarchy retain the contiguous blocks and source IDs.
                 int start = i * BlockSize;
-                var cell = tree != null ? tree.Cells[i] :
+                var cell = cells != null ? cells[i] :
                     new QuestLodCell(start, Math.Min(BlockSize, originalCount - start), 0);
                 Vector3 first = centers[cell.Start];
                 var x = new AxisBounds(first.x);
                 var y = new AxisBounds(first.y);
                 var z = new AxisBounds(first.z);
                 var originals = new Bounds(first, Vector3.zero);
-                for (int range = 0; range < (tree == null ? 1 : 2); ++range)
+                for (int range = 0; range < (cells == null ? 1 : 2); ++range)
                 {
                     int begin = range == 0 ? cell.Start : originalCount + cell.ProxyStart;
                     int count = range == 0 ? cell.Count : cell.Size(1) + cell.Size(2) + cell.Size(3);
@@ -85,10 +101,10 @@ namespace SplatXR
                         y.Include(p.y, radius);
                         z.Include(p.z, radius);
                         // Preserve the planner's floating-point order on the original centers.
-                        if (tree != null && range == 0 && j != begin) originals.Encapsulate(p);
+                        if (cells != null && range == 0 && j != begin) originals.Encapsulate(p);
                     }
                 }
-                if (tree != null)
+                if (cells != null)
                 {
                     centerBounds[i] = originals;
                     blockMasks[i].Min = new Vector3(x.MinCenter, y.MinCenter, z.MinCenter);
@@ -100,10 +116,13 @@ namespace SplatXR
                 low = Vector3.Min(low, min);
                 high = Vector3.Max(high, max);
             }
+            nextBlock = end;
+            if (end < blocks.Length) return false;
             LocalBounds = Support(low, high);
+            return true;
         }
 
-        internal Bounds LocalBounds { get; }
+        internal Bounds LocalBounds { get; private set; }
 
         // Accumulate both intervals in one pass without building temporary boxes
         // or repeatedly converting their extrema back to centers and extents.
@@ -151,6 +170,8 @@ namespace SplatXR
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
             QuestLodView lodView = default, bool preciseDistance = false)
         {
+            if (nextBlock != blocks.Length)
+                throw new InvalidOperationException("Splat bounds are not ready.");
             bool cull = left != null && left.Length != 0;
             bool stereo = cull && right != null && right.Length != 0;
             if (cull) leftEye.Set(left, localToWorld, padding);

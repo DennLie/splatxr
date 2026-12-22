@@ -52,7 +52,10 @@ namespace SplatXR
         private readonly MaterialPropertyBlock properties = new MaterialPropertyBlock();
         private readonly Plane[] left = new Plane[6], right = new Plane[6];
         private readonly GraphicsBuffer[] orders = new GraphicsBuffer[2];
-        private readonly QuestSplatSelection selection;
+        private QuestSplatSelection selection;
+        private Upload upload;
+        private BoundsJob boundsJob;
+        public bool Ready => selection != null;
         private GraphicsBuffer data;
         private Material material;
         private Mesh quad;
@@ -91,52 +94,134 @@ namespace SplatXR
         public static bool IsSupported => SystemInfo.supportsInstancing &&
             SystemInfo.graphicsShaderLevel >= 45 && SystemInfo.maxComputeBufferInputsVertex >= 2;
 
-        public QuestSplatRenderer(Material source, Vector3[] positions, Vector3[] colors,
-            float[] opacities, Vector3[] covA, Vector3[] covB, bool packed = false, QuestLodTree tree = null)
-            : this(source, default, positions, colors, opacities, covA, covB, packed, tree) { }
-
-        public QuestSplatRenderer(Material source, QuestSplatBinary.View view,
-            bool packed = false, QuestLodTree tree = null)
-            : this(source, view, null, null, null, null, null, packed, tree) { }
-
-        private QuestSplatRenderer(Material source, QuestSplatBinary.View view, Vector3[] positions,
-            Vector3[] colors, float[] opacities, Vector3[] covA, Vector3[] covB, bool packed, QuestLodTree tree)
+        public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree)
         {
             Packed = packed;
             LodActive = tree != null;
-            bool direct = view.Count > 0;
-            int originalCount = direct ? view.Count : positions?.Length ?? 0;
-            if (originalCount == 0) throw new ArgumentException("Expected a nonempty splat source.");
-            ReadOnlySpan<QuestSplatData> proxies = tree == null ? default : tree.Proxies;
-            int count = checked(originalCount + proxies.Length);
-            int chunk = Math.Min(16384, count);
-            var full = packed ? null : new QuestSplatData[chunk];
-            var compact = packed ? new QuestPackedSplatData[chunk] : null;
-            var centers = new Vector3[count];
-            var radii = new float[count];
-            var weights = tree == null ? null : new CellWeights(tree.Cells);
-
-            void Store(int i, int j, in QuestSplatData record)
+            if (originalCount <= 0) throw new ArgumentException("Expected a nonempty splat source.");
+            upload = new Upload(originalCount, packed, tree);
+            try
             {
-                if (packed) compact[j] = new QuestPackedSplatData(record);
+                data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, upload.Count,
+                    packed ? QuestPackedSplatData.Stride : 64);
+                properties.SetBuffer(DataId, data);
+                properties.SetInteger(OriginalCountId, originalCount);
+                material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
+                quad = new Mesh { name = "SplatXR Quest quad", hideFlags = HideFlags.HideAndDontSave };
+                quad.vertices = new[] { new Vector3(-1, -1), new Vector3(1, -1), new Vector3(-1, 1), new Vector3(1, 1) };
+                quad.triangles = new[] { 0, 2, 1, 2, 3, 1 };
+                quad.UploadMeshData(true);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        // A partial upload owns the same buffer as the final draw. No camera
+        // or selection worker can see its contents until all bounds are ready.
+        public bool Prepare(QuestSplatBinary.View view, Vector3[] positions, Vector3[] colors,
+            float[] opacities, Vector3[] covA, Vector3[] covB, float budgetMs)
+        {
+            if (Ready) return true;
+            if (boundsJob != null)
+            {
+                if (!boundsJob.Result.IsCompleted) return false;
+                selection = boundsJob.Result.GetAwaiter().GetResult();
+                boundsJob = null;
+                return true;
+            }
+            using (PackMarker.Auto())
+            {
+                if (!upload.Advance(data, view, positions, colors, opacities, covA, covB, budgetMs))
+                    return false;
+            }
+            boundsJob = upload.Job;
+            if (boundsJob == null) selection = upload.Selection;
+            upload = null;
+            return Ready;
+        }
+
+        // The worker never references Upload, its source, or any GPU resource.
+        private sealed class BoundsJob
+        {
+            public readonly Task<QuestSplatSelection> Result;
+            private volatile bool discarded;
+
+            public BoundsJob(QuestSplatSelection candidate)
+            {
+                Result = Task.Run(() =>
+                {
+                    while (!discarded)
+                        if (candidate.BuildBounds(16)) return candidate;
+                    return null;
+                });
+            }
+
+            public void Discard()
+            {
+                discarded = true;
+                // Observe a fault even when this renderer has been torn down.
+                _ = Result.ContinueWith(t => { _ = t.Exception; },
+                    System.Threading.CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+
+        // Retain only managed arrays between steps. Reopen borrowed binary
+        // slices and proxy spans locally on every call on the main thread.
+        private sealed class Upload
+        {
+            private readonly int originalCount;
+            private readonly QuestLodTree tree;
+            private readonly QuestSplatData[] full;
+            private readonly QuestPackedSplatData[] compact;
+            private readonly Vector3[] centers;
+            private readonly float[] radii;
+            private readonly CellWeights weights;
+            private int offset;
+            public int Count => centers.Length;
+            public BoundsJob Job { get; private set; }
+            public QuestSplatSelection Selection { get; private set; }
+
+            public Upload(int originalCount, bool packed, QuestLodTree tree)
+            {
+                this.originalCount = originalCount;
+                this.tree = tree;
+                int count = checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
+                int chunk = Math.Min(16384, count);
+                if (packed) compact = new QuestPackedSplatData[chunk];
+                else full = new QuestSplatData[chunk];
+                centers = new Vector3[count];
+                radii = new float[count];
+                if (tree != null) weights = new CellWeights(tree.Cells);
+            }
+
+            private void Store(int i, int j, in QuestSplatData record)
+            {
+                if (compact != null) compact[j] = new QuestPackedSplatData(record);
                 else full[j] = record;
                 centers[i] = record.CenterOpacity;
-                radii[i] = record.Radius * (packed ? 1.001f : 1f);
+                radii[i] = record.Radius * (compact != null ? 1.001f : 1f);
                 if (weights != null) weights.Add(QuestLodPlanner.Weight(record));
             }
 
-            try
+            public bool Advance(GraphicsBuffer data, QuestSplatBinary.View view, Vector3[] positions,
+                Vector3[] colors, float[] opacities, Vector3[] covA, Vector3[] covB, float budgetMs)
             {
-                data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, packed ? QuestPackedSplatData.Stride : 64);
-                // Choose the source once per chunk. OriginalIds indexes the source
-                // order, while proxies are already reflected and in spatial order.
-                using (PackMarker.Auto())
+                bool sliced = budgetMs > 0 && float.IsFinite(budgetMs);
+                double start = Time.realtimeSinceStartupAsDouble;
+                int chunk = sliced ? 1024 : 16384;
+                ReadOnlySpan<QuestSplatData> proxies = tree == null ? default : tree.Proxies;
+                do
                 {
-                    for (int offset = 0; offset < count; offset += chunk)
+                    if (offset < Count)
                     {
-                        int length = Math.Min(chunk, count - offset);
+                        int length = Math.Min(chunk, Count - offset);
                         int originals = Math.Clamp(originalCount - offset, 0, length);
-                        if (direct)
+                        if (view.Count > 0)
                         {
                             for (int j = 0; j < originals; ++j)
                             {
@@ -155,23 +240,23 @@ namespace SplatXR
                         }
                         for (int j = originals; j < length; ++j)
                             Store(offset + j, j, proxies[offset + j - originalCount]);
-                        if (packed) data.SetData(compact, 0, offset, length);
+                        if (compact != null) data.SetData(compact, 0, offset, length);
                         else data.SetData(full, 0, offset, length);
+                        offset += length;
+                    }
+                    else
+                    {
+                        Selection ??= new QuestSplatSelection(centers, radii, tree, weights?.Values, deferBounds: true);
+                        if (sliced && tree != null)
+                        {
+                            Job = new BoundsJob(Selection);
+                            return true;
+                        }
+                        if (Selection.BuildBounds(sliced ? 16 : int.MaxValue)) return true;
                     }
                 }
-                selection = new QuestSplatSelection(centers, radii, tree, weights?.Values);
-                properties.SetBuffer(DataId, data);
-                properties.SetInteger(OriginalCountId, originalCount);
-                material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
-                quad = new Mesh { name = "SplatXR Quest quad", hideFlags = HideFlags.HideAndDontSave };
-                quad.vertices = new[] { new Vector3(-1, -1), new Vector3(1, -1), new Vector3(-1, 1), new Vector3(1, 1) };
-                quad.triangles = new[] { 0, 2, 1, 2, 3, 1 };
-                quad.UploadMeshData(true);
-            }
-            catch
-            {
-                Dispose();
-                throw;
+                while (!sliced || (Time.realtimeSinceStartupAsDouble - start) * 1000 < budgetMs);
+                return false;
             }
         }
 
@@ -236,6 +321,7 @@ namespace SplatXR
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null)
         {
+            if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
             Matrix4x4 model = transform.localToWorldMatrix;
             var view = new View
@@ -434,6 +520,8 @@ namespace SplatXR
         {
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
+            boundsJob?.Discard();
+            boundsJob = null;
             data?.Dispose();
             foreach (var order in orders) order?.Dispose();
             DestroyOwned(quad);

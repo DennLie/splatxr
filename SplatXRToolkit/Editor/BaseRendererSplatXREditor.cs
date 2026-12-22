@@ -117,7 +117,7 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
+            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questPeripheralPriority", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
@@ -209,6 +209,10 @@ namespace SplatXR
             {
                 EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and the standard SplatXR or Radial Reveal shader. Editing uses the legacy renderer. Require Buffered hides splats on unsupported configurations during playback.", MessageType.Info);
             }
+            else if (renderer.QuestInitializing)
+            {
+                EditorGUILayout.HelpBox("Preparing binary splats. Drawing starts once the first complete view is ready.", MessageType.Info);
+            }
             else if (!renderer.QuestRendererActive && (renderer.questRequireBuffered || renderer.questUsePortalPair))
             {
                 EditorGUILayout.HelpBox("Buffered rendering is inactive. Mesh fallback is disabled.", MessageType.Warning);
@@ -297,6 +301,8 @@ namespace SplatXR
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questPacked"),
                     new GUIContent("Packed GPU Data", "Use 32 bytes per splat instead of 64. Lower precision may affect appearance."));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questInitializationBudgetMs"),
+                    new GUIContent("Binary Preparation (ms)", "Soft per-frame budget per renderer for binary upload and bounds. 0 loads synchronously. Validation and allocation can still stall. Wait for QuestSubmittedCount before starting a short effect."));
                 EditorGUILayout.PropertyField(lod, new GUIContent("Quest LoD", "Assign detail levels baked from this splat asset. Leave empty to render the original splats without budgets."));
 
                 var file = serializedObject.FindProperty("splatFilePath");

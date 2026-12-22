@@ -43,6 +43,8 @@ namespace SplatXR
         public float questFrustumPadding = 0.1f;
         [Tooltip("Pack GPU attributes into 32 bytes per splat. Requires extra shader math.")]
         public bool questPacked;
+        [Min(0), Tooltip("Soft main-thread budget per frame for binary splat preparation in Play Mode. A positive value also builds LoD bounds on a worker. Zero starts synchronous loading. Validation and allocation can still stall. No splats are drawn during preparation.")]
+        public float questInitializationBudgetMs;
         [Tooltip("Shrink the bounds of faint splats to reduce raster work. Contributions below 0.5/255 alpha can be lost and accumulate across layers.")]
         public bool questTrimEdges;
         [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
@@ -60,18 +62,30 @@ namespace SplatXR
 
         private QuestSplatRenderer questRenderer;
         private QuestLodAsset loadedLod, blockedLod;
+#if UNITY_EDITOR
+        private Hash128 preparingSourceHash, preparingLodHash;
+
+        // An in-place Play Mode reimport can keep both the reference and the
+        // splat count. Restart before mixing slices from different revisions.
+        private static Hash128 ImportHash(Object asset)
+        {
+            string path = asset != null ? AssetDatabase.GetAssetPath(asset) : null;
+            return string.IsNullOrEmpty(path) ? default : AssetDatabase.GetAssetDependencyHash(path);
+        }
+#endif
         private MeshRenderer meshRenderer;
         private bool questFailed;
         private Shader incompatibleQuestShader;
         // The TextAsset owns the binary payload. Reopen its slices only for
         // synchronous work on the main thread, never inside a sorting task.
         private int binaryCount;
-        public bool QuestRendererActive => questRenderer != null;
+        public bool QuestInitializing => questRenderer != null && !questRenderer.Ready;
+        public bool QuestRendererActive => questRenderer != null && questRenderer.Ready;
         public int QuestSubmittedCount => questRenderer != null && meshRenderer != null &&
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? questRenderer.SubmittedCount : 0;
         public float QuestSelectionMs => questRenderer?.SelectionMs ?? 0;
         public float QuestOrderAgeMs => questRenderer?.OrderAgeMs ?? 0;
-        public bool QuestLodActive => questRenderer?.LodActive ?? false;
+        public bool QuestLodActive => QuestRendererActive && questRenderer.LodActive;
         public int QuestProxyCount => questRenderer?.ProxyCount ?? 0;
         public float QuestEstimatedPixels => questRenderer?.EstimatedPixels ?? 0;
         public bool QuestOverBudget => questRenderer?.OverBudget ?? false;
@@ -349,20 +363,34 @@ namespace SplatXR
                         }
                         Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Using full detail.", this);
                     }
-                    if (binaryCount > 0)
+                    // Quest can be enabled after the legacy path loaded a binary asset.
+                    if (binaryCount == 0 && questInitializationBudgetMs > 0 &&
+                        QuestSplatBinary.TryOpen(splatFilePath, out var direct) && direct.Count == LoadedSplatCount)
+                        binaryCount = direct.Count;
+#if UNITY_EDITOR
+                    if (binaryCount > 0 && questInitializationBudgetMs > 0)
                     {
-                        if (!QuestSplatBinary.TryOpen(splatFilePath, out var view) || view.Count != binaryCount)
-                            throw new System.InvalidOperationException("The binary splat asset changed. Reload the renderer.");
-                        questRenderer = new QuestSplatRenderer(source, view, questPacked, tree);
-                        ClearMeshData();
+                        preparingSourceHash = ImportHash(splatFilePath);
+                        preparingLodHash = ImportHash(questLod);
                     }
-                    else
-                        questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
-                            covariances3_6, questPacked, tree);
+#endif
+                    questRenderer = new QuestSplatRenderer(source, LoadedSplatCount, questPacked, tree);
+                    if (binaryCount > 0) ClearMeshData();
                     // Do not wait for a transient fallback to allocate and upload
                     // a full mesh. Workers hold independent snapshots of their inputs.
                     DiscardMeshJobs();
                     mesh.Clear();
+                }
+                if (!questRenderer.Ready)
+                {
+                    QuestSplatBinary.View view = default;
+                    if (binaryCount > 0 && (!QuestSplatBinary.TryOpen(splatFilePath, out view) ||
+                        view.Count != binaryCount))
+                        throw new System.InvalidOperationException("The binary splat asset changed. Reload the renderer.");
+                    // Keep the buffered path while work remains. No partial draw or mesh fallback.
+                    if (!questRenderer.Prepare(view, positions, colors, opacities, covariances0_3,
+                        covariances3_6, binaryCount > 0 ? questInitializationBudgetMs : 0f))
+                        return true;
                 }
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
@@ -395,6 +423,10 @@ namespace SplatXR
         private void RenderFrame()
         {
             bool csvFileChanged = splatFilePath != lastCsvFile;
+#if UNITY_EDITOR
+            if (QuestInitializing && (preparingSourceHash != ImportHash(splatFilePath) ||
+                preparingLodHash != ImportHash(questLod))) csvFileChanged = true;
+#endif
             if (csvFileChanged)
             {
                 LoadFromCSV();

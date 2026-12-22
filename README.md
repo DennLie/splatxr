@@ -122,6 +122,12 @@ With the original CSV assigned, click **Bake Quest Binary** in the Inspector out
 
 Keep the original CSV and its Unity metadata in the project for physics conversion and **Rebuild Quest Binary**. After editing the CSV, rebuild the snapshot explicitly. Each bake preserves earlier files. Undo restores the previous assignment. To return to text input, assign the CSV and rebake any LoD. Check other references and `Resources` folders if both files are included in a player build.
 
+**Binary Preparation (ms)** defaults to zero for synchronous setup. A positive value spreads packing and buffer uploads over multiple frames while the rest of the scene runs. Try 3 ms per renderer and compare the longest frame with the time to the first visible splats. With baked LoD, a background job builds cell bounds from the uploaded centers and radii. Without LoD, bounds are prepared in small batches on the main thread. CSV loading and Edit Mode previews are unchanged.
+
+This is a soft main-thread budget. Source validation, memory allocation, a single batch or a driver call can exceed it. The entire dataset must still fit in memory. Budgets add up when several renderers start together. Returning the setting to zero finishes any remaining upload synchronously on the next update. An already running bounds job finishes in the background.
+
+While `QuestInitializing` is true the renderer stays hidden, including in portal cameras. `QuestRendererActive` turns true when the complete dataset is ready for selection. Wait for `QuestSubmittedCount > 0` in a visible view before starting a short reveal effect. The effect clock keeps advancing during preparation. Disabling the component or changing the source discards partial work. Call `LoadFromCSV()` to explicitly restart after modifying a source or hierarchy in place.
+
 In Play Mode the Quest path packs GPU records directly from the snapshot. It also reads the LoD proxy records in place. The five managed input arrays are allocated only if the legacy mesh path needs them. For one million original splats this avoids a 52 MB copy of input attributes. The snapshot itself remains resident. Use the `SplatXR.Quest.PackAndUpload` profiler marker to inspect initialization.
 
 #### Spatial detail and memory options

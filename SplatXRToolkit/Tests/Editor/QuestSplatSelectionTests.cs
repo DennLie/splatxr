@@ -73,6 +73,36 @@ namespace SplatXR.Tests
             Assert.AreEqual(ushort.MaxValue, previous);
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void SlicedBoundsMatchSynchronousSelectionAndHidePartialResults(bool lod)
+        {
+            var cells = new[] { new QuestLodCell(0, 256, 0), new QuestLodCell(256, 1, 84) };
+            var indices = new int[257];
+            for (int i = 0; i < indices.Length; ++i) indices[i] = i;
+            var tree = lod ? new QuestLodTree(indices, cells, new QuestSplatData[87]) : null;
+            var centers = new Vector3[lod ? 344 : 257];
+            var radii = new float[centers.Length];
+            for (int i = 0; i < centers.Length; ++i)
+            {
+                centers[i] = (i - 128) * Vector3.right;
+                radii[i] = (i % 7) * .125f;
+            }
+            var weights = new[] { Vector4.one, Vector4.one };
+            var direct = new QuestSplatSelection(centers, radii, tree, weights);
+            var sliced = new QuestSplatSelection(centers, radii, tree, weights, deferBounds: true);
+            Assert.Throws<ArgumentOutOfRangeException>(() => sliced.BuildBounds(0));
+            Assert.IsFalse(sliced.BuildBounds(1));
+            Assert.Throws<InvalidOperationException>(() => Select(sliced));
+            Assert.IsTrue(sliced.BuildBounds(int.MaxValue));
+            Assert.IsTrue(sliced.BuildBounds(1));
+            Assert.AreEqual(direct.LocalBounds, sliced.LocalBounds);
+            var left = new[] { new Plane(Vector3.right, -75f) };
+            int count = Select(direct, left);
+            Assert.AreEqual(count, Select(sliced, left));
+            for (int i = 0; i < count; ++i) Assert.AreEqual(direct.Order[i], sliced.Order[i]);
+        }
+
         [Test]
         public void BlockRoundingDoesNotCullAPointJustInsideTheFrustum()
         {
