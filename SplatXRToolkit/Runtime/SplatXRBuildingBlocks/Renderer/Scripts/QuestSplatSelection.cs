@@ -240,7 +240,7 @@ namespace SplatXR
                 {
                     for (int i = start; i < end; ++i)
                     {
-                        Vector3 center = centers[i];
+                        ref readonly Vector3 center = ref centers[i];
                         float x = localToWorld.m00 * center.x + localToWorld.m03;
                         float y = localToWorld.m11 * center.y + localToWorld.m13;
                         float z = localToWorld.m22 * center.z + localToWorld.m23;

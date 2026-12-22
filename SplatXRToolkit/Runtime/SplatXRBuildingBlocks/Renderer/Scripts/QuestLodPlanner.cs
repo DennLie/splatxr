@@ -268,7 +268,8 @@ namespace SplatXR
             return true;
         }
 
-        private static bool Higher(Step a, Step b) =>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static bool Higher(in Step a, in Step b) =>
             a.Score > b.Score || (a.Score == b.Score && a.Cell < b.Cell);
 
         private float Score(int cell)
