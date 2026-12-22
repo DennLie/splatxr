@@ -59,6 +59,8 @@ namespace SplatXR
         private Task<int> pending;
         private View lastView;
         private double startedAt, displayedAt;
+        private QuestTurnTracker turnTracker;
+        private bool sampledStereo;
         private bool hasView;
         private float workerMs;
 
@@ -205,20 +207,23 @@ namespace SplatXR
             public Matrix4x4 Matrix, Left, Right;
             public Vector3 Eye, CropMin, CropMax, Rotation;
             public Quaternion InverseCropRotation;
-            public bool Stereo, Crop;
+            public bool Stereo, Crop, Predicting;
             public float Padding;
             public QuestLodView Lod;
 
             public bool Matches(in View other) =>
                 Matrix == other.Matrix && Left == other.Left && Right == other.Right &&
                 Eye == other.Eye && Stereo == other.Stereo && Padding == other.Padding &&
+                // A turn can cross the same pose twice with opposite velocities.
+                !Predicting && !other.Predicting &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
         }
 
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
-            bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget)
+            bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
+            QuestTurnMode turnMode = QuestTurnMode.Standard)
         {
             Matrix4x4 model = transform.localToWorldMatrix;
             var view = new View
@@ -229,10 +234,25 @@ namespace SplatXR
             };
             int height = LodActive ? camera.scaledPixelHeight : 0;
             int width = LodActive ? camera.scaledPixelWidth : 0;
+            // Track every pose, even if a worker owns the previous snapshot.
+            // Publishing the last unpredicted view after a stop must also count
+            // as a change when the camera matrices haven't moved again.
+            QuestTurn hint = default;
+            if (sampledStereo != view.Stereo) turnTracker = default;
+            sampledStereo = view.Stereo;
+            if (turnMode != QuestTurnMode.Standard && LodActive && !camera.orthographic)
+            {
+                var motion = turnTracker.Sample(camera.GetInstanceID(), Time.realtimeSinceStartupAsDouble, camera.transform.rotation);
+                interval = motion.Interval(interval);
+                hint = motion.DetailHint(turnMode);
+                view.Predicting = hint.Predicting;
+            }
+            else turnTracker = default;
+            Matrix4x4 lp = default, rp = default;
             if (view.Stereo)
             {
-                var lp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left);
-                var rp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right);
+                lp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left);
+                rp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right);
                 view.Left = lp * camera.GetStereoViewMatrix(Camera.StereoscopicEye.Left);
                 view.Right = rp * camera.GetStereoViewMatrix(Camera.StereoscopicEye.Right);
                 if (LodActive)
@@ -241,14 +261,18 @@ namespace SplatXR
                     if (eyeHeight > 0) height = eyeHeight;
                     int eyeWidth = UnityEngine.XR.XRSettings.eyeTextureWidth;
                     if (eyeWidth > 0) width = eyeWidth;
-                    view.Lod.Left = new QuestLodEye(view.Left, lp);
-                    view.Lod.Right = new QuestLodEye(view.Right, rp);
+                    view.Lod.Left = new QuestLodEye(view.Left, lp, hint);
+                    view.Lod.Right = new QuestLodEye(view.Right, rp, hint);
                 }
             }
             else
             {
                 view.Left = camera.cullingMatrix;
-                if (LodActive) view.Lod.Left = new QuestLodEye(view.Left, camera.projectionMatrix);
+                if (LodActive)
+                {
+                    lp = camera.projectionMatrix;
+                    view.Lod.Left = new QuestLodEye(view.Left, lp, hint);
+                }
             }
             if (LodActive)
             {
@@ -284,8 +308,8 @@ namespace SplatXR
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
                 // The worker never touches a camera, material, mesh or graphics buffer.
-                ExtractPlanes(view.Left, left);
-                if (view.Stereo) ExtractPlanes(view.Right, right);
+                ExtractPlanes(view.Left, left, hint.Limits(lp, false));
+                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false));
                 startedAt = now;
                 view.InverseCropRotation = crop ? Quaternion.Inverse(Quaternion.Euler(rotation)) : Quaternion.identity;
                 lastView = view;
@@ -317,12 +341,9 @@ namespace SplatXR
             }
         }
 
-        private static void ExtractPlanes(Matrix4x4 clip, Plane[] planes)
+        private static void ExtractPlanes(Matrix4x4 clip, Plane[] planes, Vector4 limits)
         {
-            // Reserve angular headroom for motion between asynchronous updates.
-            clip.SetRow(0, clip.GetRow(0) / 1.15f);
-            clip.SetRow(1, clip.GetRow(1) / 1.15f);
-            GeometryUtility.CalculateFrustumPlanes(clip, planes);
+            GeometryUtility.CalculateFrustumPlanes(QuestTurn.Expand(clip, limits), planes);
         }
 
         internal static Bounds WorldBounds(Bounds bounds, Matrix4x4 matrix, float padding)

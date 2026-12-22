@@ -27,6 +27,8 @@ namespace SplatXR
         public bool useQuestRenderer;
         [Min(0), Tooltip("Minimum seconds between view-dependent selection and sorting updates.")]
         public float questSortInterval = 0.033f;
+        [Tooltip("With baked LoD, shorten the minimum sort interval to 20 ms during turns if it is longer. Anticipate also prepares extra detail ahead of sustained rotation. This can increase CPU and GPU load.")]
+        public QuestTurnMode questTurnMode;
         [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
         public float questFrustumPadding = 0.1f;
         [Tooltip("Pack GPU attributes into 32 bytes per splat. Requires extra shader math.")]
@@ -288,7 +290,7 @@ namespace SplatXR
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f);
+                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode);
                 return true;
             }
             catch (System.Exception exception)

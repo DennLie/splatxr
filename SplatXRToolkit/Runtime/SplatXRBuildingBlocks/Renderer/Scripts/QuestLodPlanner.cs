@@ -16,11 +16,13 @@ namespace SplatXR
     {
         private readonly Matrix4x4 clip;
         private readonly Vector4 lens;
+        private readonly Vector4 detail;
 
-        public QuestLodEye(Matrix4x4 clip, Matrix4x4 projection)
+        public QuestLodEye(Matrix4x4 clip, Matrix4x4 projection, QuestTurn turn = default)
         {
             this.clip = clip;
             lens = new Vector4(projection.m00, projection.m11, projection.m02, projection.m12);
+            detail = turn.Limits(projection, true);
         }
 
         public QuestCellProjection Project(Vector3 center, float extent, in QuestLodView view)
@@ -33,8 +35,9 @@ namespace SplatXR
             float distance2 = point.w * point.w + u * u + v * v;
             // Frustum padding protects fast head turns. Keep most of the detail
             // budget for cells actually in view, including the other eye's view.
-            float priority = point.w >= view.Near && Math.Abs(point.x) <= 1.1f * point.w &&
-                Math.Abs(point.y) <= 1.1f * point.w ? 1f : 0.05f;
+            float priority = point.w >= view.Near &&
+                point.x >= detail.x * point.w && point.x <= detail.y * point.w &&
+                point.y >= detail.z * point.w && point.y <= detail.w * point.w ? 1f : 0.05f;
             var result = new QuestCellProjection
             {
                 AngularScale = priority * focal * focal / Math.Max(0.000001f, distance2)
