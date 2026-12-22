@@ -46,6 +46,7 @@ Shader "SplatXR/SplatEffectRadialReveal"
             #pragma fragment frag
             #pragma multi_compile_local _ SPLATXR_BUFFERED
             #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_PAGED
             #pragma multi_compile_local_vertex _ SPLATXR_TRIM
             #pragma multi_compile_local _ SPLATXR_DENSE_PROXIES
             #pragma target 4.5 SPLATXR_BUFFERED

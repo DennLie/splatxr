@@ -22,6 +22,100 @@ namespace SplatXR.Tests
         private const string Outside = "200,0,2,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
 
         [UnityTest]
+        public IEnumerator PagedPackedUploadPreservesDepthOrderAndReveal() => CheckPages(true);
+
+        [UnityTest]
+        public IEnumerator PagedFullUploadPreservesDepthOrderAndReveal() => CheckPages(false);
+
+        private static IEnumerator CheckPages(bool packed)
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.maxComputeBufferInputsVertex < 4 ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || GraphicsSettings.currentRenderPipeline != null)
+                Assert.Ignore("Requires four vertex buffer inputs and the built-in pipeline.");
+
+            var camera = new GameObject("Paged splats camera").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Paged splats");
+            var shader = Shader.Find("SplatXR/SplatShader");
+            var source = new Material(shader);
+            try
+            {
+                // Three overlapping splats at global indices 0, 2, 4. The
+                // correct draw order is 2, 4, 0, independent of page size.
+                var outside = new Vector3(200, 0, 2);
+                var positions = new[] { Vector3.forward * 2, outside, Vector3.forward * 4, outside, Vector3.forward * 3 };
+                var colors = new[] { Vector3.right, Vector3.one, Vector3.up, Vector3.one, Vector3.forward };
+                var alpha = new[] { .5f, 1, .5f, 1, .5f };
+                var a = new Vector3[5];
+                var b = new Vector3[5];
+                for (int i = 0; i < 5; ++i)
+                {
+                    a[i] = new Vector3(.01f, 0, 0);
+                    b[i] = new Vector3(.01f, 0, .01f);
+                }
+
+                foreach (int capacity in new[] { 2, 3, 5 })
+                {
+                    source.shader = shader;
+                    int stride = packed ? QuestPackedSplatData.Stride : 64;
+                    using var renderer = new QuestSplatRenderer(source, 5, packed, null, capacity * stride + 1);
+                    float budget = capacity == 2 ? .0001f : 0;
+                    int steps = 1;
+                    while (!renderer.Prepare(default, positions, colors, alpha, a, b, budget))
+                    {
+                        Assert.IsFalse(renderer.Ready);
+                        Assert.AreEqual(0, renderer.SubmittedCount);
+                        Assert.Less(++steps, 16);
+                        yield return null;
+                    }
+                    if (budget == 0) Assert.AreEqual(1, steps);
+                    Assert.IsTrue(renderer.Ready);
+
+                    IEnumerator CheckColor(bool hidden)
+                    {
+                        Color c = default;
+                        for (int f = 0; f < 60; ++f)
+                        {
+                            renderer.Render(camera, source, scene.transform, 0, 0, false, default, default, default,
+                                0, 0, trimEdges: true);
+                            camera.Render();
+                            c = ReadCenter(target, pixel);
+                            if (renderer.SubmittedCount == 3 && (hidden ? c.maxColorComponent < .01f :
+                                Mathf.Abs(c.r - .5f) < .02f && Mathf.Abs(c.g - .125f) < .02f &&
+                                Mathf.Abs(c.b - .25f) < .02f)) yield break;
+                            yield return null;
+                        }
+                        Assert.Fail($"Unexpected blend at capacity {capacity}, hidden={hidden}: {c}");
+                    }
+
+                    yield return CheckColor(false);
+                    source.shader = renderer.SplatShader = Shader.Find("SplatXR/SplatEffectRadialReveal");
+                    source.SetFloat("_EffectActive", 1);
+                    source.SetFloat("_EffectTime", 0);
+                    yield return CheckColor(true);
+                    source.SetFloat("_EffectTime", 1);
+                    yield return CheckColor(false);
+                    Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_PAGED"));
+                    yield return null;
+                }
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(scene);
+                Object.Destroy(target);
+                Object.Destroy(pixel);
+                Object.Destroy(source);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator DrawsSelectedIdAndRestoresMeshAfterSwitch() => CheckRenderer(false);
 
 #if UNITY_EDITOR

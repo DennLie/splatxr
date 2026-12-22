@@ -40,6 +40,33 @@ struct SplatData
 #endif
 
 StructuredBuffer<SplatData> _SplatData;
+#if defined(SPLATXR_PAGED)
+StructuredBuffer<SplatData> _SplatPage1;
+StructuredBuffer<SplatData> _SplatPage2;
+uint _SplatPageSize;
+#endif
+
+SplatData loadSplat(uint id)
+{
+    #if defined(SPLATXR_PAGED)
+    // Keep individual buffer reads inside their valid range. Never split the
+    // transparent draw or remap the global ID used for proxy coverage below.
+    SplatData record = (SplatData)0;
+    UNITY_BRANCH if (id < _SplatPageSize)
+        record = _SplatData[id];
+    else
+    {
+        uint next = id - _SplatPageSize;
+        UNITY_BRANCH if (next < _SplatPageSize)
+            record = _SplatPage1[next];
+        else
+            record = _SplatPage2[next - _SplatPageSize];
+    }
+    return record;
+    #else
+    return _SplatData[id];
+    #endif
+}
 StructuredBuffer<uint> _SplatOrder;
 float _SplatBackdropStartSq;
 #if defined(SPLATXR_DENSE_PROXIES)
@@ -142,7 +169,7 @@ v2f vert (appdata v)
         uint orderIndex = v.instanceID;
     #endif
     uint splatIndex = _SplatOrder[orderIndex];
-    SplatData splat = _SplatData[splatIndex];
+    SplatData splat = loadSplat(splatIndex);
     #if defined(SPLATXR_PACKED)
     float3 centerPos = asfloat(splat.centerRG.xyz);
     float opacity = f16tof32(splat.blueOpacityL.x >> 16);

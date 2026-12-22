@@ -7,6 +7,34 @@ namespace SplatXR.Tests
     public class QuestSplatDataTests
     {
         [Test]
+        public void PageCapacityIncludesProxiesAndUsesWholeRecords()
+        {
+            const long limit = 128L * 1024 * 1024;
+            const int count = 3224604 + 1058074;
+            int packed = QuestSplatRenderer.RecordsPerPage(count, QuestPackedSplatData.Stride, limit, 4);
+            Assert.AreEqual(4194304, packed);
+            Assert.AreEqual(88374, count - packed);
+            int full = QuestSplatRenderer.RecordsPerPage(count, 64, limit, 4);
+            Assert.AreEqual(2097152, full);
+            Assert.AreEqual(88374, count - 2 * full);
+            Assert.AreEqual(7, QuestSplatRenderer.RecordsPerPage(14, 32, 255, 4));
+            Assert.AreEqual(7, QuestSplatRenderer.RecordsPerPage(21, 32, 255, 4));
+            Assert.AreEqual(4194304, QuestSplatRenderer.RecordsPerPage(4194304, 32, limit, 2));
+            Assert.AreEqual(1, QuestSplatRenderer.RecordsPerPage(1, 64, long.MaxValue, 2));
+        }
+
+        [Test]
+        public void PageCapacityRejectsMissingSlotsOrOversizedSourcesBeforeAllocation()
+        {
+            Assert.Throws<System.NotSupportedException>(() => QuestSplatRenderer.RecordsPerPage(1, 32, 31, 4));
+            Assert.Throws<System.NotSupportedException>(() => QuestSplatRenderer.RecordsPerPage(1, 32, 32, 1));
+            Assert.Throws<System.NotSupportedException>(() => QuestSplatRenderer.RecordsPerPage(8, 32, 255, 3));
+            Assert.Throws<System.NotSupportedException>(() => QuestSplatRenderer.RecordsPerPage(22, 32, 255, 8));
+            Assert.Throws<System.NotSupportedException>(() => QuestSplatRenderer.RecordsPerPage(int.MaxValue, 64, 1L << 31, 4));
+            Assert.Throws<System.ArgumentOutOfRangeException>(() => QuestSplatRenderer.RecordsPerPage(1, 0, 64, 4));
+        }
+
+        [Test]
         public void PackedRecordMatchesShaderStrideAndReflectsCovariance()
         {
             var data = new QuestSplatData(new Vector3(1, 2, 3), Vector3.right, 0.75f,

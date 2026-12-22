@@ -40,6 +40,9 @@ namespace SplatXR
     internal sealed class QuestSplatRenderer : IDisposable
     {
         private static readonly int DataId = Shader.PropertyToID("_SplatData");
+        private static readonly int Page1Id = Shader.PropertyToID("_SplatPage1");
+        private static readonly int Page2Id = Shader.PropertyToID("_SplatPage2");
+        private static readonly int PageSizeId = Shader.PropertyToID("_SplatPageSize");
         private static readonly int OrderId = Shader.PropertyToID("_SplatOrder");
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
@@ -56,7 +59,7 @@ namespace SplatXR
         private Upload upload;
         private BoundsJob boundsJob;
         public bool Ready => selection != null;
-        private GraphicsBuffer data;
+        private readonly GraphicsBuffer[] pages;
         private Material material;
         private Mesh quad;
         private int front;
@@ -80,6 +83,7 @@ namespace SplatXR
             (shader == Shader.Find("SplatXR/SplatShader") || shader == Shader.Find("SplatXR/SplatEffectRadialReveal")) &&
             shader.keywordSpace.FindKeyword("SPLATXR_BUFFERED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PACKED").isValid &&
+            shader.keywordSpace.FindKeyword("SPLATXR_PAGED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_TRIM").isValid;
 
         public bool Packed { get; }
@@ -94,17 +98,48 @@ namespace SplatXR
         public static bool IsSupported => SystemInfo.supportsInstancing &&
             SystemInfo.graphicsShaderLevel >= 45 && SystemInfo.maxComputeBufferInputsVertex >= 2;
 
-        public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree)
+        // The global order needs one vertex buffer input. The paged shader
+        // declares three more, even when only the first two pages are needed.
+        internal static int RecordsPerPage(int count, int stride, long maxBytes, int inputs)
+        {
+            if (count <= 0 || stride <= 0) throw new ArgumentOutOfRangeException();
+            long capacity = maxBytes / stride;
+            if (capacity < 1 || inputs < 2)
+                throw new NotSupportedException("Insufficient GPU storage for splat data and draw order.");
+            if (count <= capacity) return count;
+            if (inputs < 4)
+                throw new NotSupportedException("Paged splats require four vertex buffer inputs including draw order.");
+            if (count > 3 * capacity)
+                throw new NotSupportedException($"{count} splats including proxies exceed three GPU pages " +
+                    $"of {capacity} records each. Enable packing or reduce the source size.");
+            return (int)capacity;
+        }
+
+        public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree,
+            long maxPageBytes = long.MaxValue)
         {
             Packed = packed;
             LodActive = tree != null;
             if (originalCount <= 0) throw new ArgumentException("Expected a nonempty splat source.");
-            upload = new Upload(originalCount, packed, tree);
+            int count = checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
+            int stride = packed ? QuestPackedSplatData.Stride : 64;
+            int capacity = RecordsPerPage(count, stride, Math.Min(maxPageBytes, SystemInfo.maxGraphicsBufferSize),
+                SystemInfo.maxComputeBufferInputsVertex);
+            pages = new GraphicsBuffer[1 + (count - 1) / capacity];
+            upload = new Upload(originalCount, packed, tree, count);
             try
             {
-                data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, upload.Count,
-                    packed ? QuestPackedSplatData.Stride : 64);
-                properties.SetBuffer(DataId, data);
+                for (int i = 0; i < pages.Length; ++i)
+                    pages[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                        Math.Min(capacity, count - i * capacity), stride);
+                properties.SetBuffer(DataId, pages[0]);
+                if (pages.Length > 1)
+                {
+                    properties.SetInteger(PageSizeId, capacity);
+                    properties.SetBuffer(Page1Id, pages[1]);
+                    // Bind every declared slot. No ID addresses the unused last page.
+                    properties.SetBuffer(Page2Id, pages.Length == 3 ? pages[2] : pages[0]);
+                }
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
                 quad = new Mesh { name = "SplatXR Quest quad", hideFlags = HideFlags.HideAndDontSave };
@@ -119,7 +154,7 @@ namespace SplatXR
             }
         }
 
-        // A partial upload owns the same buffer as the final draw. No camera
+        // A partial upload owns the same pages as the final draw. No camera
         // or selection worker can see its contents until all bounds are ready.
         public bool Prepare(QuestSplatBinary.View view, Vector3[] positions, Vector3[] colors,
             float[] opacities, Vector3[] covA, Vector3[] covB, float budgetMs)
@@ -134,7 +169,7 @@ namespace SplatXR
             }
             using (PackMarker.Auto())
             {
-                if (!upload.Advance(data, view, positions, colors, opacities, covA, covB, budgetMs))
+                if (!upload.Advance(pages, view, positions, colors, opacities, covA, covB, budgetMs))
                     return false;
             }
             boundsJob = upload.Job;
@@ -186,11 +221,10 @@ namespace SplatXR
             public BoundsJob Job { get; private set; }
             public QuestSplatSelection Selection { get; private set; }
 
-            public Upload(int originalCount, bool packed, QuestLodTree tree)
+            public Upload(int originalCount, bool packed, QuestLodTree tree, int count)
             {
                 this.originalCount = originalCount;
                 this.tree = tree;
-                int count = checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
                 int chunk = Math.Min(16384, count);
                 if (packed) compact = new QuestPackedSplatData[chunk];
                 else full = new QuestSplatData[chunk];
@@ -208,7 +242,7 @@ namespace SplatXR
                 if (weights != null) weights.Add(QuestLodPlanner.Weight(record));
             }
 
-            public bool Advance(GraphicsBuffer data, QuestSplatBinary.View view, Vector3[] positions,
+            public bool Advance(GraphicsBuffer[] pages, QuestSplatBinary.View view, Vector3[] positions,
                 Vector3[] colors, float[] opacities, Vector3[] covA, Vector3[] covB, float budgetMs)
             {
                 bool sliced = budgetMs > 0 && float.IsFinite(budgetMs);
@@ -219,7 +253,13 @@ namespace SplatXR
                 {
                     if (offset < Count)
                     {
-                        int length = Math.Min(chunk, Count - offset);
+                        // Only the GPU write offset is page-local. Source IDs, cell
+                        // weights, bounds and the transparent draw order stay global.
+                        int capacity = pages[0].count;
+                        int page = offset / capacity;
+                        int local = offset - page * capacity;
+                        GraphicsBuffer data = pages[page];
+                        int length = Math.Min(chunk, data.count - local);
                         int originals = Math.Clamp(originalCount - offset, 0, length);
                         if (view.Count > 0)
                         {
@@ -240,8 +280,8 @@ namespace SplatXR
                         }
                         for (int j = originals; j < length; ++j)
                             Store(offset + j, j, proxies[offset + j - originalCount]);
-                        if (compact != null) data.SetData(compact, 0, offset, length);
-                        else data.SetData(full, 0, offset, length);
+                        if (compact != null) data.SetData(compact, 0, local, length);
+                        else data.SetData(full, 0, local, length);
                         offset += length;
                     }
                     else
@@ -457,6 +497,8 @@ namespace SplatXR
                 material.CopyPropertiesFromMaterial(source);
                 material.enableInstancing = true;
                 material.EnableKeyword("SPLATXR_BUFFERED");
+                if (pages.Length > 1) material.EnableKeyword("SPLATXR_PAGED");
+                else material.DisableKeyword("SPLATXR_PAGED");
                 if (Packed) material.EnableKeyword("SPLATXR_PACKED");
                 else material.DisableKeyword("SPLATXR_PACKED");
                 if (denseProxies && ProxyCount > 0) material.EnableKeyword("SPLATXR_DENSE_PROXIES");
@@ -522,7 +564,7 @@ namespace SplatXR
             // without blocking the main thread or writing to a replacement renderer.
             boundsJob?.Discard();
             boundsJob = null;
-            data?.Dispose();
+            foreach (var page in pages) page?.Dispose();
             foreach (var order in orders) order?.Dispose();
             DestroyOwned(quad);
             DestroyOwned(material);
