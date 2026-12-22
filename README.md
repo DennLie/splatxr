@@ -98,9 +98,24 @@ Select **Base Renderer** and check **Quest Renderer (Experimental)** in the buil
 - **Quest Sort Interval** sets the minimum time between updates when the view changes (default 0.033 seconds). The last completed order is drawn while a worker computes the next one. **Quest Frustum Padding** adds a margin in world units (default 0.1) to cover head motion. Increase it if splats appear late at the edges during fast turns.
 - The Inspector reports **Submitted / Loaded**, CPU **Selection Time** and **Order Age**. Submitted counts the instances sent to the GPU. The shader may still discard splats. Order age measures time since the view snapshot and can grow while stationary.
 
-The renderer uploads each splat once as a 64-byte record. A worker checks blocks of 256 against both eye frusta, tests individual bounds and cropping, then uses a stable 16-bit counting sort on distance from the head. Only the resulting 32-bit IDs are uploaded to alternating buffers. One instanced quad draw uses the same order for both eyes and projects each eye separately. GPU storage for these buffers is about 72 MB per million loaded splats, plus CPU data, import memory and driver overhead.
+The renderer uploads static attributes once in chunks of up to 16,384 records. A worker checks blocks of up to 256 against both eye frusta, tests individual bounds and cropping, then uses a stable 16-bit counting sort on distance from the head. Only the resulting 32-bit IDs are uploaded to alternating buffers. One instanced quad draw uses the same order for both eyes and projects each eye separately.
 
-The whole CSV still loads at startup. Spatial LoD, streaming and a per-frame pixel budget are future work. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
+#### Spatial detail and memory options
+
+1. Select the Base Renderer with **Quest Renderer** enabled. Click **Bake Quest LoD** outside Play Mode. This creates a separate binary Unity asset beside the CSV, or in `Assets` for a package source. Keep the CSV assigned. Rebake after changing its contents. A mismatched asset falls back to original splats.
+2. Start with **Splat Budget** at 300,000 and **Pixel Budget (MP)** at 0. Tune the budgets in Play Mode. Each setting applies per renderer. Zero disables that limit. Clear **Quest LoD** for the original unbudgeted order. The existing distance-based LoD Renderer remains separate.
+3. Optionally enable **Packed GPU Data** before entering Play Mode. This halves the attribute stride from 64 to 32 bytes. Positions retain float32 precision. Colors and opacity use half precision. A scaled triangular factor represents the covariance. Compare image quality and GPU time on the target device because decoding costs additional vertex operations.
+
+The bake groups nearby centers into cells, each with original splats and three coarser levels. Each group of 4, 16 or 64 originals contributes one representative. Coarse levels can lose isolated details, and transitions can be visible. The runtime starts with one coarse level per visible cell, then refines according to projected spacing in the more demanding eye. It sorts all chosen splats together. The count target reserves entire cells before individual rejection, so the submitted count can be lower. When even minimum coverage exceeds a target, the Inspector warns and the renderer retains coverage.
+
+**Pixel Budget (MP)** estimates overlapping quad megapixels summed across the eyes. It uses covariance, cell extent, projection and viewport clipping. It is an approximate cost model. A very low budget can noticeably degrade the image. Monitor on-device GPU time when tuning it.
+
+| Static GPU buffers per million originals, including both order buffers | Full precision | Packed |
+|---|---:|---:|
+| Original data only | 72 MB | 40 MB |
+| With all three proxy levels | ~93 MB | ~50.5 MB |
+
+These are decimal MB for the buffers alone. CPU arrays, the CSV, baked asset, import scratch space and driver memory are additional. The entire dataset still loads at startup. The CSV parser scans spans without allocating per-field strings. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
 
 #### Validation
 

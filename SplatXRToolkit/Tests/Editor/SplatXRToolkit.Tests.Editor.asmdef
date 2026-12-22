@@ -1,8 +1,12 @@
 {
     "name": "SplatXRToolkit.Tests.Editor",
     "rootNamespace": "SplatXR.Tests",
-    "references": ["SplatXRToolkit.Runtime"],
+    "references": ["SplatXRToolkit.Runtime", "SplatXRToolkit.Editor"],
     "includePlatforms": ["Editor"],
     "optionalUnityReferences": ["TestAssemblies"],
+    "defineConstraints": ["SPLATXR_TEST_FRAMEWORK"],
+    "versionDefines": [
+        { "name": "com.unity.test-framework", "expression": "1.0.0", "define": "SPLATXR_TEST_FRAMEWORK" }
+    ],
     "autoReferenced": false
 }

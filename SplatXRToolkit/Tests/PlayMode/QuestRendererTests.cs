@@ -58,6 +58,20 @@ namespace SplatXR.Tests
                 Assert.Greater(center.r, 0.6f, $"Unexpected center pixel {center}");
                 Assert.Less(center.g + center.b, 0.1f);
 
+                renderer.questPacked = true;
+                yield return null;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                for (int i = 0; i < 30; ++i)
+                {
+                    yield return null;
+                    if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                    if (ReadCenter(target, pixel).r > 0.6f) break;
+                }
+                Color packed = ReadCenter(target, pixel);
+                Assert.AreEqual(center.r, packed.r, 0.02f);
+                Assert.Less(packed.g + packed.b, 0.1f);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_PACKED"));
+
                 renderer.SetCropBounds(Vector3.zero, Vector3.one);
                 renderer.SetCroppingEnabled(true);
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 0);

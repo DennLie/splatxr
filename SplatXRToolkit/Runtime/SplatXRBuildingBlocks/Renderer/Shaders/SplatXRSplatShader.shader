@@ -42,6 +42,7 @@ Shader "SplatXR/SplatShader"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma multi_compile_local _ SPLATXR_PACKED
             #pragma target 4.5 SPLATXR_BUFFERED
 
             #if defined(SPLATXR_BUFFERED)
@@ -52,6 +53,26 @@ Shader "SplatXR/SplatShader"
             #include "UnityCG.cginc"
 
             #if defined(SPLATXR_BUFFERED)
+            #if defined(SPLATXR_PACKED)
+            // QuestPackedSplatData: float32 XYZ, half4 RGBA, scaled half6 L.
+            struct SplatData
+            {
+                uint4 centerRG;
+                uint4 blueOpacityL;
+            };
+
+            float3x3 unpackCholesky(uint3 pairs)
+            {
+                // Diagonal sign bits hold the shared exponent bin (see QuestSplatPacking).
+                uint bin = ((pairs.x >> 15) & 1u) | ((pairs.y >> 14) & 2u) | ((pairs.z >> 13) & 4u);
+                float scale = asfloat((55u + 18u * bin) << 23);
+                float3 diagonal = f16tof32(pairs & 0x7fffu) * scale;
+                float3 off = f16tof32(pairs >> 16) * scale;
+                return float3x3(diagonal.x, 0, 0,
+                                off.x, diagonal.y, 0,
+                                off.y, off.z, diagonal.z);
+            }
+            #else
             struct SplatData
             {
                 float4 centerOpacity;
@@ -59,6 +80,7 @@ Shader "SplatXR/SplatShader"
                 float4 covA;
                 float4 covB;
             };
+            #endif
 
             StructuredBuffer<SplatData> _SplatData;
             StructuredBuffer<uint> _SplatOrder;
@@ -148,11 +170,17 @@ Shader "SplatXR/SplatShader"
                     uint orderIndex = v.instanceID;
                 #endif
                 SplatData splat = _SplatData[_SplatOrder[orderIndex]];
+                #if defined(SPLATXR_PACKED)
+                float3 centerPos = asfloat(splat.centerRG.xyz);
+                float opacity = f16tof32(splat.blueOpacityL.x >> 16);
+                float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
+                #else
                 float3 centerPos = splat.centerOpacity.xyz;
                 float opacity = splat.centerOpacity.w;
                 float3 color = splat.color.xyz;
                 float3 covA = splat.covA.xyz;
                 float3 covB = splat.covB.xyz;
+                #endif
                 float4x4 localToWorld = _SplatLocalToWorld;
             #else
                 float3 centerPos = v.centerPos;
@@ -205,6 +233,14 @@ Shader "SplatXR/SplatShader"
                 float3 T0 = mul(J0, MV);
                 float3 T1 = mul(J1, MV);
 
+            #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+                // Project the factor directly: T (L L^T) T^T = (T L) (T L)^T.
+                float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
+                T0 = mul(T0, L);
+                T1 = mul(T1, L);
+                float3 VrkT0 = T0;
+                float3 VrkT1 = T1;
+            #else
                 float3x3 Vrk = float3x3(
                     covA.x, covA.y, covA.z,
                     covA.y, covB.x, covB.y,
@@ -212,6 +248,7 @@ Shader "SplatXR/SplatShader"
                 );
                 float3 VrkT0 = mul(Vrk, T0);
                 float3 VrkT1 = mul(Vrk, T1);
+            #endif
 
                 float scale2 = _ScaleFactor * _ScaleFactor;
                 float a = dot(T0, VrkT0) * scale2 + 0.3;

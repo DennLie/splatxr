@@ -29,8 +29,17 @@ namespace SplatXR
         public float questSortInterval = 0.033f;
         [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
         public float questFrustumPadding = 0.1f;
+        [Tooltip("Pack GPU attributes into 32 bytes per splat. Requires extra shader math.")]
+        public bool questPacked;
+        [Tooltip("Optional spatial detail levels baked from this renderer's CSV.")]
+        public QuestLodAsset questLod;
+        [Min(0), Tooltip("Target instances per view with a baked hierarchy. Zero disables the limit.")]
+        public int questSplatBudget = 300000;
+        [Min(0), Tooltip("Estimated quad megapixels across both eyes. Zero disables the limit.")]
+        public float questPixelBudget;
 
         private QuestSplatRenderer questRenderer;
+        private QuestLodAsset loadedLod;
         private MeshRenderer meshRenderer;
         private bool questFailed;
         public bool QuestRendererActive => questRenderer != null;
@@ -38,6 +47,10 @@ namespace SplatXR
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? questRenderer.SubmittedCount : 0;
         public float QuestSelectionMs => questRenderer?.SelectionMs ?? 0;
         public float QuestOrderAgeMs => questRenderer?.OrderAgeMs ?? 0;
+        public bool QuestLodActive => questRenderer?.LodActive ?? false;
+        public int QuestProxyCount => questRenderer?.ProxyCount ?? 0;
+        public float QuestEstimatedPixels => questRenderer?.EstimatedPixels ?? 0;
+        public bool QuestOverBudget => questRenderer?.OverBudget ?? false;
 
         [HideInInspector]
         public Material material;
@@ -194,6 +207,7 @@ namespace SplatXR
             if (questRenderer == null) return;
             questRenderer.Dispose();
             questRenderer = null;
+            loadedLod = null;
             lastSortTime = float.NegativeInfinity;
         }
 
@@ -216,13 +230,20 @@ namespace SplatXR
             try
             {
                 var source = meshRenderer.sharedMaterial;
+                if (questRenderer != null && (questRenderer.Packed != questPacked || loadedLod != questLod))
+                    ReleaseQuestRenderer();
                 if (questRenderer == null)
                 {
                     if (source == null || source.shader != Shader.Find("SplatXR/SplatShader") ||
                         !source.shader.isSupported || !QuestSplatRenderer.IsSupported)
                         throw new System.NotSupportedException("Requires the SplatXR shader, GPU instancing and vertex buffers.");
 
-                    questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3, covariances3_6);
+                    loadedLod = questLod;
+                    var tree = questLod != null ? questLod.Read(splatFilePath, positions.Length) : null;
+                    if (questLod != null && tree == null)
+                        Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this CSV. Using full detail.", this);
+                    questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
+                        covariances3_6, questPacked, tree);
                     // An existing edit-mode preview or legacy draw must not blend a second time.
                     mesh.Clear();
                     sortingTask = null;
@@ -232,7 +253,8 @@ namespace SplatXR
                     return false;
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
-                        Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation);
+                        Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
+                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f);
                 return true;
             }
             catch (System.Exception exception)

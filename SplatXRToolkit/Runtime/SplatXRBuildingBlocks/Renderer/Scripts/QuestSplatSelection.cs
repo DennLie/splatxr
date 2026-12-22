@@ -15,23 +15,47 @@ namespace SplatXR
         private readonly Vector3[] centers;
         private readonly float[] radii;
         private readonly Bounds[] blocks;
+        private readonly Bounds[] centerBounds;
         private readonly Frustum leftEye = new Frustum();
         private readonly Frustum rightEye = new Frustum();
         private readonly int[] candidates;
         private readonly ushort[] keys;
         private readonly int[] buckets = new int[1 << 16];
+        private readonly QuestLodPlanner planner;
         public int[] Order { get; }
+        public int ProxyCount { get; private set; }
+        public float EstimatedPixels => planner?.EstimatedPixels ?? 0;
+        public bool OverBudget => planner?.OverBudget ?? false;
 
-        public QuestSplatSelection(Vector3[] centers, float[] radii)
+        public QuestSplatSelection(Vector3[] centers, float[] radii, QuestLodTree tree = null, Vector4[] weights = null)
         {
             this.centers = centers ?? throw new ArgumentNullException(nameof(centers));
             this.radii = radii ?? throw new ArgumentNullException(nameof(radii));
             if (radii.Length != centers.Length)
                 throw new ArgumentException("Expected one radius per splat.", nameof(radii));
 
-            Order = new int[centers.Length];
-            candidates = new int[centers.Length];
-            keys = new ushort[centers.Length];
+            int capacity = tree?.OriginalIds.Length ?? centers.Length;
+            Order = new int[capacity];
+            candidates = new int[capacity];
+            keys = new ushort[capacity];
+            if (tree != null)
+            {
+                planner = new QuestLodPlanner(tree.Cells, capacity, weights);
+                blocks = new Bounds[tree.Cells.Length];
+                centerBounds = new Bounds[tree.Cells.Length];
+                for (int i = 0; i < blocks.Length; ++i)
+                {
+                    var cell = tree.Cells[i];
+                    var bounds = new Bounds(centers[cell.Start], Vector3.zero);
+                    for (int j = cell.Start + 1; j < cell.Start + cell.Count; ++j)
+                        bounds.Encapsulate(centers[j]);
+                    centerBounds[i] = bounds;
+                    Extend(ref bounds, cell.Start, cell.Count);
+                    Extend(ref bounds, capacity + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3));
+                    blocks[i] = bounds;
+                }
+                return;
+            }
             blocks = new Bounds[(centers.Length + BlockSize - 1) / BlockSize];
             // Contiguous blocks preserve source IDs even for input without spatial ordering.
             for (int b = 0; b < blocks.Length; ++b)
@@ -39,18 +63,24 @@ namespace SplatXR
                 int start = b * BlockSize;
                 int end = Math.Min(start + BlockSize, centers.Length);
                 var bounds = new Bounds(centers[start], Vector3.zero);
-                for (int i = start; i < end; ++i)
-                {
-                    var extent = Vector3.one * radii[i];
-                    bounds.Encapsulate(centers[i] - extent);
-                    bounds.Encapsulate(centers[i] + extent);
-                }
+                Extend(ref bounds, start, end - start);
                 blocks[b] = bounds;
             }
         }
 
+        private void Extend(ref Bounds bounds, int start, int count)
+        {
+            for (int i = start; i < start + count; ++i)
+            {
+                var extent = Vector3.one * radii[i];
+                bounds.Encapsulate(centers[i] - extent);
+                bounds.Encapsulate(centers[i] + extent);
+            }
+        }
+
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
-            float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation)
+            float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
+            QuestLodView lodView = default)
         {
             bool cull = left != null && left.Length != 0;
             bool stereo = cull && right != null && right.Length != 0;
@@ -58,6 +88,26 @@ namespace SplatXR
             if (stereo) rightEye.Set(right, localToWorld, padding);
             Vector3 cropCenter = (cropMin + cropMax) * 0.5f;
             Vector3 halfSize = (cropMax - cropMin) * 0.5f;
+            ProxyCount = 0;
+            if (planner != null)
+            {
+                planner.Begin(lodView, localToWorld);
+                for (int i = 0; i < blocks.Length; ++i)
+                {
+                    Bounds block = blocks[i];
+                    bool outside = false;
+                    if (crop)
+                    {
+                        Vector3 p = inverseCropRotation * (block.center - cropCenter);
+                        float radius = block.extents.magnitude;
+                        outside = Math.Abs(p.x) > halfSize.x + radius || Math.Abs(p.y) > halfSize.y + radius ||
+                            Math.Abs(p.z) > halfSize.z + radius;
+                    }
+                    planner.Consider(i, centerBounds[i], localToWorld, !outside && (!cull || leftEye.ClipBlock(block)),
+                        !outside && stereo && rightEye.ClipBlock(block));
+                }
+                planner.Refine();
+            }
             // Fold camera translation into the transform once per view. This also
             // avoids constructing two Vector3s per candidate in the inner loop.
             localToWorld.m03 -= cameraPosition.x;
@@ -68,12 +118,16 @@ namespace SplatXR
 
             for (int b = 0; b < blocks.Length; ++b)
             {
+                bool proxy = false;
+                int start = b * BlockSize;
+                int size = Math.Min(BlockSize, centers.Length - start);
+                if (planner != null && !planner.Range(b, out start, out size, out proxy)) continue;
                 bool inLeft = !cull || leftEye.ClipBlock(blocks[b]);
                 bool inRight = stereo && rightEye.ClipBlock(blocks[b]);
                 if (!inLeft && !inRight) continue;
 
-                int start = b * BlockSize;
-                int end = Math.Min(start + BlockSize, centers.Length);
+                int end = start + size;
+                int before = count;
                 for (int i = start; i < end; ++i)
                 {
                     Vector3 center = centers[i];
@@ -95,6 +149,7 @@ namespace SplatXR
                     keys[count] = key;
                     candidates[count++] = i;
                 }
+                if (proxy) ProxyCount += count - before;
             }
 
             if (count == 0) return 0;

@@ -116,7 +116,8 @@ namespace SplatXR
 
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
-            "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate"
+            "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate",
+            "questPacked", "questLod", "questSplatBudget", "questPixelBudget"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -130,8 +131,9 @@ namespace SplatXR
 
             if (!serializedObject.isEditingMultipleObjects)
             {
-                int splatCount = ((BaseRendererSplatXR)target).LoadedSplatCount;
-                if (splatCount > SplatCsvLoader.RecommendedMaxSplats)
+                var renderer = (BaseRendererSplatXR)target;
+                int splatCount = renderer.LoadedSplatCount;
+                if (!renderer.QuestLodActive && splatCount > SplatCsvLoader.RecommendedMaxSplats)
                 {
                     EditorGUILayout.HelpBox(
                         $"This splat has {splatCount:N0} splats, more than the recommended maximum of {SplatCsvLoader.RecommendedMaxSplats:N0}. " +
@@ -172,6 +174,7 @@ namespace SplatXR
 
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questFrustumPadding"));
+            DrawQuestLodSettings();
 
             var renderer = (BaseRendererSplatXR)target;
             if (!Application.isPlaying || serializedObject.isEditingMultipleObjects)
@@ -180,7 +183,7 @@ namespace SplatXR
             }
             else if (!renderer.QuestRendererActive)
             {
-                EditorGUILayout.HelpBox("Quest rendering is inactive. The legacy renderer uses the sorting rate below.", MessageType.Info);
+                EditorGUILayout.HelpBox("Quest rendering is inactive. The legacy renderer uses the sorting rate below and ignores Quest budgets.", MessageType.Warning);
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("sortingRate"));
             }
             else
@@ -190,7 +193,56 @@ namespace SplatXR
                     new GUIContent($"{renderer.QuestSubmittedCount:N0} / {renderer.LoadedSplatCount:N0}"));
                 EditorGUILayout.LabelField("Selection Time", $"{renderer.QuestSelectionMs:F2} ms");
                 EditorGUILayout.LabelField("Order Age", $"{renderer.QuestOrderAgeMs:F1} ms");
+                if (renderer.QuestLodActive)
+                {
+                    EditorGUILayout.LabelField("Quest LoD", "Active");
+                    EditorGUILayout.LabelField("Proxy Splats", $"{renderer.QuestProxyCount:N0}");
+                    EditorGUILayout.LabelField(new GUIContent("Estimated Quad Pixels", "Total projected quad area across both eyes, including overlap."),
+                        new GUIContent($"{renderer.QuestEstimatedPixels / 1000000f:F2} MP"));
+                    if (renderer.QuestOverBudget)
+                        EditorGUILayout.HelpBox("The coarsest detail level exceeds the budget. The renderer keeps these splats to preserve coverage.", MessageType.Warning);
+                }
+                else if (renderer.questLod != null)
+                {
+                    EditorGUILayout.HelpBox("Quest LoD is inactive. The renderer uses the original splats without budgets. Bake a new asset from the current CSV.", MessageType.Warning);
+                }
             }
+        }
+
+        private void DrawQuestLodSettings()
+        {
+            var lod = serializedObject.FindProperty("questLod");
+            using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode))
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questPacked"),
+                    new GUIContent("Packed GPU Data", "Use 32 bytes per splat instead of 64. Lower precision may affect appearance."));
+                EditorGUILayout.PropertyField(lod, new GUIContent("Quest LoD", "Assign detail levels baked from this CSV. Leave empty to render the original splats without budgets."));
+
+                var source = serializedObject.FindProperty("splatFilePath").objectReferenceValue as TextAsset;
+                using (new EditorGUI.DisabledScope(serializedObject.isEditingMultipleObjects || source == null))
+                {
+                    if (GUILayout.Button(new GUIContent("Bake Quest LoD", "Create and assign a new asset from the selected renderer's CSV. Existing assets are preserved.")))
+                    {
+                        try
+                        {
+                            // ApplyModifiedProperties records Undo and prefab overrides for this assignment.
+                            lod.objectReferenceValue = QuestLodBaker.BakeAndSave(source);
+                            Undo.SetCurrentGroupName("Assign Quest LoD");
+                        }
+                        catch (System.Exception exception)
+                        {
+                            Debug.LogException(exception, source);
+                            EditorUtility.DisplayDialog("Quest LoD bake failed", exception.Message, "OK");
+                        }
+                    }
+                }
+            }
+
+            if (lod.hasMultipleDifferentValues || lod.objectReferenceValue == null) return;
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questSplatBudget"),
+                new GUIContent("Splat Budget", "Target number of submitted splats. Set to 0 for no limit."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questPixelBudget"),
+                new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
         }
     }
 }
