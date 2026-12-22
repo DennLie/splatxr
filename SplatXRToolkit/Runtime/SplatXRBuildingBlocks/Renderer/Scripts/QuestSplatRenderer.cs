@@ -218,13 +218,15 @@ namespace SplatXR
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
+                Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
         }
 
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
-            QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f)
+            QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
+            float peripheralPriority = 1f)
         {
             Matrix4x4 model = transform.localToWorldMatrix;
             var view = new View
@@ -282,6 +284,8 @@ namespace SplatXR
                 view.Lod.Far = camera.farClipPlane;
                 view.Lod.SplatBudget = splatBudget;
                 view.Lod.PixelBudget = pixelBudget;
+                if (!camera.orthographic && peripheralPriority >= 0.1f && peripheralPriority < 1f)
+                    view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }
 
             if (pending != null && pending.IsCompleted)

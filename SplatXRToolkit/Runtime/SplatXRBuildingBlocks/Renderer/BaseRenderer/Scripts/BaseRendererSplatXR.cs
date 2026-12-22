@@ -43,6 +43,8 @@ namespace SplatXR
         public int questSplatBudget = 300000;
         [Min(0), Tooltip("Estimated quad megapixels across both eyes. Zero disables the limit.")]
         public float questPixelBudget;
+        [Range(0.1f, 1f), Tooltip("Relative LoD priority at the edges of a perspective view. 1 keeps the original distribution. Try 0.3 to favor detail near the center of either eye.")]
+        public float questPeripheralPriority = 1f;
 
         private QuestSplatRenderer questRenderer;
         private QuestLodAsset loadedLod;
@@ -294,7 +296,8 @@ namespace SplatXR
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode, questTrimEdges, questBackdropStart);
+                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
+                        questTrimEdges, questBackdropStart, questPeripheralPriority);
                 return true;
             }
             catch (System.Exception exception)

@@ -7,6 +7,7 @@ namespace SplatXR
     {
         public int SplatBudget;
         public float PixelBudget;
+        public float PeripheralReduction;
         public Vector2 HalfSize;
         public float Near, Far;
         public QuestLodEye Left, Right;
@@ -29,8 +30,8 @@ namespace SplatXR
         {
             Vector4 point = clip * new Vector4(center.x, center.y, center.z, 1);
             float x = point.x + lens.z * point.w, y = point.y + lens.w * point.w;
-            float u = x / Math.Max(0.0001f, Math.Abs(lens.x));
-            float v = y / Math.Max(0.0001f, Math.Abs(lens.y));
+            float fx = Math.Max(0.0001f, Math.Abs(lens.x)), fy = Math.Max(0.0001f, Math.Abs(lens.y));
+            float u = x / fx, v = y / fy;
             float focal = view.HalfSize.y * Math.Abs(lens.y);
             float distance2 = point.w * point.w + u * u + v * v;
             // Frustum padding protects fast head turns. Keep most of the detail
@@ -38,6 +39,17 @@ namespace SplatXR
             float priority = point.w >= view.Near &&
                 point.x >= detail.x * point.w && point.x <= detail.y * point.w &&
                 point.y >= detail.z * point.w && point.y <= detail.w * point.w ? 1f : 0.05f;
+            if (view.PeripheralReduction > 0f && point.w > view.Near)
+            {
+                // Screen center differs from the optical axis for asymmetric eyes.
+                // Taper refinement from 15 to 35 degrees, giving broad cells
+                // some credit for extending toward the center. Costs stay unchanged.
+                const float inner = 0.2679492f, outer = 0.70020754f;
+                float dx = point.x / fx, dy = point.y / fy;
+                float offset = Math.Max(0f, Mathf.Sqrt(dx * dx + dy * dy) - 0.35f * extent) / point.w;
+                float t = Mathf.Clamp01((offset - inner) / (outer - inner));
+                priority *= 1f - view.PeripheralReduction * (t * t * (3f - 2f * t));
+            }
             var result = new QuestCellProjection
             {
                 AngularScale = priority * focal * focal / Math.Max(0.000001f, distance2)

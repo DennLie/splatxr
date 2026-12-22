@@ -30,6 +30,57 @@ namespace SplatXR.Tests
             return planner;
         }
 
+        [TestCase(0f, 0f, 1f)]
+        [TestCase(0.25f, 0f, 1f)]
+        [TestCase(0.48407837f, 0f, 0.65f)]
+        [TestCase(0.8f, 0f, 0.3f)]
+        [TestCase(-0.8f, 0f, 0.3f)]
+        [TestCase(0.45f, 0.6f, 1f)]
+        public void PeripheralWeightChangesOnlyRefinement(float offset, float extent, float expected)
+        {
+            var projection = Matrix4x4.identity;
+            projection.m00 = 0.8f;
+            projection.m02 = 0.4f;
+            var clip = projection;
+            clip.m03 = -projection.m02;
+            var eye = new QuestLodEye(clip, projection);
+            var view = new QuestLodView { Near = 0.05f, Far = 100f, HalfSize = new Vector2(32f, 32f) };
+            var center = new Vector3(offset, 0, 1);
+            var baseline = eye.Project(center, extent, view);
+            view.PeripheralReduction = 0.7f;
+            var focused = eye.Project(center, extent, view);
+            Assert.AreEqual(expected, focused.AngularScale / baseline.AngularScale, 0.0001f);
+            Assert.AreEqual(baseline.VisibleArea(0.01f, 4, view.HalfSize),
+                focused.VisibleArea(0.01f, 4, view.HalfSize));
+        }
+
+        [TestCase(0f, false, 1)]
+        [TestCase(0.7f, false, 4)]
+        [TestCase(0.7f, true, 1)]
+        public void CenterInEitherEyeWinsRefinementWithoutDroppingOtherCell(
+            float reduction, bool stereo, int firstCount)
+        {
+            Matrix4x4 clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var left = new QuestLodEye(clip, Matrix4x4.identity);
+            clip.m03 = -0.82f;
+            var view = new QuestLodView
+            {
+                Near = 0.05f, Far = 100f, HalfSize = new Vector2(32f, 32f), SplatBudget = 5,
+                Left = left, Right = new QuestLodEye(clip, Matrix4x4.identity), PeripheralReduction = reduction
+            };
+            var planner = new QuestLodPlanner(Cells, 128, new Vector4[2]);
+            planner.Begin(view, Matrix4x4.identity);
+            planner.Consider(0, new Bounds(new Vector3(0, 0, 1.6f), 0.05f * Vector3.one), Matrix4x4.identity, true, stereo);
+            planner.Consider(1, new Bounds(new Vector3(0.82f, 0, 1), 0.05f * Vector3.one), Matrix4x4.identity, true, stereo);
+            planner.Refine();
+            Assert.IsTrue(planner.Range(0, out _, out int a, out _));
+            Assert.IsTrue(planner.Range(1, out _, out int b, out _));
+            Assert.AreEqual(firstCount, a);
+            Assert.AreEqual(5 - firstCount, b);
+            Assert.IsFalse(planner.OverBudget);
+        }
+
         [Test]
         public void PreservesCoarseCoverageAndPrioritizesNearDetail()
         {

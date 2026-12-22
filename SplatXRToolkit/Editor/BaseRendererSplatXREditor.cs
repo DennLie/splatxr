@@ -117,7 +117,8 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget", "questTurnMode"
+            "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
+            "questPeripheralPriority", "questTurnMode"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -276,6 +277,8 @@ namespace SplatXR
                 new GUIContent("Splat Budget", "Target number of submitted splats. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPixelBudget"),
                 new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
+                new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
         }
     }
 }
