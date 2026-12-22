@@ -87,7 +87,7 @@ namespace SplatXR
         private readonly Vector4[] weights;
         private readonly Choice[] choices;
         private readonly int[] heap;
-        private int heapCount, total;
+        private int heapCount, total, fullCount;
         private double pixels;
         private float scaleSquared, scale;
         private QuestLodView view;
@@ -121,7 +121,7 @@ namespace SplatXR
             scaleSquared = (matrix.GetColumn(0).sqrMagnitude + matrix.GetColumn(1).sqrMagnitude +
                 matrix.GetColumn(2).sqrMagnitude) / 3f;
             scale = Mathf.Sqrt(scaleSquared);
-            heapCount = total = 0;
+            heapCount = total = fullCount = 0;
             pixels = 0;
         }
 
@@ -147,19 +147,56 @@ namespace SplatXR
             }
             total += cell.Size(choice.Level);
             pixels += choice.Pixels[choice.Level];
-            if (choice.Level != 0) Push(i);
+            if (choice.Level != 0)
+            {
+                fullCount += cell.Count;
+                heap[heapCount++] = i;
+            }
         }
 
         public void Refine()
         {
+            if (heapCount == 0) return;
+            // Frustum and crop rejection can make all remaining originals fit.
+            if (view.PixelBudget <= 0 && fullCount <= view.SplatBudget)
+            {
+                total = fullCount;
+                pixels = 0;
+                for (int j = 0; j < heapCount; ++j)
+                {
+                    ref Choice c = ref choices[heap[j]];
+                    c.Level = 0;
+                    pixels += c.Pixels[0];
+                }
+                heapCount = 0;
+                return;
+            }
+
             // Reserve baseline coverage first. Prefer cells with the greatest
             // projected spacing in either eye. Keep a little hysteresis on movement.
+            for (int j = 0; j < heapCount; ++j) UpdateScore(heap[j]);
+            Heapify();
             while (heapCount > 0)
             {
-                int i = Pop();
+                int i = heap[0];
                 ref Choice choice = ref choices[i];
                 var cell = cells[i];
                 int level = choice.Level;
+                if (view.SplatBudget > 0 && total + cell.Size(level - 1) - cell.Size(level) > view.SplatBudget)
+                {
+                    // Counts never decrease. Discard all unaffordable steps in
+                    // one pass, keeping free and partial-cell upgrades eligible.
+                    int keep = 0;
+                    for (int j = 1; j < heapCount; ++j)
+                    {
+                        int id = heap[j], k = choices[id].Level;
+                        if (total + cells[id].Size(k - 1) - cells[id].Size(k) <= view.SplatBudget)
+                            heap[keep++] = id;
+                    }
+                    heapCount = keep;
+                    Heapify();
+                    continue;
+                }
                 for (int finer = level - 1; finer >= 0; --finer)
                 {
                     int next = total + cell.Size(finer) - cell.Size(level);
@@ -171,9 +208,13 @@ namespace SplatXR
                     total = next;
                     pixels = cost;
                     choice.Level = finer;
-                    if (finer > 0) Push(i);
                     break;
                 }
+                // Only the root changed. Replace it with its next refinement
+                // or remove it, then restore the heap with a single sift.
+                if (choice.Level < level && choice.Level > 0) UpdateScore(i);
+                else i = heap[--heapCount];
+                if (heapCount > 0) SiftDown(0, i);
             }
         }
 
@@ -197,36 +238,29 @@ namespace SplatXR
             return x > y || (x == y && a < b);
         }
 
-        private void Push(int cell)
+        private void UpdateScore(int cell)
         {
             ref Choice c = ref choices[cell];
             c.Score = c.Priority * (c.Previous >= 0 && c.Previous < c.Level ? 1.15f : 1f) / cells[cell].Size(c.Level);
-            int p = heapCount++;
-            while (p > 0)
-            {
-                int parent = (p - 1) >> 1;
-                if (!Higher(cell, heap[parent])) break;
-                heap[p] = heap[parent];
-                p = parent;
-            }
-            heap[p] = cell;
         }
 
-        private int Pop()
+        private void Heapify()
         {
-            int top = heap[0];
-            int last = heap[--heapCount];
-            int p = 0;
+            for (int p = heapCount / 2 - 1; p >= 0; --p)
+                SiftDown(p, heap[p]);
+        }
+
+        private void SiftDown(int p, int cell)
+        {
             while (2 * p + 1 < heapCount)
             {
                 int child = 2 * p + 1;
                 if (child + 1 < heapCount && Higher(heap[child + 1], heap[child])) ++child;
-                if (!Higher(heap[child], last)) break;
+                if (!Higher(heap[child], cell)) break;
                 heap[p] = heap[child];
                 p = child;
             }
-            heap[p] = last;
-            return top;
+            heap[p] = cell;
         }
     }
 }

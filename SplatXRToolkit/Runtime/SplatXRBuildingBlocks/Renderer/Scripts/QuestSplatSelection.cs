@@ -16,6 +16,11 @@ namespace SplatXR
         private readonly float[] radii;
         private readonly Bounds[] blocks;
         private readonly Bounds[] centerBounds;
+        private readonly BlockMasks[] blockMasks;
+        private struct BlockMasks
+        {
+            public int Left, Right;
+        }
         private readonly Frustum leftEye = new Frustum();
         private readonly Frustum rightEye = new Frustum();
         private readonly int[] candidates;
@@ -43,6 +48,7 @@ namespace SplatXR
                 planner = new QuestLodPlanner(tree.Cells, capacity, weights);
                 blocks = new Bounds[tree.Cells.Length];
                 centerBounds = new Bounds[tree.Cells.Length];
+                blockMasks = new BlockMasks[tree.Cells.Length];
                 for (int i = 0; i < blocks.Length; ++i)
                 {
                     var cell = tree.Cells[i];
@@ -103,8 +109,12 @@ namespace SplatXR
                         outside = Math.Abs(p.x) > halfSize.x + radius || Math.Abs(p.y) > halfSize.y + radius ||
                             Math.Abs(p.z) > halfSize.z + radius;
                     }
-                    planner.Consider(i, centerBounds[i], localToWorld, !outside && (!cull || leftEye.ClipBlock(block)),
-                        !outside && stereo && rightEye.ClipBlock(block));
+                    // Retain which planes intersect each cell. The selected level
+                    // is contained by the same conservative bounds.
+                    ref BlockMasks masks = ref blockMasks[i];
+                    masks.Left = outside ? -1 : cull ? leftEye.ClipBlock(block) : 0;
+                    masks.Right = outside || !stereo ? -1 : rightEye.ClipBlock(block);
+                    planner.Consider(i, centerBounds[i], localToWorld, masks.Left >= 0, masks.Right >= 0);
                 }
                 planner.Refine();
             }
@@ -122,9 +132,15 @@ namespace SplatXR
                 int start = b * BlockSize;
                 int size = Math.Min(BlockSize, centers.Length - start);
                 if (planner != null && !planner.Range(b, out start, out size, out proxy)) continue;
-                bool inLeft = !cull || leftEye.ClipBlock(blocks[b]);
-                bool inRight = stereo && rightEye.ClipBlock(blocks[b]);
-                if (!inLeft && !inRight) continue;
+                int leftMask = planner != null ? blockMasks[b].Left : cull ? leftEye.ClipBlock(blocks[b]) : 0;
+                int rightMask = planner != null ? blockMasks[b].Right : stereo ? rightEye.ClipBlock(blocks[b]) : -1;
+                if (leftMask < 0 && rightMask < 0) continue;
+                bool clip = leftMask != 0 && rightMask != 0;
+                if (clip)
+                {
+                    if (leftMask > 0) leftEye.Prepare(leftMask);
+                    if (rightMask > 0) rightEye.Prepare(rightMask);
+                }
 
                 int end = start + size;
                 int before = count;
@@ -137,8 +153,8 @@ namespace SplatXR
                         if (Math.Abs(p.x) > halfSize.x || Math.Abs(p.y) > halfSize.y || Math.Abs(p.z) > halfSize.z)
                             continue;
                     }
-                    if (cull && !(inLeft && leftEye.Intersects(center, radii[i])) &&
-                                !(inRight && rightEye.Intersects(center, radii[i])))
+                    if (clip && !(leftMask > 0 && leftEye.Intersects(center, radii[i])) &&
+                                !(rightMask > 0 && rightEye.Intersects(center, radii[i])))
                         continue;
 
                     float x = localToWorld.m00 * center.x + localToWorld.m01 * center.y + localToWorld.m02 * center.z + localToWorld.m03;
@@ -174,6 +190,7 @@ namespace SplatXR
             [FieldOffset(0)] public int Bits;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static ushort DistanceKey(float squaredDistance)
         {
             // Positive IEEE floats sort by their bit pattern. Keep 6 exponent bits
@@ -210,26 +227,35 @@ namespace SplatXR
                 }
             }
 
-            // Only planes crossing the block need testing per splat.
-            public bool ClipBlock(Bounds block)
+            // Negative means outside, zero means fully inside. A positive mask
+            // identifies the planes still requiring per-splat tests.
+            public int ClipBlock(Bounds block)
             {
-                crossingCount = 0;
+                int mask = 0;
                 for (int i = 0; i < planeCount; ++i)
                 {
-                    LocalPlane plane = planes[i];
+                    ref readonly LocalPlane plane = ref planes[i];
                     float center = plane.At(block.center);
                     float extent = Vector3.Dot(plane.AbsoluteNormal, block.extents);
-                    if (center < -extent) return false;
-                    if (center < extent) crossing[crossingCount++] = plane;
+                    if (center < -extent) return -1;
+                    if (center < extent) mask |= 1 << i;
                 }
-                return true;
+                return mask;
             }
 
+            public void Prepare(int mask)
+            {
+                crossingCount = 0;
+                for (int i = 0; mask != 0; ++i, mask >>= 1)
+                    if ((mask & 1) != 0) crossing[crossingCount++] = planes[i];
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool Intersects(Vector3 center, float radius)
             {
                 for (int i = 0; i < crossingCount; ++i)
                 {
-                    LocalPlane plane = crossing[i];
+                    ref readonly LocalPlane plane = ref crossing[i];
                     if (plane.At(center) < -radius * plane.RadiusScale) return false;
                 }
                 return true;
