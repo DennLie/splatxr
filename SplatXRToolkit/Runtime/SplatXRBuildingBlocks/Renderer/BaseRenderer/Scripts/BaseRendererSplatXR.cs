@@ -23,6 +23,22 @@ namespace SplatXR
         [Tooltip("Rate in seconds for sorting the splats. Keep a higher number for performance on larger scenes and lower number for smaller objects")]
         public float sortingRate = 1.0f;
 
+        [Tooltip("Use the experimental buffered renderer for the main camera in Play Mode and builds.")]
+        public bool useQuestRenderer;
+        [Min(0), Tooltip("Minimum seconds between view-dependent selection and sorting updates.")]
+        public float questSortInterval = 0.033f;
+        [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
+        public float questFrustumPadding = 0.1f;
+
+        private QuestSplatRenderer questRenderer;
+        private MeshRenderer meshRenderer;
+        private bool questFailed;
+        public bool QuestRendererActive => questRenderer != null;
+        public int QuestSubmittedCount => questRenderer != null && meshRenderer != null &&
+            meshRenderer.enabled && !meshRenderer.forceRenderingOff ? questRenderer.SubmittedCount : 0;
+        public float QuestSelectionMs => questRenderer?.SelectionMs ?? 0;
+        public float QuestOrderAgeMs => questRenderer?.OrderAgeMs ?? 0;
+
         [HideInInspector]
         public Material material;
         private Mesh mesh;
@@ -49,10 +65,6 @@ namespace SplatXR
         [System.NonSerialized] private bool isCreatingMeshArrays = false;
         private Vector3[] sortedPositions;
 
-        private System.Threading.Tasks.Task meshSetTask;
-        [System.NonSerialized] private bool isSettingMesh = false;
-        private Mesh tempMesh;
-
         [SerializeField] private bool enableCropping = false;
         [SerializeField] private Vector3 cropBoundsMin = new Vector3(-5f, -5f, -5f);
         [SerializeField] private Vector3 cropBoundsMax = new Vector3(5f, 5f, 5f);
@@ -77,14 +89,20 @@ namespace SplatXR
         {
             SceneView.duringSceneGui += OnSceneGUI;
         }
+    #endif
 
         void OnDisable()
         {
+    #if UNITY_EDITOR
             SceneView.duringSceneGui -= OnSceneGUI;
+    #endif
+            ReleaseQuestRenderer();
         }
 
+    #if UNITY_EDITOR
         void OnSceneGUI(SceneView sceneView)
         {
+            if (Application.IsPlaying(gameObject) && useQuestRenderer) return;
             Camera cam = sceneView.camera;
 
             if (cam.transform.position != lastCamPosition || cam.transform.rotation != lastCamRotation)
@@ -132,26 +150,23 @@ namespace SplatXR
             GetComponent<MeshFilter>().mesh = mesh;
 
 
-            var meshRenderer = GetComponent<MeshRenderer>();
+            meshRenderer = GetComponent<MeshRenderer>();
 
             meshRenderer.forceRenderingOff = false;
             meshRenderer.allowOcclusionWhenDynamic = false;
             meshRenderer.bounds = new Bounds(Vector3.zero, Vector3.one * 10000f);
-
-
-            tempMesh = new Mesh();
-            tempMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-            tempMesh.hideFlags = HideFlags.DontSaveInEditor | HideFlags.DontSaveInBuild;
-            tempMesh.MarkDynamic();
-
             LoadFromCSV();
             lastCsvFile = splatFilePath;
         }
     
         public void LoadFromCSV()
         {
+            ReleaseQuestRenderer();
+            questFailed = false;
             if (splatFilePath == null)
             {
+                this.positions = null;
+                if (mesh != null) mesh.Clear();
                 Debug.LogError("No CSV file assigned. Please assign a CSV file in the inspector.");
                 return;
             }
@@ -174,9 +189,71 @@ namespace SplatXR
         double  lastPrintTime;
         float lastPrintTime2;
 
+        private void ReleaseQuestRenderer()
+        {
+            if (questRenderer == null) return;
+            questRenderer.Dispose();
+            questRenderer = null;
+            lastSortTime = float.NegativeInfinity;
+        }
+
+        private bool TryRenderQuest()
+        {
+            if (!useQuestRenderer)
+            {
+                questFailed = false;
+                return false;
+            }
+            if (questFailed || !Application.IsPlaying(gameObject) ||
+                positions == null || positions.Length == 0 || meshRenderer == null ||
+                isSorting || isCreatingMeshArrays)
+                return false;
+
+            var camera = Camera.main;
+            if (camera == null || (camera.cullingMask & (1 << gameObject.layer)) == 0)
+                return false; // Secondary-camera and portal setups still use the mesh path.
+
+            try
+            {
+                var source = meshRenderer.sharedMaterial;
+                if (questRenderer == null)
+                {
+                    if (source == null || source.shader != Shader.Find("SplatXR/SplatShader") ||
+                        !source.shader.isSupported || !QuestSplatRenderer.IsSupported)
+                        throw new System.NotSupportedException("Requires the SplatXR shader, GPU instancing and vertex buffers.");
+
+                    questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3, covariances3_6);
+                    // An existing edit-mode preview or legacy draw must not blend a second time.
+                    mesh.Clear();
+                    sortingTask = null;
+                    meshArraysTask = null;
+                }
+                else if (source == null || source.shader != questRenderer.SplatShader)
+                    return false;
+                if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
+                    questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
+                        Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation);
+                return true;
+            }
+            catch (System.Exception exception)
+            {
+                questFailed = true;
+                Debug.LogWarning($"Quest renderer unavailable, using mesh renderer. {exception.Message}", this);
+                return false;
+            }
+        }
 
         private void Update()
         {
+            bool csvFileChanged = splatFilePath != lastCsvFile;
+            if (csvFileChanged)
+            {
+                LoadFromCSV();
+                lastCsvFile = splatFilePath;
+            }
+            if (TryRenderQuest()) return;
+            ReleaseQuestRenderer();
+
            #if UNITY_EDITOR
             double time = UnityEditor.EditorApplication.timeSinceStartup;
             if (Mathf.FloorToInt((float)time) != Mathf.FloorToInt((float)lastPrintTime))
@@ -210,12 +287,9 @@ namespace SplatXR
                                     cropBoundsMax != lastCropBoundsMax ||
                                     cropBoundsRotation != lastCropBoundsRotation;
         
-            bool csvFileChanged = splatFilePath != lastCsvFile;
             if (csvFileChanged)
             {
-                LoadFromCSV();
-                lastCsvFile = splatFilePath;
-                if (!isSorting && !isCreatingMeshArrays && !isSettingMesh)
+                if (!isSorting && !isCreatingMeshArrays)
                 {
     #if UNITY_EDITOR
                     if (!EditorApplication.isPlaying && !enableEditorRendering)
@@ -235,7 +309,7 @@ namespace SplatXR
                 lastCropBoundsMax = cropBoundsMax;
                 lastCropBoundsRotation = cropBoundsRotation;
             
-                if (!isSorting && !isCreatingMeshArrays && !isSettingMesh)
+                if (!isSorting && !isCreatingMeshArrays)
                 {
     #if UNITY_EDITOR
                     if (!EditorApplication.isPlaying && !enableEditorRendering)
@@ -248,7 +322,7 @@ namespace SplatXR
                 }
             }
 
-            if (Time.time - lastSortTime >= sortingRate && !isSorting && !isCreatingMeshArrays && !isSettingMesh)
+            if (Time.time - lastSortTime >= sortingRate && !isSorting && !isCreatingMeshArrays)
             {
     #if UNITY_EDITOR
                 if (!EditorApplication.isPlaying && !enableEditorRendering)
@@ -260,8 +334,7 @@ namespace SplatXR
                 lastSortTime = Time.time;
             }
             else if ((isSorting && sortingTask?.IsCompleted == true) ||
-                     (isCreatingMeshArrays && meshArraysTask?.IsCompleted == true) ||
-                     (isSettingMesh && meshSetTask?.IsCompleted == true))
+                     (isCreatingMeshArrays && meshArraysTask?.IsCompleted == true))
             {
     #if UNITY_EDITOR
                 if (!EditorApplication.isPlaying && !enableEditorRendering)
@@ -324,7 +397,7 @@ namespace SplatXR
             var currentCropBoundsMax = cropBoundsMax;
             var currentCropBoundsRotation = cropBoundsRotation;
         
-            if (!isSorting && !isCreatingMeshArrays && !isSettingMesh)
+            if (!isSorting && !isCreatingMeshArrays)
             {
                 isSorting = true;
                 sortedPositions = currentPositions;
@@ -365,56 +438,27 @@ namespace SplatXR
                 return;
             }
 
-            if (isCreatingMeshArrays && meshArraysTask?.IsCompleted == true && !isSettingMesh)
+            if (isCreatingMeshArrays && meshArraysTask?.IsCompleted == true)
             {
                 isCreatingMeshArrays = false;
                 if (LogIfFailed(meshArraysTask, "mesh building")) return;
 
+                if (sortedPositions != currentPositions)
+                {
+                    lastSortTime = float.NegativeInfinity;
+                    return;
+                }
+                // Mesh APIs must run on the main thread, including on Android.
                 var meshArrays = meshArraysTask.Result;
-
-                bool isQuestPlatform = Application.platform == RuntimePlatform.Android && !Application.isEditor;
-
-                if (isQuestPlatform)
-                {
-                    isSettingMesh = true;
-                    meshSetTask = System.Threading.Tasks.Task.Run(() =>
-                    {
-                        tempMesh.Clear();
-                        tempMesh.vertices = meshArrays.vertices;
-                        tempMesh.SetUVs(1, meshArrays.centerPositions);
-                        tempMesh.SetUVs(2, meshArrays.vertexColors);
-                        tempMesh.SetUVs(3, meshArrays.vertexOpacities);
-                        tempMesh.SetUVs(5, meshArrays.vertexCov0_3);
-                        tempMesh.SetUVs(6, meshArrays.vertexCov3_6);
-                        tempMesh.SetIndices(meshArrays.indices, MeshTopology.Triangles, 0);
-                        tempMesh.RecalculateBounds();
-                    });
-                }
-                else
-                {
-                    mesh.Clear();
-                    mesh.vertices = meshArrays.vertices;
-                    mesh.SetUVs(1, meshArrays.centerPositions);
-                    mesh.SetUVs(2, meshArrays.vertexColors);
-                    mesh.SetUVs(3, meshArrays.vertexOpacities);
-                    mesh.SetUVs(5, meshArrays.vertexCov0_3);
-                    mesh.SetUVs(6, meshArrays.vertexCov3_6);
-                    mesh.SetIndices(meshArrays.indices, MeshTopology.Triangles, 0);
-                    mesh.RecalculateBounds();
-                }
-                return;
-            }
-
-            bool isQuestDevice = Application.platform == RuntimePlatform.Android && !Application.isEditor;
-            if (isQuestDevice && isSettingMesh && meshSetTask?.IsCompleted == true)
-            {
-                isSettingMesh = false;
-                if (LogIfFailed(meshSetTask, "mesh upload")) return;
-
-                var temp = mesh;
-                mesh = tempMesh;
-                tempMesh = temp;
-                GetComponent<MeshFilter>().mesh = mesh;
+                mesh.Clear();
+                mesh.vertices = meshArrays.vertices;
+                mesh.SetUVs(1, meshArrays.centerPositions);
+                mesh.SetUVs(2, meshArrays.vertexColors);
+                mesh.SetUVs(3, meshArrays.vertexOpacities);
+                mesh.SetUVs(5, meshArrays.vertexCov0_3);
+                mesh.SetUVs(6, meshArrays.vertexCov3_6);
+                mesh.SetIndices(meshArrays.indices, MeshTopology.Triangles, 0);
+                mesh.RecalculateBounds();
             }
         }
 
@@ -530,15 +574,13 @@ namespace SplatXR
 
         private void OnDestroy()
         {
-            if ((isSorting && sortingTask != null) || 
-                (isCreatingMeshArrays && meshArraysTask != null) || 
-                (isSettingMesh && meshSetTask != null))
+            ReleaseQuestRenderer();
+            if ((isSorting && sortingTask != null) || (isCreatingMeshArrays && meshArraysTask != null))
             {
                 try
                 {
                     sortingTask?.Wait();
                     meshArraysTask?.Wait();
-                    meshSetTask?.Wait();
                 }
                 catch (System.Exception e)
                 {
@@ -550,16 +592,13 @@ namespace SplatXR
             if (!UnityEditor.EditorApplication.isPlaying)
             {
                 if (mesh != null) DestroyImmediate(mesh);
-                if (tempMesh != null) DestroyImmediate(tempMesh);
             }
             else
             {
                 if (mesh != null) Destroy(mesh);
-                if (tempMesh != null) Destroy(tempMesh);
             }
     #else
             if (mesh != null) Destroy(mesh);
-            if (tempMesh != null) Destroy(tempMesh);
     #endif
         }
 

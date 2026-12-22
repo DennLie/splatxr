@@ -1,0 +1,7 @@
+{
+    "name": "SplatXRToolkit.Tests.PlayMode",
+    "rootNamespace": "SplatXR.Tests",
+    "references": ["SplatXRToolkit.Runtime"],
+    "optionalUnityReferences": ["TestAssemblies"],
+    "autoReferenced": false
+}

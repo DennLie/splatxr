@@ -41,18 +41,43 @@ Shader "SplatXR/SplatShader"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma target 4.5 SPLATXR_BUFFERED
+
+            #if defined(SPLATXR_BUFFERED)
+                // One transform for the whole draw, regardless of instance count.
+                #define UNITY_DONT_INSTANCE_OBJECT_MATRICES
+            #endif
 
             #include "UnityCG.cginc"
+
+            #if defined(SPLATXR_BUFFERED)
+            struct SplatData
+            {
+                float4 centerOpacity;
+                float4 color;
+                float4 covA;
+                float4 covB;
+            };
+
+            StructuredBuffer<SplatData> _SplatData;
+            StructuredBuffer<uint> _SplatOrder;
+            float4x4 _SplatLocalToWorld;
+            #endif
 
             struct appdata
             {
                 float4 vertex : POSITION;
+            #if defined(SPLATXR_BUFFERED)
+                uint instanceID : SV_InstanceID;
+            #else
                 float3 centerPos : TEXCOORD1;
                 float3 color : TEXCOORD2;
                 float opacity : TEXCOORD3;
                 float3 cov0_3 : TEXCOORD5;
                 float3 cov3_6 : TEXCOORD6;
                 UNITY_VERTEX_INPUT_INSTANCE_ID
+            #endif
             };
 
             struct v2f
@@ -114,36 +139,65 @@ Shader "SplatXR/SplatShader"
             v2f vert (appdata v)
             {
                 UNITY_SETUP_INSTANCE_ID(v);
+            #if defined(SPLATXR_BUFFERED)
+                // Single-pass instancing packs the eye into SV_InstanceID. Multiview
+                // supplies a separate view ID, so both eyes use the same raw index.
+                #if defined(UNITY_STEREO_INSTANCING_ENABLED)
+                    uint orderIndex = unity_InstanceID;
+                #else
+                    uint orderIndex = v.instanceID;
+                #endif
+                SplatData splat = _SplatData[_SplatOrder[orderIndex]];
+                float3 centerPos = splat.centerOpacity.xyz;
+                float opacity = splat.centerOpacity.w;
+                float3 color = splat.color.xyz;
+                float3 covA = splat.covA.xyz;
+                float3 covB = splat.covB.xyz;
+                float4x4 localToWorld = _SplatLocalToWorld;
+            #else
+                float3 centerPos = v.centerPos;
+                float opacity = v.opacity;
+                float3 color = v.color;
+                float3 covA = v.cov0_3;
+                float3 covB = v.cov3_6;
+                float4x4 localToWorld = UNITY_MATRIX_M;
+            #endif
                 const float4 culledVertex = float4(0.0, 0.0, 2.0, 1.0);
 
                 v2f o;
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.vertex = culledVertex;
                 o.vpositionScaled = sqrt(8.0) * v.vertex.xy;
-                o.colorOpacity = float4(0.0, 0.0, 0.0, v.opacity * _Transparency);
+                o.colorOpacity = float4(0.0, 0.0, 0.0, opacity * _Transparency);
 
                 if (o.colorOpacity.a < 1.0 / 255.0)
                 {
                     return o;
                 }
 
-                float4 worldCenter = mul(UNITY_MATRIX_M, float4(v.centerPos * _ScaleFactor, 1.0));
+                float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
                 float4 viewCenter = mul(UNITY_MATRIX_V, worldCenter);
                 float4 clipCenter = mul(UNITY_MATRIX_P, viewCenter);
 
                 float clip = 1.2 * clipCenter.w;
+            #if defined(SPLATXR_BUFFERED)
+                // CPU culling includes the radius. Large splats with a center just
+                // outside the viewport can still contribute at the edges.
+                if (clipCenter.w <= 0.0 || clipCenter.z < -clip)
+            #else
                 if (clipCenter.z < -clip ||
                     clipCenter.x < -clip ||
                     clipCenter.x > clip ||
                     clipCenter.y < -clip ||
                     clipCenter.y > clip)
+            #endif
                 {
                     return o;
                 }
 
                 float focal = 0.5 * _ScreenParams.y * unity_CameraProjection._m11;
 
-                float3x3 MV = mul((float3x3)UNITY_MATRIX_V, (float3x3)UNITY_MATRIX_M);
+                float3x3 MV = mul((float3x3)UNITY_MATRIX_V, (float3x3)localToWorld);
                 float invZ = 1.0 / viewCenter.z;
                 float s = invZ * invZ;
                 float3 J0 = float3(focal * invZ, 0, -(focal * viewCenter.x) * s);
@@ -152,9 +206,9 @@ Shader "SplatXR/SplatShader"
                 float3 T1 = mul(J1, MV);
 
                 float3x3 Vrk = float3x3(
-                    v.cov0_3.x, v.cov0_3.y, v.cov0_3.z,
-                    v.cov0_3.y, v.cov3_6.x, v.cov3_6.y,
-                    v.cov0_3.z, v.cov3_6.y, v.cov3_6.z
+                    covA.x, covA.y, covA.z,
+                    covA.y, covB.x, covB.y,
+                    covA.z, covB.y, covB.z
                 );
                 float3 VrkT0 = mul(Vrk, T0);
                 float3 VrkT1 = mul(Vrk, T1);
@@ -175,7 +229,9 @@ Shader "SplatXR/SplatShader"
                     return o;
                 }
 
-                float2 eigenVector1 = normalize(float2(b, eigenValue1 - a));
+                float2 axis = float2(b, eigenValue1 - a);
+                // For diagonal covariance with a > d this eigenvector can be zero.
+                float2 eigenVector1 = all(axis == 0.0) ? float2(1.0, 0.0) : normalize(axis);
                 float2 eigenVector2 = float2(eigenVector1.y, -eigenVector1.x);
 
                 float sqrt8 = sqrt(8.0);
@@ -184,11 +240,12 @@ Shader "SplatXR/SplatShader"
 
                 float pixelToView = viewCenter.z / focal;
                 float2 viewOffset = (v.vertex.x * basisVector1 + v.vertex.y * basisVector2) * pixelToView;
+                float4x4 projectionT = transpose(UNITY_MATRIX_P);
                 o.vertex = clipCenter
-                         + UNITY_MATRIX_P._m00_m10_m20_m30 * viewOffset.x
-                         + UNITY_MATRIX_P._m01_m11_m21_m31 * viewOffset.y;
+                         + projectionT[0] * viewOffset.x
+                         + projectionT[1] * viewOffset.y;
 
-                o.colorOpacity.rgb = gradeColor(v.color);
+                o.colorOpacity.rgb = gradeColor(color);
 
                 return o;
             }

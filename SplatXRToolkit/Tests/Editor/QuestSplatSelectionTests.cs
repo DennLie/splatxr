@@ -1,0 +1,115 @@
+using System;
+using NUnit.Framework;
+using UnityEngine;
+
+namespace SplatXR.Tests
+{
+    public class QuestSplatSelectionTests
+    {
+        static int Select(QuestSplatSelection selection, Plane[] left = null, Plane[] right = null,
+            float padding = 0f)
+        {
+            return selection.Select(Matrix4x4.identity, Vector3.zero, left, right, padding,
+                false, Vector3.zero, Vector3.zero, Quaternion.identity);
+        }
+
+        static void AssertOrder(QuestSplatSelection selection, int count, params int[] expected)
+        {
+            Assert.That(count, Is.EqualTo(expected.Length));
+            for (int i = 0; i < count; ++i)
+                Assert.That(selection.Order[i], Is.EqualTo(expected[i]), $"Draw slot {i}");
+        }
+
+        [Test]
+        public void EmptySourceProducesNoDraws()
+        {
+            var selection = new QuestSplatSelection(Array.Empty<Vector3>(), Array.Empty<float>());
+            AssertOrder(selection, Select(selection));
+        }
+
+        [Test]
+        public void SortKeepsInputOrderForTiesAndNearDetailDespiteDistantOutlier()
+        {
+            var centers = new[]
+            {
+                Vector3.right, 3f * Vector3.left, 100000f * Vector3.forward,
+                3f * Vector3.right, Vector3.left
+            };
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            AssertOrder(selection, Select(selection), 2, 1, 3, 0, 4);
+        }
+
+        [Test]
+        public void UsesWorldPositionForBothFrustumAndCameraDistance()
+        {
+            var centers = new[] { 2f * Vector3.left, Vector3.right, 4f * Vector3.right };
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            var left = new[] { new Plane(Vector3.right, -7f) };
+            int count = selection.Select(Matrix4x4.Translate(10f * Vector3.right), 12f * Vector3.right,
+                left, Array.Empty<Plane>(), 0f, false, Vector3.zero, Vector3.zero, Quaternion.identity);
+            AssertOrder(selection, count, 0, 2, 1);
+        }
+
+        [Test]
+        public void StereoUnionRetainsPaddedTangentAndRejectsSplatsOutsideBothEyes()
+        {
+            var centers = new[]
+            {
+                0.625f * Vector3.left, 2f * Vector3.right, Vector3.zero, 3f * Vector3.left
+            };
+            var selection = new QuestSplatSelection(centers, new[] { 0.25f, 0f, 0.25f, 0f });
+            var left = new[] { new Plane(Vector3.left, -1f) };
+            var right = new[] { new Plane(Vector3.right, -1f) };
+            AssertOrder(selection, Select(selection, left, right, 0.125f), 3, 1, 0);
+            AssertOrder(selection, Select(selection, left, Array.Empty<Plane>()), 3);
+            AssertOrder(selection, Select(selection, Array.Empty<Plane>(), right), 3, 1, 0, 2);
+        }
+
+        [Test]
+        public void ShearExtendsSpherePastEitherIndividualAxisScale()
+        {
+            var matrix = Matrix4x4.identity;
+            matrix.m00 = 2f;
+            matrix.m01 = 2f;
+            matrix.m11 = 0.5f;
+            // A unit sphere reaches x = sqrt(8). Neither transformed basis vector reaches x = 2.5.
+            var centers = new[] { Vector3.zero, 3f * Vector3.left, new Vector3(3f, 0f, -10f) };
+            var selection = new QuestSplatSelection(centers, new[] { 1f, 1f, 1f });
+            var left = new[] { new Plane(Vector3.right, -2.5f), new Plane(Vector3.forward, 0f) };
+            int count = selection.Select(matrix, Vector3.zero, left, null, 0f,
+                false, Vector3.zero, Vector3.zero, Quaternion.identity);
+            AssertOrder(selection, count, 0);
+        }
+
+        [Test]
+        public void RotatedCropUsesCentersInLocalSpaceEvenForLargeSplats()
+        {
+            var centers = new[]
+            {
+                new Vector3(2.5f, 2.5f, 0f), new Vector3(2.5f, 1.5f, 0f), new Vector3(2f, 2f, 0.25f)
+            };
+            var selection = new QuestSplatSelection(centers, new[] { 0f, 2f, 0f });
+            // Inverse rotation of a 45 degree crop around Z.
+            const double halfAngle = -Math.PI / 8;
+            var rotation = new Quaternion(0f, 0f, (float)Math.Sin(halfAngle), (float)Math.Cos(halfAngle));
+            int count = selection.Select(Matrix4x4.Translate(6f * Vector3.right), Vector3.zero, null, null,
+                0f, true, new Vector3(1f, 1.75f, -0.25f), new Vector3(3f, 2.25f, 0.25f),
+                rotation);
+            AssertOrder(selection, count, 0, 2);
+        }
+
+        [Test]
+        public void ChangedViewReusesOutputAndIncludesPartialLastBlock()
+        {
+            var centers = new Vector3[769];
+            for (int i = 0; i < centers.Length; ++i)
+                centers[i] = (i - 384) * Vector3.right;
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            int[] order = selection.Order;
+            AssertOrder(selection, Select(selection, new[] { new Plane(Vector3.right, -382f) }), 768, 767, 766);
+            AssertOrder(selection, Select(selection, new[] { new Plane(Vector3.left, -383f) }), 0, 1);
+            AssertOrder(selection, Select(selection, new[] { new Plane(Vector3.right, -500f) }));
+            Assert.That(selection.Order, Is.SameAs(order));
+        }
+    }
+}

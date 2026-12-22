@@ -1,5 +1,6 @@
 using UnityEngine;
 using UnityEditor;
+using System.Linq;
 using System.Reflection;
 
 namespace SplatXR
@@ -113,6 +114,16 @@ namespace SplatXR
             "showCropBounds"
         };
 
+        private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
+        {
+            "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate"
+        }).ToArray();
+
+        public override bool RequiresConstantRepaint()
+        {
+            return Application.isPlaying && target is BaseRendererSplatXR renderer && renderer.useQuestRenderer;
+        }
+
         public override void OnInspectorGUI()
         {
             serializedObject.Update();
@@ -129,7 +140,8 @@ namespace SplatXR
                 }
             }
 
-            DrawPropertiesExcluding(serializedObject, cropPropertyNames);
+            DrawPropertiesExcluding(serializedObject, customPropertyNames);
+            DrawRendererSettings();
 
             SerializedProperty enableCropping = serializedObject.FindProperty("enableCropping");
             EditorGUILayout.Space(5);
@@ -146,6 +158,39 @@ namespace SplatXR
             EditorGUILayout.EndFoldoutHeaderGroup();
 
             serializedObject.ApplyModifiedProperties();
+        }
+
+        private void DrawRendererSettings()
+        {
+            var quest = serializedObject.FindProperty("useQuestRenderer");
+            EditorGUILayout.PropertyField(quest, new GUIContent("Quest Renderer", SplatRendererBlock.QuestRendererTooltip));
+            if (quest.hasMultipleDifferentValues || !quest.boolValue)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("sortingRate"));
+                return;
+            }
+
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questFrustumPadding"));
+
+            var renderer = (BaseRendererSplatXR)target;
+            if (!Application.isPlaying || serializedObject.isEditingMultipleObjects)
+            {
+                EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and SplatXR/SplatShader. Editing and unsupported configurations use the legacy renderer.", MessageType.Info);
+            }
+            else if (!renderer.QuestRendererActive)
+            {
+                EditorGUILayout.HelpBox("Quest rendering is inactive. The legacy renderer uses the sorting rate below.", MessageType.Info);
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("sortingRate"));
+            }
+            else
+            {
+                EditorGUILayout.LabelField("Quest Renderer · Active", EditorStyles.boldLabel);
+                EditorGUILayout.LabelField(new GUIContent("Submitted / Loaded", "Submitted splats are draw instances. Some may contribute no visible pixels."),
+                    new GUIContent($"{renderer.QuestSubmittedCount:N0} / {renderer.LoadedSplatCount:N0}"));
+                EditorGUILayout.LabelField("Selection Time", $"{renderer.QuestSelectionMs:F2} ms");
+                EditorGUILayout.LabelField("Order Age", $"{renderer.QuestOrderAgeMs:F1} ms");
+            }
         }
     }
 }

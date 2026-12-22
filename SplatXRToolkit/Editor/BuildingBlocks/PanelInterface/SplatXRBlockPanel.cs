@@ -322,6 +322,11 @@ namespace SplatXR
                     labelContent = new GUIContent("Splat (Parent Object)", "The parent GameObject of the splat_renderer object");
                     labelStyle.wordWrap = true;
                 }
+                else if (key == SplatRendererBlock.QuestRendererParameter)
+                {
+                    labelContent.tooltip = SplatRendererBlock.QuestRendererTooltip;
+                    labelStyle.wordWrap = true;
+                }
                 GUILayout.Label(labelContent, labelStyle, GUILayout.Width(PARAMETER_LABEL_WIDTH));
 
                 if (value is float floatValue)

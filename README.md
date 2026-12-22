@@ -88,7 +88,25 @@ Your splat is now rendered in the scene and ready for the other building blocks:
 
 ## 3. Build to your headset
 
-Build and deploy as you normally would for your XR platform. For best performance, keep visible splats in a scene under roughly **200k** (see the [FAQ](https://splatxr.github.io/docs/faq.html)).
+Build and deploy as you normally would for your XR platform. The existing mesh renderer has a guideline of roughly **200k** visible splats (see the [FAQ](https://splatxr.github.io/docs/faq.html)).
+
+### Experimental Quest renderer
+
+Select **Base Renderer** and check **Quest Renderer (Experimental)** in the building block panel. For an existing object, enable **Quest Renderer** on its **Base Renderer Splat XR** component. The option defaults to off. Edit mode keeps the mesh preview. In Play Mode, look for **Quest Renderer · Active** in the Inspector.
+
+- Use the standard `SplatXR/SplatShader`, a camera tagged `MainCamera` and a graphics API with instancing and vertex-stage structured buffers. Start with Vulkan on Quest. Unsupported configurations fall back to the mesh path. Turn the option off for multi-camera portals, custom effect shaders or per-renderer material overrides.
+- **Quest Sort Interval** sets the minimum time between updates when the view changes (default 0.033 seconds). The last completed order is drawn while a worker computes the next one. **Quest Frustum Padding** adds a margin in world units (default 0.1) to cover head motion. Increase it if splats appear late at the edges during fast turns.
+- The Inspector reports **Submitted / Loaded**, CPU **Selection Time** and **Order Age**. Submitted counts the instances sent to the GPU. The shader may still discard splats. Order age measures time since the view snapshot and can grow while stationary.
+
+The renderer uploads each splat once as a 64-byte record. A worker checks blocks of 256 against both eye frusta, tests individual bounds and cropping, then uses a stable 16-bit counting sort on distance from the head. Only the resulting 32-bit IDs are uploaded to alternating buffers. One instanced quad draw uses the same order for both eyes and projects each eye separately. GPU storage for these buffers is about 72 MB per million loaded splats, plus CPU data, import memory and driver overhead.
+
+The whole CSV still loads at startup. Spatial LoD, streaming and a per-frame pixel budget are future work. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
+
+#### Validation
+
+Add `"testables": ["com.psilab.splatxr"]` to the host project's `Packages/manifest.json` alongside `dependencies`, or extend its existing testables list. Run the package EditMode and PlayMode tests in Unity Test Runner. The PlayMode pixel test needs a graphics device.
+
+For a headset comparison, keep the same asset, camera path, refresh rate and eye resolution. Compare the default path with the experimental path at 200k, 300k and 400k submitted splats. Capture app CPU/GPU frame times, dropped frames, order age during movement, memory and thermal behavior. Profiler markers are `SplatXR.Quest.SelectAndSort`, `SplatXR.Quest.UploadOrder` and `SplatXR.Quest.Submit`. Check edges in both eyes during quick turns. Sustained performance above 200k on Quest 3 still needs on-device validation.
 
 # Building Blocks
 

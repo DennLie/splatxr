@@ -9,9 +9,11 @@ namespace SplatXR
     {
         public override string Name => "Splat Renderer";
 
+        internal const string QuestRendererParameter = "Quest Renderer (Experimental)";
+        internal const string QuestRendererTooltip = "Use experimental GPU buffers in Play Mode and builds. Requires a main camera and SplatXR/SplatShader.";
         private static readonly Vector3 DefaultPlyUpDirection = new Vector3(0f, -1f, 0f);
 
-        public override string Description => "Core rendering component for Gaussian splats with optimized GPU rendering pipeline. For optimal performance, maximum splats in a scene should not exceed 200k.\nChoose between Base Renderer (single PLY file) or LoD Renderer (multiple detail levels for distance-based optimization).\nThis building block will create a new splat file and a new splat material.";
+        public override string Description => "Choose Base Renderer for one PLY file or LoD Renderer for multiple detail levels. The experimental Quest option uses GPU buffers in Play Mode and builds with the standard SplatXR shader and a main camera.\nThis block creates a splat file and material.";
         public override string DocumentationUrl => "https://splatxr.github.io/docs/building-blocks/renderer.html";
     
         public override Dictionary<string, object> InitializeParameters()
@@ -21,6 +23,7 @@ namespace SplatXR
                 ["Object Name"] = "SplatObject",
                 ["Renderer"] = 0,
                 ["Input Splat File (PLY)"] = "",
+                [QuestRendererParameter] = false,
                 ["High Detail Splat"] = "",
                 ["Medium Detail Splat"] = "",
                 ["Low Detail Splat"] = "",
@@ -35,6 +38,7 @@ namespace SplatXR
             switch (parameterName)
             {
                 case "Input Splat File (PLY)":
+                case QuestRendererParameter:
                     return rendererType == 0;
                 case "High Detail Splat":
                 case "Medium Detail Splat":
@@ -192,7 +196,7 @@ namespace SplatXR
 
             if (rendererType == 0)
             {
-                AddBaseRenderer(splatRendererChild, baseSplat);
+                AddBaseRenderer(splatRendererChild, baseSplat, GetParameterValue(parameters, QuestRendererParameter, false));
             }
             else if (rendererType == 1)
             {
@@ -261,7 +265,7 @@ namespace SplatXR
             return true;
         }
 
-        private void AddBaseRenderer(GameObject splatRendererChild, TextAsset splatFile)
+        private void AddBaseRenderer(GameObject splatRendererChild, TextAsset splatFile, bool useQuestRenderer)
         {
             if (splatFile == null)
             {
@@ -288,6 +292,8 @@ namespace SplatXR
             }
 
             baseRenderer.splatFilePath = splatFile;
+            baseRenderer.useQuestRenderer = useQuestRenderer;
+            EditorUtility.SetDirty(baseRenderer);
         }
 
         private void AddLoDRenderer(GameObject splatRendererChild, TextAsset highDetailFile, TextAsset mediumDetailFile, TextAsset lowDetailFile)
