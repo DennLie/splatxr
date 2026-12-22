@@ -2,6 +2,8 @@ using UnityEngine;
 
 namespace SplatXR
 {
+    // Publish the current time before the buffered renderer copies the material in Update.
+    [DefaultExecutionOrder(-10)]
     public class SplatEffectsBuildingBlock : MonoBehaviour
     {
         [Header("Effect Material")]

@@ -63,7 +63,9 @@ namespace SplatXR.Tests
             var scene = new GameObject("Quest test scene");
             TextAsset input = null;
             string path = $"Assets/SplatXR-{System.Guid.NewGuid():N}.bytes";
-            var replacement = new TextAsset(Header + Red + Red);
+            // The slightly farther green splat ties with red in standard mode.
+            const string green = "0,0,2.0005,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
+            var replacement = new TextAsset(Header + Red + green);
             try
             {
 #if UNITY_EDITOR
@@ -124,12 +126,94 @@ namespace SplatXR.Tests
                     yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
                     Assert.AreEqual(0, filter.sharedMesh.vertexCount);
                 }
+#if UNITY_EDITOR
+                // An unsupported effect must fall back while selected and recover
+                // without a reload or a manual toggle, including on binary assets.
+                var originalShader = source.shader;
+                var unsupported = Shader.Find("SplatXR/SplatEffectDisintegrate");
+                Assert.IsNotNull(unsupported);
+                renderer.questRequireBuffered = true;
+                LogAssert.Expect(LogType.Warning,
+                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Mesh fallback disabled.");
+                source.shader = unsupported;
+                yield return WaitFor(() => !renderer.QuestRendererActive);
+                yield return null;
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                Assert.AreEqual(2, renderer.LoadedSplatCount);
+                source.shader = originalShader;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                renderer.questRequireBuffered = false;
+                // A temporary unsupported shader starts a legacy sort. Switching back on
+                // the next Update must not wait for, or upload, a complete fallback mesh.
+                renderer.sortingRate = 60f;
+                LogAssert.Expect(LogType.Warning,
+                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Using mesh renderer.");
+                source.shader = unsupported;
+                yield return null;
+                Assert.IsFalse(renderer.QuestRendererActive);
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                source.shader = originalShader;
+                yield return null;
+                Assert.IsTrue(renderer.QuestRendererActive);
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+
+                LogAssert.Expect(LogType.Warning,
+                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Using mesh renderer.");
+                source.shader = unsupported;
+                yield return WaitFor(() => filter.sharedMesh.vertexCount == 8);
+                Assert.IsFalse(renderer.QuestRendererActive);
+                // Hiding the mesh under the strict policy must allow a fresh fallback
+                // when the policy changes, even with a very long sort interval.
+                renderer.questRequireBuffered = true;
+                yield return null;
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                renderer.questRequireBuffered = false;
+                yield return WaitFor(() => filter.sharedMesh.vertexCount == 8);
+                renderer.sortingRate = 1f;
+                source.shader = originalShader;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                Assert.IsTrue(renderer.QuestRendererActive);
+#endif
+
                 renderer.splatFilePath = replacement;
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                // Change only the sort policy. At a fixed pose a new list must
+                // still be selected, uploaded and drawn, in both directions.
+                IEnumerator CheckOverlap(bool nearRed)
+                {
+                    renderer.questPreciseRoomSort = nearRed;
+                    for (int i = 0; i < 30; ++i)
+                    {
+                        yield return null;
+                        Assert.AreEqual(2, renderer.QuestSubmittedCount);
+                        if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                        Color sample = ReadCenter(target, pixel);
+                        if (nearRed ? sample.r > 0.6f && sample.g < 0.3f :
+                            sample.g > 0.6f && sample.r < 0.3f) yield break;
+                    }
+                    Assert.Fail($"Unexpected overlap for precise sort {nearRed}: {ReadCenter(target, pixel)}");
+                }
+                Assert.IsFalse(renderer.questPreciseRoomSort);
+                yield return CheckOverlap(false);
+                yield return CheckOverlap(true);
+                yield return CheckOverlap(false);
                 camera.transform.rotation = Quaternion.Euler(0, 180, 0);
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
                 camera.transform.rotation = Quaternion.identity;
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+
+                Assert.IsFalse(renderer.questRequireBuffered);
+                renderer.questRequireBuffered = true;
+                camera.cullingMask = 0;
+                yield return WaitFor(() => !renderer.QuestRendererActive);
+                yield return null;
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                Assert.AreEqual(2, renderer.LoadedSplatCount);
+                camera.cullingMask = -1;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                renderer.questRequireBuffered = false;
 
                 // Layer exclusion can occur when another camera owns the splat.
                 camera.cullingMask = 0;
@@ -160,6 +244,260 @@ namespace SplatXR.Tests
                 if (binary) UnityEditor.AssetDatabase.DeleteAsset(path);
 #endif
                 Object.Destroy(replacement);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator RadialRevealKeepsSelectionAndAnimates() => CheckReveal(false);
+
+        [UnityTest]
+        public IEnumerator PackedTrimmedRadialRevealKeepsSelectionAndAnimates() => CheckReveal(true);
+
+        private static IEnumerator CheckReveal(bool packed)
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
+                SystemInfo.maxComputeBufferInputsVertex < 2 ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires instanced draws and floating point readback.");
+
+            var standard = Shader.Find("SplatXR/SplatShader");
+            var radial = Shader.Find("SplatXR/SplatEffectRadialReveal");
+            Assert.IsNotNull(standard);
+#if !UNITY_EDITOR
+            if (radial == null) Assert.Ignore("Include the Radial Reveal shader in the test player.");
+#endif
+            Assert.IsNotNull(radial);
+            var originalCamera = Camera.main;
+            if (originalCamera) originalCamera.enabled = false;
+            var camera = new GameObject("Reveal camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60;
+            // Put a pixel exactly at the center, with a second sample four pixels away.
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixels = new Texture2D(11, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Reveal scene");
+            var input = new TextAsset(Header + Red);
+            var source = new Material(standard);
+            try
+            {
+                scene.transform.position = Vector3.forward;
+                source.SetFloat("_ScaleFactor", 2f);
+                source.SetFloat("_Transparency", 0.8f);
+                var meshRenderer = scene.AddComponent<MeshRenderer>();
+                meshRenderer.sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = true;
+                renderer.questPacked = packed;
+                renderer.questTrimEdges = packed;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+
+                IEnumerator CheckFrame(float center, float shoulder, float tail = -1f, bool immediate = false)
+                {
+                    int attempts = immediate && GraphicsSettings.currentRenderPipeline == null ? 1 : 30;
+                    for (int i = 0; i < attempts; ++i)
+                    {
+                        yield return null;
+                        // Recreating the renderer would lose the submitted order for at least one frame.
+                        Assert.IsTrue(renderer.QuestRendererActive);
+                        Assert.AreEqual(1, renderer.QuestSubmittedCount);
+                        Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
+                        if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                        var previous = RenderTexture.active;
+                        try
+                        {
+                            RenderTexture.active = target;
+                            pixels.ReadPixels(new Rect(64, 64, 11, 1), 0, 0);
+                        }
+                        finally { RenderTexture.active = previous; }
+                        Color sample = pixels.GetPixel(0, 0);
+                        if (Mathf.Abs(sample.r - center) < 0.01f && sample.g + sample.b < 0.01f &&
+                            Mathf.Abs(pixels.GetPixel(4, 0).r - shoulder) < 0.015f &&
+                            (tail < 0 || Mathf.Abs(pixels.GetPixel(10, 0).r - tail) < 0.006f)) yield break;
+                    }
+                    Assert.Fail($"Expected red {center} / {shoulder} / {tail}, got " +
+                        $"{pixels.GetPixel(0, 0)} / {pixels.GetPixel(4, 0)} / {pixels.GetPixel(10, 0)}");
+                }
+
+                // At world Z = 1 + 2 * 2, the projected variance is about 20.3 px².
+                // Halfway through the reveal it drops to 6.34 px² (0.55 scale plus blur).
+                yield return CheckFrame(0.8f, 0.54f);
+                source.shader = radial;
+                var effect = scene.AddComponent<SplatEffectsBuildingBlock>();
+                effect.effectMaterial = source;
+                effect.timeMultiplier = 0;
+                effect.StartEffect();
+                effect.SetTime(1);
+                yield return CheckFrame(0.8f, 0.54f);
+                effect.SetTime(0.25f);
+                yield return CheckFrame(0, 0, immediate: true);
+                effect.SetTime(0.5f);
+                yield return CheckFrame(0.4f, 0.113f, immediate: true);
+                effect.StopEffect();
+                yield return CheckFrame(0.8f, 0.54f, immediate: true);
+                // Changing only the crop must affect the outer sample of a dense splat.
+                source.SetFloat("_Transparency", 1f);
+                yield return CheckFrame(1f, 0.674f, 0.085f);
+                renderer.questBackdropStart = 1f;
+                yield return CheckFrame(1f, 0.674f, packed ? 0f : 0.085f);
+                effect.enabled = false;
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_PACKED"));
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_TRIM"));
+                source.shader = standard;
+                source.SetFloat("_Transparency", 0.5f);
+                yield return CheckFrame(0.5f, 0.337f);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (originalCamera) originalCamera.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(source);
+                Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator DenseProxiesKeepThePeakAndFade() => CheckDenseProxies(false);
+
+        [UnityTest]
+        public IEnumerator PackedDenseProxiesKeepThePeakAndFade() => CheckDenseProxies(true);
+
+        private static IEnumerator CheckDenseProxies(bool packed)
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
+                SystemInfo.maxComputeBufferInputsVertex < 2 ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires instanced draws and floating point readback.");
+
+            var originalCamera = Camera.main;
+            if (originalCamera) originalCamera.enabled = false;
+            var camera = new GameObject("Proxy camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixels = new Texture2D(15, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Proxy scene");
+            var input = new TextAsset(Header + Red + Red + Red + Red);
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var asset = ScriptableObject.CreateInstance<QuestLodAsset>();
+            var stale = ScriptableObject.CreateInstance<QuestLodAsset>();
+            try
+            {
+                var proxy = new QuestSplatData(Vector3.forward * 2f, Vector3.right, 1f,
+                    new Vector3(0.01f, 0, 0), new Vector3(0.01f, 0, 0.01f));
+                asset.Initialize(input, new QuestLodTree(new[] { 0, 1, 2, 3 },
+                    new[] { new QuestLodCell(0, 4, 0) }, new[] { proxy, proxy, proxy }));
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = true;
+                renderer.questPacked = packed;
+                renderer.questLod = asset;
+                renderer.questSplatBudget = 1;
+                renderer.questSortInterval = 0;
+                Assert.IsFalse(renderer.questDenseProxies);
+                yield return WaitFor(() => renderer.QuestProxyCount == 1);
+
+                IEnumerator Check(float peak, float shoulder, int count = 1, float tail = -1f)
+                {
+                    for (int i = 0; i < 30; ++i)
+                    {
+                        yield return null;
+                        Assert.AreEqual(count, renderer.QuestSubmittedCount);
+                        if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                        var previous = RenderTexture.active;
+                        try
+                        {
+                            RenderTexture.active = target;
+                            pixels.ReadPixels(new Rect(64, 64, 15, 1), 0, 0);
+                        }
+                        finally { RenderTexture.active = previous; }
+                        Color sample = pixels.GetPixel(0, 0);
+                        if (Mathf.Abs(sample.r - peak) < 0.01f && sample.g + sample.b < 0.01f &&
+                            Mathf.Abs(pixels.GetPixel(6, 0).r - shoulder) < 0.01f &&
+                            (tail < 0f || Mathf.Abs(pixels.GetPixel(14, 0).r - tail) < 0.0003f)) yield break;
+                    }
+                    Assert.Fail($"Unexpected proxy profile at peak {peak}, shoulder {shoulder}.");
+                }
+
+                // At a six-pixel offset, one Gaussian contributes about 0.565.
+                // Tripling the normalized weight clamps it to one before material fades.
+                yield return Check(1f, 0.565f);
+                renderer.questDenseProxies = true;
+                yield return Check(1f, 1f);
+                source.SetFloat("_Transparency", 0.5f);
+                yield return Check(0.5f, 0.5f);
+                // At alpha 0.02 the uncorrected trim would cut off the sample at +14.
+                renderer.questTrimEdges = true;
+                source.SetFloat("_Transparency", 0.02f);
+                yield return Check(0.02f, 0.02f, tail: 0.00267f);
+                source.SetFloat("_Transparency", 0.5f);
+                renderer.questDenseProxies = false;
+                yield return Check(0.5f, 0.282f);
+                renderer.questDenseProxies = true;
+                renderer.questSplatBudget = 4;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 4);
+                Assert.AreEqual(0, renderer.QuestProxyCount);
+                yield return Check(0.9375f, 0.735f, 4);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_DENSE_PROXIES"));
+
+                const string skip = "Quest LoD is stale or incompatible. Rebuild it from this splat asset. Mesh fallback disabled.";
+                const string full = "Quest LoD is stale or incompatible. Rebuild it from this splat asset. Using full detail.";
+                renderer.questSplatBudget = 1;
+                renderer.questRequireBuffered = true;
+                renderer.questLod = stale;
+                LogAssert.Expect(LogType.Warning, skip);
+                yield return null;
+                Assert.IsFalse(renderer.QuestRendererActive);
+                Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
+                renderer.questLod = asset;
+                yield return WaitFor(() => renderer.QuestProxyCount == 1);
+
+                // Recheck the policy even without changing the source or LoD reference.
+                renderer.questRequireBuffered = false;
+                renderer.questLod = stale;
+                LogAssert.Expect(LogType.Warning, full);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 4);
+                Assert.IsFalse(renderer.QuestLodActive);
+                renderer.questRequireBuffered = true;
+                LogAssert.Expect(LogType.Warning, skip);
+                yield return null;
+                Assert.IsFalse(renderer.QuestRendererActive);
+                yield return null;
+                Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
+                renderer.questRequireBuffered = false;
+                LogAssert.Expect(LogType.Warning, full);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 4);
+                renderer.questLod = asset;
+                yield return WaitFor(() => renderer.QuestProxyCount == 1);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (originalCamera) originalCamera.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(source);
+                Object.Destroy(input);
+                Object.Destroy(asset);
+                Object.Destroy(stale);
             }
         }
 

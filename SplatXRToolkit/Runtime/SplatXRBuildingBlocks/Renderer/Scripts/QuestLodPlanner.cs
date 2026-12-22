@@ -124,6 +124,9 @@ namespace SplatXR
         private float scaleSquared, scale;
         private QuestLodView view;
 
+        // Includes all planned ranges before individual frustum and crop tests.
+        // May exceed the requested budget when even the coarsest level is too large.
+        public int PlannedCount => total;
         public float EstimatedPixels => (float)pixels;
         public bool OverBudget => (view.SplatBudget > 0 && total > view.SplatBudget) ||
             (view.PixelBudget > 0 && pixels > view.PixelBudget);

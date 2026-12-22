@@ -44,7 +44,31 @@ Shader "SplatXR/SplatEffectRadialReveal"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
+            #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_TRIM
+            #pragma multi_compile_local _ SPLATXR_DENSE_PROXIES
+            #pragma target 4.5 SPLATXR_BUFFERED
 
+            float2 radialGrow(float3 pos, float t, float3 centerPoint)
+            {
+                float distanceFromCenter = length(pos - centerPoint);
+
+                float maxDistance = 10.0;
+                float normalizedDistance = saturate(distanceFromCenter / maxDistance);
+
+                float growthAmount = saturate(t * 2.0 - normalizedDistance);
+                growthAmount = smoothstep(0.0, 1.0, growthAmount);
+
+                float scaleFactor = lerp(0.1, 1.0, growthAmount);
+
+                return float2(scaleFactor, growthAmount);
+            }
+
+            #if defined(SPLATXR_BUFFERED)
+                #define SPLATXR_RADIAL_REVEAL
+                #include "../../Renderer/Shaders/SplatXRProjection.cginc"
+            #else
             #include "UnityCG.cginc"
 
             struct appdata
@@ -65,21 +89,6 @@ Shader "SplatXR/SplatEffectRadialReveal"
                 float2 vpositionScaled : TEXCOORD1;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
-
-            float2 radialGrow(float3 pos, float t, float3 centerPoint)
-            {
-                float distanceFromCenter = length(pos - centerPoint);
-
-                float maxDistance = 10.0;
-                float normalizedDistance = saturate(distanceFromCenter / maxDistance);
-
-                float growthAmount = saturate(t * 2.0 - normalizedDistance);
-                growthAmount = smoothstep(0.0, 1.0, growthAmount);
-
-                float scaleFactor = lerp(0.1, 1.0, growthAmount);
-
-                return float2(scaleFactor, growthAmount);
-            }
 
             float _ScaleFactor;
             float _EffectActive;
@@ -219,6 +228,7 @@ Shader "SplatXR/SplatEffectRadialReveal"
                 float opacity = exp(-0.5 * A) * i.colorOpacity.a;
                 return fixed4(i.colorOpacity.rgb * opacity, opacity);
             }
+            #endif
             ENDCG
         }
     }

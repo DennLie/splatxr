@@ -10,6 +10,48 @@ namespace SplatXR.Tests
             new QuestLodCell(0, 64, 0), new QuestLodCell(64, 64, 21)
         };
 
+        [Test]
+        public void SelectionStorageFollowsActualPlanAndReusesLargestAllocation()
+        {
+            // Each cell has 64 originals and 16 + 4 + 1 proxies. Even a budget
+            // of one needs two slots if both cells are visible.
+            var tree = new QuestLodTree(new int[128], Cells, new QuestSplatData[42]);
+            var centers = new Vector3[170];
+            for (int i = 0; i < centers.Length; ++i) centers[i] = Vector3.forward;
+            var selection = new QuestSplatSelection(centers, new float[centers.Length], tree, new Vector4[2]);
+            int Run(int budget, Plane[] planes = null)
+            {
+                var clip = Matrix4x4.identity;
+                clip.SetRow(3, new Vector4(0, 0, 1, 0));
+                var view = new QuestLodView
+                {
+                    SplatBudget = budget, HalfSize = new Vector2(10, 10), Near = 0.05f, Far = 100f,
+                    Left = new QuestLodEye(clip, Matrix4x4.identity)
+                };
+                return selection.Select(Matrix4x4.identity, Vector3.zero, planes, null, 0f,
+                    false, default, default, Quaternion.identity, view);
+            }
+            Assert.AreEqual(0, Run(1, new[] { new Plane(Vector3.forward, -5f) }));
+            Assert.AreEqual(0, selection.Order.Length);
+            Assert.AreEqual(2, Run(1));
+            Assert.IsTrue(selection.OverBudget);
+            Assert.AreEqual(2, selection.Order.Length);
+            Assert.AreEqual(148, selection.Order[0]);
+            Assert.AreEqual(169, selection.Order[1]);
+            Assert.AreEqual(5, Run(5));
+            Assert.AreEqual(8, selection.Order.Length);
+            var prior = selection.Order;
+            Assert.AreEqual(2, Run(2));
+            Assert.AreSame(prior, selection.Order);
+            Assert.AreEqual(128, Run(0));
+            Assert.AreEqual(128, selection.Order.Length);
+            for (int i = 0; i < 128; ++i) Assert.AreEqual(i, selection.Order[i]);
+            Assert.AreEqual(0, selection.ProxyCount);
+            prior = selection.Order;
+            Assert.AreEqual(2, Run(1));
+            Assert.AreSame(prior, selection.Order);
+        }
+
         private static QuestLodPlanner Plan(int budget, float pixels = 0f, bool secondVisible = true,
             bool stereo = false, Vector4 weights = default)
         {

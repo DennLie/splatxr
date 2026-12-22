@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using UnityEngine;
 
 [assembly: InternalsVisibleTo("SplatXRToolkit.Tests.Editor")]
+[assembly: InternalsVisibleTo("SplatXRToolkit.Tests.PlayMode")]
 
 namespace SplatXR
 {
@@ -26,11 +27,12 @@ namespace SplatXR
         }
         private readonly Frustum leftEye = new Frustum();
         private readonly Frustum rightEye = new Frustum();
-        private readonly int[] candidates;
-        private readonly ushort[] keys;
+        private readonly int originalCount;
+        private int[] candidates;
+        private ushort[] keys;
         private readonly int[] buckets = new int[1 << 16];
         private readonly QuestLodPlanner planner;
-        public int[] Order { get; }
+        public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
         public float EstimatedPixels => planner?.EstimatedPixels ?? 0;
         public bool OverBudget => planner?.OverBudget ?? false;
@@ -42,13 +44,12 @@ namespace SplatXR
             if (radii.Length != centers.Length)
                 throw new ArgumentException("Expected one radius per splat.", nameof(radii));
 
-            int capacity = tree?.OriginalIds.Length ?? centers.Length;
-            Order = new int[capacity];
-            candidates = new int[capacity];
-            keys = new ushort[capacity];
+            originalCount = tree?.OriginalIds.Length ?? centers.Length;
+            Order = candidates = Array.Empty<int>();
+            keys = Array.Empty<ushort>();
             if (tree != null)
             {
-                planner = new QuestLodPlanner(tree.Cells, capacity, weights);
+                planner = new QuestLodPlanner(tree.Cells, originalCount, weights);
                 blocks = new Bounds[tree.Cells.Length];
                 centerBounds = new Bounds[tree.Cells.Length];
                 blockMasks = new BlockMasks[tree.Cells.Length];
@@ -61,11 +62,12 @@ namespace SplatXR
                         bounds.Encapsulate(centers[j]);
                     centerBounds[i] = bounds;
                     Extend(ref bounds, cell.Start, cell.Count, i);
-                    Extend(ref bounds, capacity + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3), i);
+                    Extend(ref bounds, originalCount + cell.ProxyStart, cell.Size(1) + cell.Size(2) + cell.Size(3), i);
                     blocks[i] = bounds;
                 }
                 return;
             }
+            EnsureCapacity(originalCount);
             blocks = new Bounds[(centers.Length + BlockSize - 1) / BlockSize];
             // Contiguous blocks preserve source IDs even for input without spatial ordering.
             for (int b = 0; b < blocks.Length; ++b)
@@ -76,6 +78,19 @@ namespace SplatXR
                 Extend(ref bounds, start, end - start);
                 blocks[b] = bounds;
             }
+        }
+
+        // Power-of-two growth keeps small pose changes from allocating every frame.
+        // No copy is needed. The completed prefix is uploaded before the next Select.
+        private void EnsureCapacity(int required)
+        {
+            if (required <= Order.Length) return;
+            int capacity = 1;
+            while (capacity < required && capacity <= originalCount / 2) capacity *= 2;
+            if (capacity < required) capacity = originalCount;
+            Order = new int[capacity];
+            candidates = new int[capacity];
+            keys = new ushort[capacity];
         }
 
         private void Extend(ref Bounds bounds, int start, int count, int cell = -1)
@@ -96,7 +111,7 @@ namespace SplatXR
 
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
-            QuestLodView lodView = default)
+            QuestLodView lodView = default, bool preciseDistance = false)
         {
             bool cull = left != null && left.Length != 0;
             bool stereo = cull && right != null && right.Length != 0;
@@ -127,6 +142,7 @@ namespace SplatXR
                     planner.Consider(i, centerBounds[i], localToWorld, masks.Left >= 0, masks.Right >= 0);
                 }
                 planner.Refine();
+                EnsureCapacity(planner.PlannedCount);
             }
             // Fold camera translation into the transform once per view. This also
             // avoids constructing two Vector3s per candidate in the inner loop.
@@ -173,7 +189,8 @@ namespace SplatXR
                     float x = localToWorld.m00 * center.x + localToWorld.m01 * center.y + localToWorld.m02 * center.z + localToWorld.m03;
                     float y = localToWorld.m10 * center.x + localToWorld.m11 * center.y + localToWorld.m12 * center.z + localToWorld.m13;
                     float z = localToWorld.m20 * center.x + localToWorld.m21 * center.y + localToWorld.m22 * center.z + localToWorld.m23;
-                    ushort key = DistanceKey(x * x + y * y + z * z);
+                    float squared = x * x + y * y + z * z;
+                    ushort key = preciseDistance ? PreciseDistanceKey(squared) : DistanceKey(squared);
                     ++buckets[key];
                     keys[count] = key;
                     candidates[count++] = i;
@@ -212,6 +229,19 @@ namespace SplatXR
             int bits = new FloatBits { Value = squaredDistance }.Bits;
             int key = (bits >> 13) - ((127 - 30) << 10);
             return (ushort)Math.Min(ushort.MaxValue, Math.Max(0, key));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ushort PreciseDistanceKey(float squaredDistance)
+        {
+            // Reserve 12 mantissa bits for distances [0.125, 16) in world units.
+            // The remaining 24 lower and 40 higher exponents use 7 bits each.
+            const int start = 121 << 12, width = 14 << 12, bias = 24 << 7;
+            int bits = new FloatBits { Value = squaredDistance }.Bits;
+            int fine = (bits >> 11) - start;
+            if (unchecked((uint)fine) < width) return (ushort)(fine + bias);
+            int coarse = fine < 0 ? bias + (fine >> 5) : bias + width + ((fine - width) >> 5);
+            return (ushort)Math.Min(ushort.MaxValue, Math.Max(0, coarse));
         }
 
         private sealed class Frustum

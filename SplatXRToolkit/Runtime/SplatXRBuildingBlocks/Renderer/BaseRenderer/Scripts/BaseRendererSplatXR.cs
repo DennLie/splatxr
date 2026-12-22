@@ -25,8 +25,12 @@ namespace SplatXR
 
         [Tooltip("Use the experimental buffered renderer for the main camera in Play Mode and builds.")]
         public bool useQuestRenderer;
+        [Tooltip("In Play Mode, hide the splats if buffered rendering is unavailable. Avoids building a full mesh for large scenes. Unsupported effects and secondary cameras may lose the splats.")]
+        public bool questRequireBuffered;
         [Min(0), Tooltip("Minimum seconds between view-dependent selection and sorting updates.")]
         public float questSortInterval = 0.033f;
+        [Tooltip("Use finer depth bins from 0.125 up to 16 world units to reduce flicker during motion. Distances outside that range have coarser bins. May increase CPU time.")]
+        public bool questPreciseRoomSort;
         [Tooltip("With baked LoD, shorten the minimum sort interval to 20 ms during turns if it is longer. Anticipate also prepares extra detail ahead of sustained rotation. This can increase CPU and GPU load.")]
         public QuestTurnMode questTurnMode;
         [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
@@ -45,11 +49,14 @@ namespace SplatXR
         public float questPixelBudget;
         [Range(0.1f, 1f), Tooltip("Relative LoD priority at the edges of a perspective view. 1 keeps the original distribution. Try 0.3 to favor detail near the center of either eye.")]
         public float questPeripheralPriority = 1f;
+        [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
+        public bool questDenseProxies;
 
         private QuestSplatRenderer questRenderer;
-        private QuestLodAsset loadedLod;
+        private QuestLodAsset loadedLod, blockedLod;
         private MeshRenderer meshRenderer;
         private bool questFailed;
+        private Shader incompatibleQuestShader;
         // The TextAsset owns the binary payload. Reopen its slices only for
         // synchronous work on the main thread, never inside a sorting task.
         private int binaryCount;
@@ -187,6 +194,8 @@ namespace SplatXR
         {
             ReleaseQuestRenderer();
             questFailed = false;
+            blockedLod = null;
+            incompatibleQuestShader = null;
             binaryCount = 0;
             ClearMeshData();
             if (splatFilePath == null)
@@ -206,14 +215,21 @@ namespace SplatXR
             LoadMeshData();
         }
 
-        private void ClearMeshData()
+        private void DiscardMeshJobs()
         {
             // Legacy workers finish against their own snapshots. Ignore their
             // stale results and release large completed mesh and sorting arrays.
             sortingTask = null;
             meshArraysTask = null;
             isSorting = isCreatingMeshArrays = false;
-            sortedPositions = positions = colors = covariances0_3 = covariances3_6 = null;
+            sortedPositions = null;
+            lastSortTime = float.NegativeInfinity;
+        }
+
+        private void ClearMeshData()
+        {
+            DiscardMeshJobs();
+            positions = colors = covariances0_3 = covariances3_6 = null;
             opacities = null;
         }
 
@@ -245,17 +261,26 @@ namespace SplatXR
             lastSortTime = float.NegativeInfinity;
         }
 
+        private string QuestFallbackMessage => questRequireBuffered ? "Mesh fallback disabled." : "Using mesh renderer.";
+
         private bool TryRenderQuest()
         {
             if (!useQuestRenderer)
             {
                 questFailed = false;
+                blockedLod = null;
+                incompatibleQuestShader = null;
                 return false;
             }
             if (questFailed || !Application.IsPlaying(gameObject) ||
-                LoadedSplatCount == 0 || meshRenderer == null ||
-                isSorting || isCreatingMeshArrays)
+                LoadedSplatCount == 0 || meshRenderer == null)
                 return false;
+
+            // An invalid assigned hierarchy is recoverable. Avoid repeated hashing
+            // while hidden, but retry on a new asset, source reload or policy change.
+            if (questRequireBuffered && blockedLod != null && blockedLod == questLod)
+                return false;
+            blockedLod = null;
 
             var camera = Camera.main;
             if (camera == null || (camera.cullingMask & (1 << gameObject.layer)) == 0)
@@ -264,18 +289,42 @@ namespace SplatXR
             try
             {
                 var source = meshRenderer.sharedMaterial;
-                if (questRenderer != null && (questRenderer.Packed != questPacked || loadedLod != questLod))
+                var shader = source != null ? source.shader : null;
+                if (shader == null || shader == incompatibleQuestShader) return false;
+
+                if (questRenderer != null && (questRenderer.Packed != questPacked || loadedLod != questLod ||
+                    (questRequireBuffered && questLod != null && !questRenderer.LodActive)))
                     ReleaseQuestRenderer();
+                if (questRenderer == null || questRenderer.SplatShader != shader)
+                {
+                    // An unsupported effect is temporary. Only cache that shader,
+                    // so switching back can resume the buffered path immediately.
+                    if (!QuestSplatRenderer.SupportsShader(shader))
+                    {
+                        incompatibleQuestShader = shader;
+                        Debug.LogWarning($"Quest renderer does not support {shader.name}. {QuestFallbackMessage}", this);
+                        return false;
+                    }
+                    incompatibleQuestShader = null;
+                    if (questRenderer != null) questRenderer.SplatShader = shader;
+                }
                 if (questRenderer == null)
                 {
-                    if (source == null || source.shader != Shader.Find("SplatXR/SplatShader") ||
-                        !source.shader.isSupported || !QuestSplatRenderer.IsSupported)
-                        throw new System.NotSupportedException("Requires the SplatXR shader, GPU instancing and vertex buffers.");
+                    if (!QuestSplatRenderer.IsSupported)
+                        throw new System.NotSupportedException("Requires GPU instancing and vertex buffers.");
 
                     loadedLod = questLod;
                     var tree = questLod != null ? questLod.Read(splatFilePath, LoadedSplatCount) : null;
                     if (questLod != null && tree == null)
+                    {
+                        if (questRequireBuffered)
+                        {
+                            blockedLod = questLod;
+                            Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Mesh fallback disabled.", this);
+                            return false;
+                        }
                         Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Using full detail.", this);
+                    }
                     if (binaryCount > 0)
                     {
                         if (!QuestSplatBinary.TryOpen(splatFilePath, out var view) || view.Count != binaryCount)
@@ -286,24 +335,22 @@ namespace SplatXR
                     else
                         questRenderer = new QuestSplatRenderer(source, positions, colors, opacities, covariances0_3,
                             covariances3_6, questPacked, tree);
-                    // An existing edit-mode preview or legacy draw must not blend a second time.
+                    // Do not wait for a transient fallback to allocate and upload
+                    // a full mesh. Workers hold independent snapshots of their inputs.
+                    DiscardMeshJobs();
                     mesh.Clear();
-                    sortingTask = null;
-                    meshArraysTask = null;
                 }
-                else if (source == null || source.shader != questRenderer.SplatShader)
-                    return false;
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
                         Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
-                        questTrimEdges, questBackdropStart, questPeripheralPriority);
+                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort);
                 return true;
             }
             catch (System.Exception exception)
             {
                 questFailed = true;
-                Debug.LogWarning($"Quest renderer unavailable, using mesh renderer. {exception.Message}", this);
+                Debug.LogWarning($"Quest renderer unavailable. {QuestFallbackMessage} {exception.Message}", this);
                 return false;
             }
         }
@@ -318,6 +365,14 @@ namespace SplatXR
             }
             if (TryRenderQuest()) return;
             ReleaseQuestRenderer();
+            if (useQuestRenderer && questRequireBuffered && Application.IsPlaying(gameObject))
+            {
+                // A failed draw must not expand a multi-million binary into four
+                // vertices per splat. Retire any mesh jobs from a prior mode.
+                DiscardMeshJobs();
+                if (mesh != null && mesh.vertexCount != 0) mesh.Clear();
+                return;
+            }
             if (binaryCount > 0 && positions == null) LoadMeshData();
 
            #if UNITY_EDITOR

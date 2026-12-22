@@ -40,6 +40,40 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void RoomSortDistinguishesNearTiesAndKeepsExactTiesStable()
+        {
+            var centers = new[]
+            {
+                Vector3.right, 1.0002f * Vector3.left, 100000f * Vector3.forward,
+                1.0002f * Vector3.right, Vector3.left
+            };
+            var selection = new QuestSplatSelection(centers, new float[centers.Length]);
+            AssertOrder(selection, Select(selection), 2, 0, 1, 3, 4);
+            var count = selection.Select(Matrix4x4.identity, Vector3.zero, null, null, 0,
+                false, default, default, Quaternion.identity, preciseDistance: true);
+            AssertOrder(selection, count, 2, 1, 3, 0, 4);
+            AssertOrder(selection, Select(selection), 2, 0, 1, 3, 4);
+        }
+
+        [Test]
+        public void RoomSortIsMonotoneAcrossExponentAndPrecisionBoundaries()
+        {
+            ushort previous = 0;
+            for (int exponent = 0; exponent < 255; ++exponent)
+            {
+                for (int mantissa = 0; mantissa < 4096; ++mantissa)
+                {
+                    float d2 = BitConverter.Int32BitsToSingle((exponent << 23) | (mantissa << 11));
+                    ushort key = QuestSplatSelection.PreciseDistanceKey(d2);
+                    if (key < previous || key - previous > 1)
+                        Assert.Fail($"Unexpected step at {d2}, from {previous} to {key}.");
+                    previous = key;
+                }
+            }
+            Assert.AreEqual(ushort.MaxValue, previous);
+        }
+
+        [Test]
         public void UsesWorldPositionForBothFrustumAndCameraDistance()
         {
             var centers = new[] { 2f * Vector3.left, Vector3.right, 4f * Vector3.right };

@@ -116,9 +116,9 @@ namespace SplatXR
 
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
-            "useQuestRenderer", "questSortInterval", "questFrustumPadding", "sortingRate",
+            "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questPeripheralPriority", "questTurnMode"
+            "questPeripheralPriority", "questDenseProxies", "questTurnMode"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -173,7 +173,9 @@ namespace SplatXR
                 return;
             }
 
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questRequireBuffered"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questPreciseRoomSort"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questTurnMode"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questFrustumPadding"));
             var trim = serializedObject.FindProperty("questTrimEdges");
@@ -189,7 +191,11 @@ namespace SplatXR
             var renderer = (BaseRendererSplatXR)target;
             if (!Application.isPlaying || serializedObject.isEditingMultipleObjects)
             {
-                EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and SplatXR/SplatShader. Editing and unsupported configurations use the legacy renderer.", MessageType.Info);
+                EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and the standard SplatXR or Radial Reveal shader. Editing uses the legacy renderer. Require Buffered hides splats on unsupported configurations during playback.", MessageType.Info);
+            }
+            else if (!renderer.QuestRendererActive && renderer.questRequireBuffered)
+            {
+                EditorGUILayout.HelpBox("Buffered rendering is inactive. Mesh fallback is disabled.", MessageType.Warning);
             }
             else if (!renderer.QuestRendererActive)
             {
@@ -279,6 +285,8 @@ namespace SplatXR
                 new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questDenseProxies"),
+                new GUIContent("Dense LoD Proxies", "Fill gaps on dense surfaces by making opaque proxies fade more slowly toward the edge. Check fine details and GPU time."));
         }
     }
 }
