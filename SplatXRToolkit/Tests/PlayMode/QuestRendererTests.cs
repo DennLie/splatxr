@@ -6,6 +6,15 @@ using UnityEngine.TestTools;
 
 namespace SplatXR.Tests
 {
+    // Exercise the same-frame eye targets in batch-mode tests even without
+    // a game view. The runtime portal never does an extra manual camera render.
+    [DefaultExecutionOrder(31000)]
+    internal sealed class PortalCaptureDriver : MonoBehaviour
+    {
+        public System.Action Capture;
+        private void LateUpdate() => Capture?.Invoke();
+    }
+
     public class QuestRendererTests
     {
         private const string Header = "x,y,z,opacity,r,g,b,xx,xy,xz,yy,yz,zz\n";
@@ -646,6 +655,214 @@ namespace SplatXR.Tests
                 Object.Destroy(pixels);
                 Object.Destroy(source);
                 Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator PortalPairSelectsBothFrustaAndNeverDrawsIntoAnOverlayCamera() => CheckPortal(false);
+
+        [UnityTest]
+        public IEnumerator PackedPortalPairUsesOneLodBudgetForBothEyes() => CheckPortal(true);
+
+        private static IEnumerator CheckPortal(bool lod)
+        {
+            if (GraphicsSettings.currentRenderPipeline != null || UnityEngine.XR.XRSettings.enabled ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || !SystemInfo.supportsInstancing ||
+                SystemInfo.graphicsShaderLevel < 45 || SystemInfo.maxComputeBufferInputsVertex < 2)
+                Assert.Ignore("This test simulates the Built-in portal in a non-XR PlayMode scene.");
+            // Let destruction of the previous test fixture complete.
+            yield return null;
+            if (Object.FindAnyObjectByType<MaterialLibrary>() != null)
+                Assert.Ignore("Use an isolated PlayMode scene with no existing material library.");
+
+            var original = Camera.main;
+            var root = new GameObject("Portal pair test");
+            var portal = new Material(Shader.Find("SplatXR/BlendingPortalShaderVignette"));
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var centerTarget = new RenderTexture(128, 128, 24);
+            var overlayTarget = new RenderTexture(128, 128, 24);
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+            const int layer = 8, mask = 1 << layer;
+            // The input's X coordinate is mirrored on import. Make the eyes disjoint.
+            const string red = "0.8,0,2,1,1,0,0,0.001,0,0,0.001,0,0.001\n";
+            const string green = "-0.8,0,2,1,0,1,0,0.001,0,0,0.001,0,0.001\n";
+            var file = new TextAsset(Header + (lod ? red + red + green + green : red + green) + Outside);
+            var hierarchy = lod ? ScriptableObject.CreateInstance<QuestLodAsset>() : null;
+
+            Camera MakeCamera(Transform parent, string name, int layers, RenderTexture target = null)
+            {
+                var camera = new GameObject(name).AddComponent<Camera>();
+                camera.transform.SetParent(parent, false);
+                camera.stereoTargetEye = StereoTargetEyeMask.None;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Color.black;
+                camera.cullingMask = layers;
+                camera.targetTexture = target;
+                return camera;
+            }
+
+            Color Sample(RenderTexture sourceRT)
+            {
+                var previous = RenderTexture.active;
+                try
+                {
+                    RenderTexture.active = sourceRT;
+                    pixel.ReadPixels(new Rect(sourceRT.width / 2, sourceRT.height / 2, 1, 1), 0, 0);
+                    return pixel.GetPixel(0, 0);
+                }
+                finally
+                {
+                    RenderTexture.active = previous;
+                }
+            }
+
+            try
+            {
+                if (original != null) original.enabled = false;
+                root.AddComponent<MaterialLibrary>().portalMaterial = portal;
+                var anchor = MakeCamera(root.transform, "Center", ~mask, centerTarget);
+                anchor.tag = "MainCamera";
+                anchor.fieldOfView = 8f;
+                var lc = MakeCamera(anchor.transform, "Left", mask);
+                var rc = MakeCamera(anchor.transform, "Right", mask | (1 << 9));
+                var l = lc.gameObject.AddComponent<BlendingPortalCamera>();
+                var r = rc.gameObject.AddComponent<BlendingPortalCamera>();
+                l.targetStereoscopicEye = Camera.StereoscopicEye.Left;
+                r.targetStereoscopicEye = Camera.StereoscopicEye.Right;
+                var overlay = MakeCamera(root.transform, "Overlay", mask, overlayTarget);
+                yield return null; // Start assigns each eye's texture, projection and local offset.
+                Assert.IsNotNull(lc.targetTexture);
+                Assert.IsNotNull(rc.targetTexture);
+                Assert.AreNotSame(lc.targetTexture, rc.targetTexture);
+                lc.projectionMatrix = Matrix4x4.Frustum(-0.0585f, -0.0185f, -0.02f, 0.02f, 0.1f, 50f);
+                rc.projectionMatrix = Matrix4x4.Frustum(0.0185f, 0.0585f, -0.02f, 0.02f, 0.1f, 50f);
+                overlay.transform.position = lc.transform.position;
+                overlay.projectionMatrix = lc.projectionMatrix;
+                Color redEye = Color.clear, greenEye = Color.clear;
+                lc.depth = -3;
+                rc.depth = -2;
+                anchor.depth = 0;
+                overlay.depth = 1;
+                var driver = root.AddComponent<PortalCaptureDriver>();
+                Color centerPixel = Color.clear, overlayPixel = Color.clear;
+                int capture = -1;
+                driver.Capture = () =>
+                {
+                    lc.Render();
+                    rc.Render();
+                    anchor.Render();
+                    overlay.Render();
+                    redEye = Sample(lc.targetTexture);
+                    greenEye = Sample(rc.targetTexture);
+                    centerPixel = Sample(centerTarget);
+                    overlayPixel = Sample(overlayTarget);
+                    capture = Time.frameCount;
+                };
+
+                var scene = new GameObject("Portal splats") { layer = layer };
+                scene.transform.SetParent(root.transform, false);
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = file;
+                renderer.useQuestRenderer = true;
+                if (lod)
+                {
+                    QuestSplatData Proxy(float x, Vector3 rgb) => new QuestSplatData(
+                        new Vector3(x, 0, 2), rgb, 1, new Vector3(0.001f, 0, 0), new Vector3(0.001f, 0, 0.001f));
+                    var a = Proxy(0.8f, Vector3.right);
+                    var b = Proxy(-0.8f, Vector3.up);
+                    var c = Proxy(200f, Vector3.up);
+                    hierarchy.Initialize(file, new QuestLodTree(new[] { 0, 1, 2, 3, 4 },
+                        new[] { new QuestLodCell(0, 2, 0), new QuestLodCell(2, 2, 3), new QuestLodCell(4, 1, 6) },
+                        new[] { a, a, a, b, b, b, c, c, c }));
+                    renderer.questLod = hierarchy;
+                    renderer.questPacked = renderer.questDenseProxies = renderer.questTrimEdges = true;
+                    renderer.questSplatBudget = 2;
+                }
+                renderer.questSortInterval = renderer.questFrustumPadding = 0f;
+                renderer.questPortalLeft = l;
+                renderer.questPortalRight = r;
+                renderer.questRequireBuffered = true;
+                var filter = scene.GetComponent<MeshFilter>();
+                Assert.IsFalse(renderer.questUsePortalPair);
+                yield return null;
+                yield return null;
+                Assert.IsFalse(renderer.QuestRendererActive, "Assigning cameras alone must not opt in.");
+                renderer.questRequireBuffered = false;
+                renderer.questUsePortalPair = true;
+
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                for (int i = 0; i < 30; ++i)
+                {
+                    yield return null;
+                    if (redEye.r > 0.6f && greenEye.g > 0.6f) break;
+                }
+                Assert.Greater(redEye.r, 0.6f, $"Left {redEye}, right {greenEye}");
+                Assert.Less(redEye.g + redEye.b, 0.1f);
+                Assert.Greater(greenEye.g, 0.6f);
+                Assert.Less(greenEye.r + greenEye.b, 0.1f);
+                Assert.Less(overlayPixel.r, 0.1f, "The overlay can see the same layer and left frustum.");
+                Assert.Less(centerPixel.r, 0.1f);
+                Assert.AreEqual(lod, renderer.QuestLodActive);
+                Assert.AreEqual(lod ? 2 : 0, renderer.QuestProxyCount);
+                Assert.IsFalse(renderer.QuestOverBudget);
+                Assert.AreSame(lc.targetTexture, portal.GetTexture("_LeftEyeTex"));
+                Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
+                Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+
+                IEnumerator Hidden()
+                {
+                    int prior = capture;
+                    yield return null;
+                    yield return null;
+                    Assert.Greater(capture, prior);
+                    Assert.Less(greenEye.g, 0.1f);
+                    Assert.IsFalse(renderer.QuestRendererActive);
+                    Assert.AreEqual(0, renderer.QuestSubmittedCount);
+                    Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                    Assert.Less(redEye.r, 0.1f);
+                    Assert.Less(overlayPixel.r, 0.1f);
+                }
+
+                lc.depth = anchor.depth;
+                yield return Hidden();
+                lc.depth = -3;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                lc.stereoTargetEye = StereoTargetEyeMask.Both;
+                yield return Hidden();
+                lc.stereoTargetEye = StereoTargetEyeMask.None;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                rc.cullingMask &= ~mask;
+                yield return Hidden();
+                rc.cullingMask |= mask;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                renderer.questPortalRight = l;
+                yield return Hidden();
+                renderer.questPortalRight = r;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                anchor.cullingMask |= mask;
+                yield return Hidden();
+                renderer.questUsePortalPair = false;
+                anchor.projectionMatrix = lc.projectionMatrix;
+                if (lod) renderer.questSplatBudget = 1;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                yield return null;
+                Assert.Less(redEye.r, 0.1f);
+                Assert.Less(overlayPixel.r, 0.1f);
+            }
+            finally
+            {
+                if (original != null) original.enabled = true;
+                root.SetActive(false);
+                Object.Destroy(root);
+                Object.Destroy(file);
+                if (hierarchy) Object.Destroy(hierarchy);
+                Object.Destroy(centerTarget);
+                Object.Destroy(overlayTarget);
+                Object.Destroy(pixel);
+                Object.Destroy(portal);
+                Object.Destroy(source);
             }
         }
 

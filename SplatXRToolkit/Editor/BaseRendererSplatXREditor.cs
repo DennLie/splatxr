@@ -118,7 +118,8 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questPeripheralPriority", "questDenseProxies", "questTurnMode"
+            "questPeripheralPriority", "questDenseProxies", "questTurnMode",
+            "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -173,7 +174,22 @@ namespace SplatXR
                 return;
             }
 
-            EditorGUILayout.PropertyField(serializedObject.FindProperty("questRequireBuffered"));
+            var portal = serializedObject.FindProperty("questUsePortalPair");
+            EditorGUILayout.PropertyField(portal);
+            if (portal.boolValue || portal.hasMultipleDifferentValues)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questPortalLeft"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questPortalRight"));
+                EditorGUILayout.HelpBox("Built-in only. Exclude the splat layer on MainCamera and include it on both portal cameras. Setup assigns the pair, sets Target Eye to None and renders both eyes before MainCamera. Mesh fallback is disabled.", MessageType.Info);
+                if (!serializedObject.isEditingMultipleObjects && !EditorApplication.isPlayingOrWillChangePlaymode &&
+                    GUILayout.Button("Set Up Portal Pair"))
+                {
+                    string error = SetUpPortalPair(serializedObject, Camera.main);
+                    if (error != null) EditorUtility.DisplayDialog("Portal setup failed", error, "OK");
+                }
+            }
+            if (!portal.boolValue || portal.hasMultipleDifferentValues)
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questRequireBuffered"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPreciseRoomSort"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questTurnMode"));
@@ -193,7 +209,7 @@ namespace SplatXR
             {
                 EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and the standard SplatXR or Radial Reveal shader. Editing uses the legacy renderer. Require Buffered hides splats on unsupported configurations during playback.", MessageType.Info);
             }
-            else if (!renderer.QuestRendererActive && renderer.questRequireBuffered)
+            else if (!renderer.QuestRendererActive && (renderer.questRequireBuffered || renderer.questUsePortalPair))
             {
                 EditorGUILayout.HelpBox("Buffered rendering is inactive. Mesh fallback is disabled.", MessageType.Warning);
             }
@@ -223,6 +239,55 @@ namespace SplatXR
                     EditorGUILayout.HelpBox("Quest LoD is inactive. The renderer uses the original splats without budgets. Bake a new asset from the current splat data.", MessageType.Warning);
                 }
             }
+        }
+
+        internal static string SetUpPortalPair(SerializedObject serializedObject, Camera main)
+        {
+            if (UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null)
+                return "Portal rendering requires the Built-in Render Pipeline.";
+            if (main == null) return "Enable a camera tagged MainCamera.";
+            var splat = ((BaseRendererSplatXR)serializedObject.targetObject).gameObject;
+            if (main.gameObject.scene != splat.scene)
+                return "Select a splat in the same scene as MainCamera.";
+
+            var eyes = main.GetComponentsInChildren<BlendingPortalCamera>(true)
+                .Where(eye => eye.transform.parent == main.transform)
+                .OrderBy(eye => eye.targetStereoscopicEye).ToArray();
+            if (eyes.Length != 2 || eyes[0].transform == eyes[1].transform ||
+                eyes[0].targetStereoscopicEye != Camera.StereoscopicEye.Left ||
+                eyes[1].targetStereoscopicEye != Camera.StereoscopicEye.Right)
+                return "MainCamera needs exactly two direct children with BlendingPortalCamera, one Left and one Right.";
+
+            int mask = 1 << splat.layer;
+            if ((main.cullingMask & mask) != 0)
+                return $"Exclude splat layer {splat.layer} from the MainCamera culling mask.";
+            var cameras = new Camera[2];
+            for (int i = 0; i < eyes.Length; ++i)
+            {
+                var eye = eyes[i];
+                var attached = eye.GetComponents<Camera>();
+                if (attached.Length != 1 || !eye.isActiveAndEnabled || !attached[0].isActiveAndEnabled || attached[0].orthographic)
+                    return $"{eye.name} needs an active BlendingPortalCamera and exactly one enabled perspective Camera.";
+                if ((attached[0].cullingMask & mask) == 0)
+                    return $"Include splat layer {splat.layer} in the culling mask of {eye.name}.";
+                cameras[i] = attached[0];
+            }
+
+            // ApplyModifiedProperties records Undo and prefab overrides for the renderer references.
+            const string action = "Set Up Portal Pair";
+            Undo.SetCurrentGroupName(action);
+            Undo.RecordObjects(cameras, action);
+            serializedObject.FindProperty("questPortalLeft").objectReferenceValue = eyes[0];
+            serializedObject.FindProperty("questPortalRight").objectReferenceValue = eyes[1];
+            for (int i = 0; i < cameras.Length; ++i)
+            {
+                var camera = cameras[i];
+                camera.stereoTargetEye = StereoTargetEyeMask.None;
+                camera.depth = main.depth - (2 - i);
+                if (PrefabUtility.IsPartOfPrefabInstance(camera))
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(camera);
+            }
+            return null;
         }
 
         private void DrawQuestLodSettings()

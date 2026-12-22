@@ -27,6 +27,12 @@ namespace SplatXR
         public bool useQuestRenderer;
         [Tooltip("In Play Mode, hide the splats if buffered rendering is unavailable. Avoids building a full mesh for large scenes. Unsupported effects and secondary cameras may lose the splats.")]
         public bool questRequireBuffered;
+        [Tooltip("Built-in only. Draw exclusively to an assigned pair of mono portal cameras. Invalid configurations hide splats and disable mesh fallback.")]
+        public bool questUsePortalPair;
+        public BlendingPortalCamera questPortalLeft, questPortalRight;
+        private bool BufferedOnly => questRequireBuffered || questUsePortalPair;
+        private bool deferPortal;
+        private Camera loadedLeft, loadedRight;
         [Min(0), Tooltip("Minimum seconds between view-dependent selection and sorting updates.")]
         public float questSortInterval = 0.033f;
         [Tooltip("Use finer depth bins from 0.125 up to 16 world units to reduce flicker during motion. Distances outside that range have coarser bins. May increase CPU time.")]
@@ -258,10 +264,11 @@ namespace SplatXR
             questRenderer.Dispose();
             questRenderer = null;
             loadedLod = null;
+            loadedLeft = loadedRight = null;
             lastSortTime = float.NegativeInfinity;
         }
 
-        private string QuestFallbackMessage => questRequireBuffered ? "Mesh fallback disabled." : "Using mesh renderer.";
+        private string QuestFallbackMessage => BufferedOnly ? "Mesh fallback disabled." : "Using mesh renderer.";
 
         private bool TryRenderQuest()
         {
@@ -278,13 +285,27 @@ namespace SplatXR
 
             // An invalid assigned hierarchy is recoverable. Avoid repeated hashing
             // while hidden, but retry on a new asset, source reload or policy change.
-            if (questRequireBuffered && blockedLod != null && blockedLod == questLod)
+            if (BufferedOnly && blockedLod != null && blockedLod == questLod)
                 return false;
             blockedLod = null;
 
             var camera = Camera.main;
-            if (camera == null || (camera.cullingMask & (1 << gameObject.layer)) == 0)
-                return false; // Secondary-camera and portal setups still use the mesh path.
+            if (camera == null) return false;
+            Camera left = null, right = null;
+            int mask = 1 << gameObject.layer;
+            if (questUsePortalPair)
+            {
+                if (UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null ||
+                    (camera.cullingMask & mask) != 0 || questPortalLeft == null || questPortalRight == null ||
+                    questPortalLeft.PortalMaterial != questPortalRight.PortalMaterial ||
+                    !questPortalLeft.TryGetBufferedEye(camera, Camera.StereoscopicEye.Left, mask, out left) ||
+                    !questPortalRight.TryGetBufferedEye(camera, Camera.StereoscopicEye.Right, mask, out right) ||
+                    left == right || left.targetTexture == right.targetTexture ||
+                    left.targetTexture.width != right.targetTexture.width ||
+                    left.targetTexture.height != right.targetTexture.height)
+                    return false;
+            }
+            else if ((camera.cullingMask & mask) == 0) return false;
 
             try
             {
@@ -293,7 +314,8 @@ namespace SplatXR
                 if (shader == null || shader == incompatibleQuestShader) return false;
 
                 if (questRenderer != null && (questRenderer.Packed != questPacked || loadedLod != questLod ||
-                    (questRequireBuffered && questLod != null && !questRenderer.LodActive)))
+                    !ReferenceEquals(left, loadedLeft) || !ReferenceEquals(right, loadedRight) ||
+                    (BufferedOnly && questLod != null && !questRenderer.LodActive)))
                     ReleaseQuestRenderer();
                 if (questRenderer == null || questRenderer.SplatShader != shader)
                 {
@@ -314,10 +336,12 @@ namespace SplatXR
                         throw new System.NotSupportedException("Requires GPU instancing and vertex buffers.");
 
                     loadedLod = questLod;
+                    loadedLeft = left;
+                    loadedRight = right;
                     var tree = questLod != null ? questLod.Read(splatFilePath, LoadedSplatCount) : null;
                     if (questLod != null && tree == null)
                     {
-                        if (questRequireBuffered)
+                        if (BufferedOnly)
                         {
                             blockedLod = questLod;
                             Debug.LogWarning("Quest LoD is stale or incompatible. Rebuild it from this splat asset. Mesh fallback disabled.", this);
@@ -344,7 +368,7 @@ namespace SplatXR
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
                         Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
-                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort);
+                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right);
                 return true;
             }
             catch (System.Exception exception)
@@ -357,6 +381,19 @@ namespace SplatXR
 
         private void Update()
         {
+            deferPortal = useQuestRenderer && questUsePortalPair && Application.IsPlaying(gameObject);
+            if (!deferPortal) RenderFrame();
+        }
+
+        private void LateUpdate()
+        {
+            if (!deferPortal) return;
+            deferPortal = false;
+            RenderFrame();
+        }
+
+        private void RenderFrame()
+        {
             bool csvFileChanged = splatFilePath != lastCsvFile;
             if (csvFileChanged)
             {
@@ -365,7 +402,7 @@ namespace SplatXR
             }
             if (TryRenderQuest()) return;
             ReleaseQuestRenderer();
-            if (useQuestRenderer && questRequireBuffered && Application.IsPlaying(gameObject))
+            if (useQuestRenderer && BufferedOnly && Application.IsPlaying(gameObject))
             {
                 // A failed draw must not expand a multi-million binary into four
                 // vertices per splat. Retire any mesh jobs from a prior mode.

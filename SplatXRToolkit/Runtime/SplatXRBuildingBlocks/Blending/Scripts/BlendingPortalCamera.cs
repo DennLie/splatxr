@@ -81,22 +81,48 @@ namespace SplatXR
             return renderTexture;
         }
 
-        void LateUpdate()
-    {
-        string eyeTexProperty = targetStereoscopicEye == Camera.StereoscopicEye.Left ? "_LeftEyeTex" : "_RightEyeTex";
-        if (materialLibrary.portalMaterial.GetTexture(eyeTexProperty) != camouflageTexture)
+        private int preparedFrame = -1;
+        private bool projectionReady;
+        internal Material PortalMaterial => materialLibrary != null ? materialLibrary.portalMaterial : null;
+
+        // Both components run in LateUpdate. Whichever runs first prepares this eye.
+        private void LateUpdate() => PrepareEye();
+
+        private void PrepareEye()
         {
-            materialLibrary.portalMaterial.SetTexture(eyeTexProperty, camouflageTexture);
+            if (preparedFrame == Time.frameCount || camouflageTexture == null || PortalMaterial == null) return;
+            preparedFrame = Time.frameCount;
+            string slot = targetStereoscopicEye == Camera.StereoscopicEye.Left ? "_LeftEyeTex" : "_RightEyeTex";
+            if (PortalMaterial.GetTexture(slot) != camouflageTexture)
+                PortalMaterial.SetTexture(slot, camouflageTexture);
+
+            var camera = GetComponent<Camera>();
+            projectionReady = !XRSettings.enabled;
+            if (XRSettings.enabled && TryGetEyeProjection(out Matrix4x4 projection))
+            {
+                camera.projectionMatrix = projection;
+                projectionReady = true;
+            }
+            camera.aspect = (float)camouflageTexture.width / camouflageTexture.height;
         }
 
-        if (XRSettings.enabled && TryGetEyeProjection(out Matrix4x4 projection))
+        internal bool TryGetBufferedEye(Camera anchor, Camera.StereoscopicEye eye, int mask, out Camera result)
         {
-            GetComponent<Camera>().projectionMatrix = projection;
+            result = null;
+            if (!isActiveAndEnabled || targetStereoscopicEye != eye || centerEyeAnchorCamera != anchor ||
+                transform.parent != anchor.transform || PortalMaterial == null || camouflageTexture == null)
+                return false;
+
+            var camera = GetComponent<Camera>();
+            if (camera == null || !camera.isActiveAndEnabled || camera.targetTexture != camouflageTexture ||
+                camera.stereoTargetEye != StereoTargetEyeMask.None || camera.stereoEnabled || camera.orthographic ||
+                !(camera.depth < anchor.depth) || (camera.cullingMask & mask) == 0) return false;
+
+            PrepareEye();
+            if (!projectionReady || !IsValidProjection(camera.projectionMatrix)) return false;
+            result = camera;
+            return true;
         }
-
-        GetComponent<Camera>().aspect = (float)camouflageTexture.width / (float)camouflageTexture.height;
-
-    }
 
         private static readonly List<XRDisplaySubsystem> displaySubsystems = new List<XRDisplaySubsystem>();
 
@@ -113,7 +139,9 @@ namespace SplatXR
                 if (passCount == 0) continue;
 
                 display.GetRenderPass(passCount == 1 ? 0 : Mathf.Min(eye, passCount - 1), out XRDisplaySubsystem.XRRenderPass pass);
-                int paramIndex = pass.GetRenderParameterCount() > 1 ? eye : 0;
+                int parameters = pass.GetRenderParameterCount();
+                if (parameters == 0 || (passCount == 1 && parameters < 2)) continue;
+                int paramIndex = parameters > 1 ? eye : 0;
                 pass.GetRenderParameter(centerEyeAnchorCamera, paramIndex, out XRDisplaySubsystem.XRRenderParameter parameter);
 
                 projection = parameter.projection;
@@ -132,11 +160,12 @@ namespace SplatXR
 
         private static bool IsValidProjection(Matrix4x4 m)
         {
-            return m.m00 != 0f && m.m11 != 0f && !float.IsNaN(m.m00) && !float.IsNaN(m.m11);
+            return m.m00 != 0f && m.m11 != 0f && float.IsFinite(m.m00) && float.IsFinite(m.m11);
         }
 
         void OnDisable()
         {
+            preparedFrame = -1;
             if (materialLibrary == null || materialLibrary.portalMaterial == null) return;
 
             string eyeTexProperty = targetStereoscopicEye == Camera.StereoscopicEye.Left ? "_LeftEyeTex" : "_RightEyeTex";

@@ -239,13 +239,15 @@ namespace SplatXR
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
-            float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false)
+            float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
+            Camera portalLeft = null, Camera portalRight = null)
         {
+            bool pair = portalLeft != null && portalRight != null;
             Matrix4x4 model = transform.localToWorldMatrix;
             var view = new View
             {
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
-                Eye = camera.transform.position, Stereo = camera.stereoEnabled, Padding = padding,
+                Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled, Padding = padding,
                 PreciseDistance = preciseDistance,
                 Crop = crop, CropMin = cropMin, CropMax = cropMax, Rotation = rotation
             };
@@ -266,7 +268,22 @@ namespace SplatXR
             }
             else turnTracker = default;
             Matrix4x4 lp = default, rp = default;
-            if (view.Stereo)
+            if (pair)
+            {
+                // One selection in the union of the two actual offscreen frusta.
+                lp = portalLeft.projectionMatrix;
+                rp = portalRight.projectionMatrix;
+                view.Left = lp * portalLeft.worldToCameraMatrix;
+                view.Right = rp * portalRight.worldToCameraMatrix;
+                if (LodActive)
+                {
+                    width = portalLeft.targetTexture.width;
+                    height = portalLeft.targetTexture.height;
+                    view.Lod.Left = new QuestLodEye(view.Left, lp, hint);
+                    view.Lod.Right = new QuestLodEye(view.Right, rp, hint);
+                }
+            }
+            else if (view.Stereo)
             {
                 lp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left);
                 rp = camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right);
@@ -296,6 +313,14 @@ namespace SplatXR
                 view.Lod.HalfSize = new Vector2(width * 0.5f, height * 0.5f);
                 view.Lod.Near = camera.nearClipPlane;
                 view.Lod.Far = camera.farClipPlane;
+                if (pair)
+                {
+                    // Portal projection matrices can override the serialized clip planes.
+                    var l = lp.decomposeProjection;
+                    var r = rp.decomposeProjection;
+                    view.Lod.Near = Mathf.Min(l.zNear, r.zNear);
+                    view.Lod.Far = Mathf.Max(l.zFar, r.zFar);
+                }
                 view.Lod.SplatBudget = splatBudget;
                 view.Lod.PixelBudget = pixelBudget;
                 if (!camera.orthographic && peripheralPriority >= 0.1f && peripheralPriority < 1f)
@@ -365,7 +390,7 @@ namespace SplatXR
                 properties.SetMatrix(MatrixId, model);
                 var renderParams = new RenderParams(material)
                 {
-                    camera = camera,
+                    camera = pair ? portalLeft : camera,
                     layer = transform.gameObject.layer,
                     worldBounds = WorldBounds(localBounds, view.Matrix, padding),
                     matProps = properties,
@@ -374,6 +399,11 @@ namespace SplatXR
                     lightProbeUsage = LightProbeUsage.Off
                 };
                 Graphics.RenderMeshPrimitives(renderParams, quad, 0, SubmittedCount);
+                if (pair)
+                {
+                    renderParams.camera = portalRight;
+                    Graphics.RenderMeshPrimitives(renderParams, quad, 0, SubmittedCount);
+                }
             }
         }
 
