@@ -33,6 +33,8 @@ namespace SplatXR
         public float questFrustumPadding = 0.1f;
         [Tooltip("Pack GPU attributes into 32 bytes per splat. Requires extra shader math.")]
         public bool questPacked;
+        [Tooltip("Shrink the bounds of faint splats to reduce raster work. Contributions below 0.5/255 alpha can be lost and accumulate across layers.")]
+        public bool questTrimEdges;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
         public QuestLodAsset questLod;
         [Min(0), Tooltip("Target instances per view with a baked hierarchy. Zero disables the limit.")]
@@ -290,7 +292,7 @@ namespace SplatXR
                 if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode);
+                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode, questTrimEdges);
                 return true;
             }
             catch (System.Exception exception)

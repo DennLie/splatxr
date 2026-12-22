@@ -43,6 +43,7 @@ Shader "SplatXR/SplatShader"
             #pragma fragment frag
             #pragma multi_compile_local _ SPLATXR_BUFFERED
             #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_TRIM
             #pragma target 4.5 SPLATXR_BUFFERED
 
             #if defined(SPLATXR_BUFFERED)
@@ -275,8 +276,17 @@ Shader "SplatXR/SplatShader"
                 float2 basisVector1 = eigenVector1 * min(sqrt8 * sqrt(eigenValue1), 1024.0);
                 float2 basisVector2 = eigenVector2 * min(sqrt8 * sqrt(eigenValue2), 1024.0);
 
+                float2 corner = v.vertex.xy;
+            #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_TRIM)
+                // At a normalized axis distance r the alpha is a * exp(-4*r*r).
+                // Bound it at 0.5/255 per splat. Scale both coordinates after
+                // the axis cap so the retained Gaussian keeps its original shape.
+                float radiusSquared = 0.25 * log(510.0 * o.colorOpacity.a);
+                corner *= sqrt(saturate(radiusSquared + 1e-5));
+                o.vpositionScaled = sqrt8 * corner;
+            #endif
                 float pixelToView = viewCenter.z / focal;
-                float2 viewOffset = (v.vertex.x * basisVector1 + v.vertex.y * basisVector2) * pixelToView;
+                float2 viewOffset = (corner.x * basisVector1 + corner.y * basisVector2) * pixelToView;
                 float4x4 projectionT = transpose(UNITY_MATRIX_P);
                 o.vertex = clipCenter
                          + projectionT[0] * viewOffset.x

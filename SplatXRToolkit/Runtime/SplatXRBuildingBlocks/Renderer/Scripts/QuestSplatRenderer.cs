@@ -223,7 +223,7 @@ namespace SplatXR
 
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
-            QuestTurnMode turnMode = QuestTurnMode.Standard)
+            QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false)
         {
             Matrix4x4 model = transform.localToWorldMatrix;
             var view = new View
@@ -326,6 +326,8 @@ namespace SplatXR
                 material.EnableKeyword("SPLATXR_BUFFERED");
                 if (Packed) material.EnableKeyword("SPLATXR_PACKED");
                 else material.DisableKeyword("SPLATXR_PACKED");
+                if (trimEdges) material.EnableKeyword("SPLATXR_TRIM");
+                else material.DisableKeyword("SPLATXR_TRIM");
                 properties.SetMatrix(MatrixId, model);
                 var renderParams = new RenderParams(material)
                 {

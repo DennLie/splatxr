@@ -163,6 +163,108 @@ namespace SplatXR.Tests
             }
         }
 
+        [UnityTest]
+        public IEnumerator TrimmingPreservesGaussianProfile() => CheckTrimming(false);
+
+        [UnityTest]
+        public IEnumerator TrimmingPreservesPackedGaussianProfile() => CheckTrimming(true);
+
+        private static IEnumerator CheckTrimming(bool packed)
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
+                SystemInfo.maxComputeBufferInputsVertex < 2 ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires instanced draws and floating point readback.");
+
+            // Float pixels retain the low-alpha edges that an 8-bit target can hide.
+            const int size = 128;
+            var target = new RenderTexture(size, size, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var pixels = new Texture2D(size, size, TextureFormat.RGBAFloat, false, true);
+            var input = new TextAsset(Header + "0,0,2,0.25,1,0,0,0.0625,0,0,0.0625,0,0.0625\n");
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var originalCamera = Camera.main;
+            if (originalCamera) originalCamera.enabled = false;
+            var camera = new GameObject("Trim test camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.targetTexture = target;
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60;
+            var scene = new GameObject("Trim test scene");
+            try
+            {
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = true;
+                renderer.questPacked = packed;
+                Assert.IsFalse(renderer.questTrimEdges);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+
+                Color[] sample = null;
+                IEnumerator Capture(bool trim, float alpha)
+                {
+                    renderer.questTrimEdges = trim;
+                    source.SetFloat("_Transparency", alpha);
+                    for (int i = 0; i < 30; ++i)
+                    {
+                        yield return null;
+                        if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                        var old = RenderTexture.active;
+                        try
+                        {
+                            RenderTexture.active = target;
+                            pixels.ReadPixels(new Rect(0, 0, size, size), 0, 0);
+                        }
+                        finally { RenderTexture.active = old; }
+                        sample = pixels.GetPixels();
+                        if (Mathf.Abs(sample[64 * size + 64].r - 0.25f * alpha) < 0.001f) yield break;
+                    }
+                    Assert.Fail("Unexpected center opacity.");
+                }
+
+                // Global transparency brings this otherwise opaque-enough splat below the trim threshold.
+                yield return Capture(false, 0.0625f);
+                var reference = sample;
+                yield return Capture(true, 0.0625f);
+                int removed = 0;
+                float worst = 0, retained = 0;
+                for (int i = 0; i < sample.Length; ++i)
+                {
+                    if (sample[i].r == 0 && reference[i].r > 0)
+                    {
+                        ++removed;
+                        worst = Mathf.Max(worst, reference[i].r);
+                    }
+                    else retained = Mathf.Max(retained, Mathf.Abs(reference[i].r - sample[i].r));
+                }
+                Assert.Greater(removed, 0);
+                Assert.LessOrEqual(worst, 0.5f / 255f + 0.00001f);
+                Assert.Less(retained, 0.00003f);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_TRIM"));
+                yield return Capture(false, 0.0625f);
+                CollectionAssert.AreEqual(reference, sample);
+                yield return Capture(false, 1f);
+                reference = sample;
+                yield return Capture(true, 1f);
+                CollectionAssert.AreEqual(reference, sample);
+                Assert.AreEqual(1, renderer.QuestSubmittedCount);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (originalCamera) originalCamera.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(source);
+                Object.Destroy(input);
+            }
+        }
+
         private static Color ReadCenter(RenderTexture target, Texture2D pixel)
         {
             var previous = RenderTexture.active;
