@@ -120,7 +120,7 @@ In Play Mode the Quest path packs GPU records directly from the snapshot. It als
 
 The bake groups nearby centers into cells, each with original splats and three coarser levels. Each group of 4, 16 or 64 originals contributes one representative. Coarse levels can lose isolated details, and transitions can be visible. The runtime starts with one coarse level per visible cell, then refines according to projected spacing in the more demanding eye. It sorts all chosen splats together. The count target reserves entire cells before individual rejection, so the submitted count can be lower. When even minimum coverage exceeds a target, the Inspector warns and the renderer retains coverage.
 
-**Pixel Budget (MP)** estimates overlapping quad megapixels summed across the eyes. It uses covariance, cell extent, projection and viewport clipping. It is an approximate cost model. A very low budget can noticeably degrade the image. Monitor on-device GPU time when tuning it.
+**Pixel Budget (MP)** estimates overlapping quad megapixels summed across the eyes. It uses covariance, cell extent, projection and viewport clipping. When a cell crosses the near plane, the estimate counts the fraction of its bounding sphere in front of that plane for each eye. Unevenly distributed centers and large splats can still cause overestimates or underestimates. If you have tuned a nonzero pixel budget, check it again after upgrading. The same limit can now allow more detail. With the pixel budget disabled this estimate only affects diagnostics. A very low budget can noticeably degrade the image. Monitor on-device GPU time when tuning it.
 
 | Static GPU buffers per million originals, including both order buffers | Full precision | Packed |
 |---|---:|---:|

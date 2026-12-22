@@ -82,6 +82,65 @@ namespace SplatXR.Tests
             Assert.IsFalse(plan.OverBudget);
         }
 
+        [TestCase(0f, 0f)]
+        [TestCase(0.5f, 0.15625f)]
+        [TestCase(1f, 0.5f)]
+        [TestCase(1.5f, 0.84375f)]
+        [TestCase(2f, 1f)]
+        public void NearPlaneScalesCostByVolumeInFront(float depth, float fraction)
+        {
+            Matrix4x4 clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var eye = new QuestLodEye(clip, Matrix4x4.identity);
+            var view = new QuestLodView { Near = 1f, Far = 100f, HalfSize = new Vector2(32f, 32f) };
+            var projection = eye.Project(Vector3.forward * depth, 1f, view);
+            // At zero weight each of the ten quads only costs the shader's 9.6-pixel floor.
+            Assert.AreEqual(96f * fraction, projection.VisibleArea(0f, 10, view.HalfSize), 0.001f);
+        }
+
+        [Test]
+        public void PointCellExactlyOnNearPlaneKeepsFullCost()
+        {
+            var eye = new QuestLodEye(Matrix4x4.identity, Matrix4x4.identity);
+            var view = new QuestLodView { Near = 1f, Far = 100f, HalfSize = new Vector2(32f, 32f) };
+            var point = eye.Project(Vector3.zero, 0f, view);
+            Assert.AreEqual(9.6f, point.VisibleArea(0f, 1, view.HalfSize), 0.001f);
+        }
+
+        [Test]
+        public void NearPlaneBudgetUsesEachEyeAndRetainsCoverage()
+        {
+            Matrix4x4 clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var left = new QuestLodEye(clip, Matrix4x4.identity);
+            clip.m33 = 1f;
+            var view = new QuestLodView
+            {
+                Near = 1f, Far = 100f, HalfSize = new Vector2(32f, 32f), PixelBudget = 310f,
+                Left = left, Right = new QuestLodEye(clip, Matrix4x4.identity)
+            };
+            var planner = new QuestLodPlanner(Cells, 128, new Vector4[2]);
+            var bounds = new Bounds(Vector3.forward, 2f * Vector3.forward);
+            // Half of the bounding sphere is in front of the left eye's near
+            // plane. The right eye sees the entire sphere in this synthetic view.
+            void Check(bool stereo, int expected, float cost)
+            {
+                planner.Begin(view, Matrix4x4.identity);
+                planner.Consider(0, bounds, Matrix4x4.identity, true, stereo);
+                planner.Refine();
+                Assert.IsTrue(planner.Range(0, out _, out int count, out _));
+                Assert.AreEqual(expected, count);
+                Assert.AreEqual(cost, planner.EstimatedPixels, 0.001f);
+                Assert.IsFalse(planner.OverBudget);
+            }
+
+            Check(false, 64, 64 * 9.6f * 0.5f);
+            Check(true, 16, 16 * 9.6f * 1.5f);
+            Check(false, 64, 64 * 9.6f * 0.5f);
+            view.PixelBudget = 0f;
+            Check(true, 64, 64 * 9.6f * 1.5f);
+        }
+
         [Test]
         public void BehindAndOffscreenCentersKeepCoverageWithoutUnboundedPixelCosts()
         {

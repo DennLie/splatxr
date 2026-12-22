@@ -47,6 +47,14 @@ namespace SplatXR
             // Avoid a singularity when the camera moves through a cell. Model
             // the centers as distributed across its footprint for edge clipping.
             float z = Math.Max(0.001f, Math.Max(Math.Max(extent, view.Near), point.w));
+            // Approximate the fraction of centers in front of the near plane
+            // by the volume of a spherical cap. Keep the full cell for selection.
+            if (extent > 0f && point.w - extent < view.Near)
+            {
+                float t = Math.Min(1f, Math.Max(0f, 0.5f + 0.5f * (point.w - view.Near) / extent));
+                result.NearCoverage = t * t * (3f - 2f * t);
+            }
+            else result.NearCoverage = 1f;
             float ratio = focal / z;
             float stretch = 1f + 0.5f * Math.Min(2f, (u * u + v * v) / (z * z));
             result.Factor = ratio * ratio * stretch;
@@ -59,7 +67,7 @@ namespace SplatXR
 
     internal struct QuestCellProjection
     {
-        public float AngularScale, Factor, Radius, MarginX, MarginY;
+        public float AngularScale, Factor, Radius, MarginX, MarginY, NearCoverage;
 
         public float VisibleArea(float weight, int n, Vector2 halfSize)
         {
@@ -67,10 +75,11 @@ namespace SplatXR
             // The shader adds a 0.3 pixel^2 filter and limits each basis to 1024 px.
             float area = Math.Min(4194304f, weight * Factor / n + 9.6f);
             float radius = Math.Min(1024f, Math.Max(0.5f * Mathf.Sqrt(area), Radius));
-            if (MarginX >= radius && MarginY >= radius) return area * n;
+            float cost = area * n * NearCoverage;
+            if (MarginX >= radius && MarginY >= radius) return cost;
             float w = Math.Min(MarginX + radius, 2 * Math.Min(halfSize.x, radius));
             float h = Math.Min(MarginY + radius, 2 * Math.Min(halfSize.y, radius));
-            return w > 0 && h > 0 ? area * n * (w * h / (4 * radius * radius)) : 0f;
+            return w > 0 && h > 0 ? cost * (w * h / (4 * radius * radius)) : 0f;
         }
     }
 
