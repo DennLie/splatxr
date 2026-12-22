@@ -1,3 +1,4 @@
+using System;
 using System.Globalization;
 using UnityEngine;
 
@@ -19,8 +20,10 @@ namespace SplatXR
 
             if (csvFile == null) return false;
 
-            string[] lines = csvFile.text.Split('\n');
-            int capacity = Mathf.Max(0, lines.Length - 1);
+            ReadOnlySpan<char> rows = csvFile.text.AsSpan();
+            TakeUntil(ref rows, '\n'); // Header
+            // Count non-blank rows so a final newline doesn't force five large array copies.
+            int capacity = CountRows(rows);
 
             positions = new Vector3[capacity];
             colors = new Vector3[capacity];
@@ -28,19 +31,21 @@ namespace SplatXR
             covariances0_3 = new Vector3[capacity];
             covariances3_6 = new Vector3[capacity];
 
-            float[] values = new float[ColumnCount];
+            Span<float> values = stackalloc float[ColumnCount];
             int count = 0;
             int skipped = 0;
             int firstSkippedLine = 0;
+            int lineNumber = 1;
 
-            for (int i = 1; i < lines.Length; i++)
+            while (!rows.IsEmpty)
             {
-                string line = lines[i];
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                var line = TakeUntil(ref rows, '\n');
+                lineNumber++;
+                if (line.IsWhiteSpace()) continue;
 
                 if (!TryParseValues(line, values))
                 {
-                    if (skipped == 0) firstSkippedLine = i + 1;
+                    if (skipped == 0) firstSkippedLine = lineNumber;
                     skipped++;
                     continue;
                 }
@@ -77,14 +82,37 @@ namespace SplatXR
             return true;
         }
 
-        private static bool TryParseValues(string line, float[] values)
+        private static int CountRows(ReadOnlySpan<char> rows)
         {
-            string[] parts = line.Split(',');
-            if (parts.Length < ColumnCount) return false;
+            int count = 0;
+            while (!rows.IsEmpty)
+            {
+                if (!TakeUntil(ref rows, '\n').IsWhiteSpace()) count++;
+            }
+            return count;
+        }
 
+        private static ReadOnlySpan<char> TakeUntil(ref ReadOnlySpan<char> text, char delimiter)
+        {
+            int end = text.IndexOf(delimiter);
+            if (end < 0)
+            {
+                var last = text;
+                text = default;
+                return last;
+            }
+            var value = text.Slice(0, end);
+            text = text.Slice(end + 1);
+            return value;
+        }
+
+        private static bool TryParseValues(ReadOnlySpan<char> line, Span<float> values)
+        {
+            // Missing fields yield an empty span and fail parsing. Extra columns are ignored.
             for (int i = 0; i < ColumnCount; i++)
             {
-                if (!float.TryParse(parts[i], NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]))
+                var field = TakeUntil(ref line, ',');
+                if (!float.TryParse(field, NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]))
                 {
                     return false;
                 }
