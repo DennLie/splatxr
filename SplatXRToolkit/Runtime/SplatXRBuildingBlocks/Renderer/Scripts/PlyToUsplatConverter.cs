@@ -20,8 +20,9 @@ namespace SplatXR
             bool convertConventionRotation = false,
             bool flipY = false)
         {
-            ConvertInternal(plyPath, csvPath, sceneScale, sceneWXYZ, sceneTranslation,
-                            convertConventionPosition, convertConventionRotation, flipY, null);
+            int clamped = ConvertInternal(plyPath, csvPath, sceneScale, sceneWXYZ, sceneTranslation,
+                                          convertConventionPosition, convertConventionRotation, flipY, null);
+            ReportClamping(plyPath, clamped);
         }
 
         public static async Task ConvertAsync(
@@ -35,14 +36,20 @@ namespace SplatXR
             bool convertConventionRotation = false,
             bool flipY = false)
         {
-            await Task.Run(() =>
-            {
+            int clamped = await Task.Run(() =>
                 ConvertInternal(plyPath, csvPath, sceneScale, sceneWXYZ, sceneTranslation,
-                                convertConventionPosition, convertConventionRotation, flipY, progress);
-            });
+                                convertConventionPosition, convertConventionRotation, flipY, progress));
+            ReportClamping(plyPath, clamped);
         }
 
-        private static void ConvertInternal(
+        private static void ReportClamping(string plyPath, int clamped)
+        {
+            if (clamped > 0)
+                Debug.LogWarning($"[SplatXR] {Path.GetFileName(plyPath)}: clamped {clamped} opacity_linear values above 1. " +
+                                 "The renderer supports alpha up to 1, so merged splats may look different.");
+        }
+
+        private static int ConvertInternal(
             string plyPath,
             string csvPath,
             float sceneScale,
@@ -60,53 +67,38 @@ namespace SplatXR
 
             using (FileStream fs = new FileStream(plyPath, FileMode.Open, FileAccess.Read))
             using (BinaryReader br = new BinaryReader(fs))
-            using (StreamWriter sw = new StreamWriter(csvPath, false, Encoding.UTF8))
             {
-                int vertexCount = 0;
-                List<string> properties = new List<string>();
-                string line;
-                while ((line = ReadAsciiLine(br)) != null)
-                {
-                    if (line.StartsWith("element vertex"))
-                    {
-                        var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length >= 3) vertexCount = int.Parse(parts[2], CultureInfo.InvariantCulture);
-                    }
-                    else if (line.StartsWith("property"))
-                    {
-                        var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length >= 3) properties.Add(parts[2]);
-                    }
-                    else if (line.StartsWith("end_header"))
-                    {
-                        break;
-                    }
-                }
+                var properties = ReadVertexProperties(br, out int vertexCount);
+                // PlayCanvas writes linear opacity for merged splats. Prefer it even if a logit is also present.
+                int opacityIndex = properties.IndexOf("opacity_linear");
+                bool linearOpacity = opacityIndex >= 0;
+                if (!linearOpacity) opacityIndex = properties.IndexOf("opacity");
+                if (opacityIndex < 0)
+                    throw new InvalidDataException("Splat PLY vertices must include opacity or opacity_linear.");
+                if (fs.Length - fs.Position < (long)vertexCount * properties.Count * sizeof(float))
+                    throw new InvalidDataException("Truncated PLY vertex data.");
 
-                if (vertexCount <= 0)
-                    throw new Exception("PLY header missing vertex count.");
-
-                int floatsPerVertex = properties.Count;
-
+                // Open the output only after validating the source, to preserve existing assets on import errors.
+                using var sw = new StreamWriter(csvPath, false, Encoding.UTF8);
                 sw.WriteLine("x,y,z,opacity,f_dc_0,f_dc_1,f_dc_2,cov6_0,cov6_1,cov6_2,cov6_3,cov6_4,cov6_5");
 
                 Vector4 qvec = sceneWXYZ ?? new Vector4(1f, 0f, 0f, 0f);
                 Quaternion sceneRot = new Quaternion(qvec.y, qvec.z, qvec.w, qvec.x).normalized;
                 Vector3 translation = sceneTranslation ?? Vector3.zero;
 
+                int clamped = 0;
+                float[] raw = new float[properties.Count];
                 for (int vi = 0; vi < vertexCount; vi++)
                 {
-                    float[] raw = new float[floatsPerVertex];
-                    for (int j = 0; j < floatsPerVertex; j++)
+                    for (int j = 0; j < raw.Length; j++)
                         raw[j] = br.ReadSingle();
 
                     float x = 0f, y = 0f, z = 0f;
                     float fdc0 = 0f, fdc1 = 0f, fdc2 = 0f;
-                    float rawOpacity = 0f;
                     float scale0 = 0f, scale1 = 0f, scale2 = 0f;
                     float rot0 = 1f, rot1 = 0f, rot2 = 0f, rot3 = 0f;
 
-                    for (int j = 0; j < properties.Count && j < raw.Length; j++)
+                    for (int j = 0; j < raw.Length; j++)
                     {
                         string p = properties[j];
                         float v = raw[j];
@@ -118,7 +110,6 @@ namespace SplatXR
                             case "f_dc_0": fdc0 = v; break;
                             case "f_dc_1": fdc1 = v; break;
                             case "f_dc_2": fdc2 = v; break;
-                            case "opacity": rawOpacity = v; break;
                             case "scale_0": scale0 = v; break;
                             case "scale_1": scale1 = v; break;
                             case "scale_2": scale2 = v; break;
@@ -138,8 +129,9 @@ namespace SplatXR
                     fdc1 = 0.5f + SH_C0 * fdc1;
                     fdc2 = 0.5f + SH_C0 * fdc2;
 
-                    float op = 1.0f / (1.0f + Mathf.Exp(-rawOpacity));
-                    op = Mathf.Clamp(Mathf.Clamp(op * 255f, 0f, 255f) / 255f, 0f, 1f);
+                    float rawOpacity = raw[opacityIndex];
+                    if (linearOpacity && rawOpacity > 1f) clamped++;
+                    float op = linearOpacity ? Mathf.Clamp01(rawOpacity) : 1f / (1f + Mathf.Exp(-rawOpacity));
 
                     Quaternion q = new Quaternion(rot1, rot2, rot3, rot0).normalized;
 
@@ -172,7 +164,57 @@ namespace SplatXR
                 }
 
                 progress?.Report(1f);
+                return clamped;
             }
+        }
+
+        private static List<string> ReadVertexProperties(BinaryReader reader, out int vertexCount)
+        {
+            if (ReadAsciiLine(reader) != "ply")
+                throw new InvalidDataException("Invalid PLY signature.");
+
+            var properties = new List<string>();
+            bool binary = false;
+            bool inVertices = false;
+            vertexCount = 0;
+            string line;
+            while ((line = ReadAsciiLine(reader)) != null)
+            {
+                var parts = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) continue;
+                switch (parts[0])
+                {
+                    case "format":
+                        if (parts.Length != 3 || parts[1] != "binary_little_endian" || parts[2] != "1.0")
+                            throw new InvalidDataException("SplatXR requires binary_little_endian PLY 1.0.");
+                        binary = true;
+                        break;
+                    case "element":
+                        if (parts.Length != 3 || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out int count))
+                            throw new InvalidDataException("Invalid PLY element count.");
+                        inVertices = parts[1] == "vertex";
+                        if (inVertices)
+                        {
+                            if (vertexCount != 0 || count == 0)
+                                throw new InvalidDataException("Expected one non-empty PLY vertex element.");
+                            vertexCount = count;
+                        }
+                        else if (vertexCount == 0 && count > 0)
+                            throw new InvalidDataException("Expected vertex data first. Unpack compressed PLY files before import.");
+                        break;
+                    case "property" when inVertices:
+                        if (parts.Length != 3 || (parts[1] != "float" && parts[1] != "float32") ||
+                            parts[2].StartsWith("packed_", StringComparison.Ordinal))
+                            throw new InvalidDataException("Expected unpacked 32-bit float PLY vertex properties.");
+                        properties.Add(parts[2]);
+                        break;
+                    case "end_header":
+                        if (!binary || vertexCount <= 0)
+                            throw new InvalidDataException("Missing PLY format or vertex element.");
+                        return properties;
+                }
+            }
+            throw new InvalidDataException("Missing PLY end_header.");
         }
 
         private static float[] ComputeCov6(Vector3 scale, Quaternion rotation)

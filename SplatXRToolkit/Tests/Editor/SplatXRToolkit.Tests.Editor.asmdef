@@ -1,0 +1,8 @@
+{
+    "name": "SplatXRToolkit.Tests.Editor",
+    "rootNamespace": "SplatXR.Tests",
+    "references": ["SplatXRToolkit.Runtime"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"],
+    "autoReferenced": false
+}
