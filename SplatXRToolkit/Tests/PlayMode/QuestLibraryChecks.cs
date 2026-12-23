@@ -680,6 +680,57 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator FinishedStepCanReplaceAnExpiredPreparedView() => FinishCrossing(false);
 
+        [UnityTest]
+        public IEnumerator FastTurnCanUsePresortedDetailBeforeTheWorkerFinishes()
+        {
+            AddViews(red, red, true, true, 5f);
+            library.preSortDetailTransitions = true;
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Move(float angle, float x = 0, bool crop = false)
+            {
+                camera.transform.SetPositionAndRotation(x * Vector3.right, Quaternion.Euler(0, angle, 0));
+                active.Render(camera, material, scene.transform, 0, 0, crop,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            Move(6, .01f);
+            Assert.IsTrue(active.UsingDetailView, "unexpected fallback on a fast turn");
+            Assert.AreEqual(2000f, active.EstimatedPixels);
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.AreEqual(0, active.ProxyCount);
+            Assert.IsFalse(active.TemporaryCoverage);
+            FinishSelection(active);
+            Move(6, .01f);
+            Assert.AreEqual(2000f, active.EstimatedPixels);
+            Move(0);
+            Assert.AreEqual(1000f, active.EstimatedPixels);
+            FinishSelection(active);
+            // Returning to the other capture also overtakes the pending order.
+            Move(6);
+            Assert.IsTrue(active.UsingDetailView);
+            Assert.AreEqual(2000f, active.EstimatedPixels);
+            Move(0, 0, true);
+            Assert.IsFalse(active.UsingDetailView, "crop must not use a cached order");
+        }
+
+        [UnityTest]
+        public IEnumerator PresortedTurnDoesNotBridgeLargeTranslations()
+        {
+            AddViews(red, red, true, true, 5f);
+            library.preSortDetailTransitions = true;
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            camera.transform.SetPositionAndRotation(.08f * Vector3.right, Quaternion.Euler(0, 6, 0));
+            var active = library.Current;
+            active.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true, submit: false);
+            Assert.IsFalse(active.UsingDetailView);
+            Assert.Greater(active.SubmittedCount, 0);
+        }
+
         private IEnumerator FinishCrossing(bool turn)
         {
             AddViews(red, red, true, turn);

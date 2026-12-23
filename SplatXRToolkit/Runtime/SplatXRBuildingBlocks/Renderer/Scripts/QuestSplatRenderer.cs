@@ -851,14 +851,33 @@ namespace SplatXR
             // and the current cap. Publish that exact result before falling back.
             bool completed = pending != null && pending.IsCompleted;
             bool readySuccessor = completed && view.Detail != null && lastView.Detail == view.Detail;
+            bool bridged = false;
             if (displayedDetail != null && !displayedValid && !changingLevel && !readySuccessor)
-                ReturnToLive();
+            {
+                // A fast turn can leave no overlap in which to queue a sort.
+                // Keep the new membership with its capture order only until
+                // the worker sorts at the actual eye. Never reuse the old IDs.
+                var transition = detailViews.TransitionOrder(view.Detail, view.Matrix, view.Eye);
+                if (transition == null) ReturnToLive();
+                else
+                {
+                    SetOrder(view, transition.Length, 0, Time.realtimeSinceStartupAsDouble, transition: transition);
+                    bridged = true;
+                    if (pending == null) hasView = false;
+                }
+            }
 
             if (completed)
             {
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
-                if (lastView.Detail != null && lastView.Detail != view.Detail)
+                if (bridged)
+                {
+                    // This job was for a different list. Schedule the current
+                    // one below instead of uploading two orders in one frame.
+                    hasView = false;
+                }
+                else if (lastView.Detail != null && lastView.Detail != view.Detail)
                 {
                     // Evaluate the next pose relative to the list we publish.
                     // Reusing the previous preference here can start a loop
@@ -1028,7 +1047,7 @@ namespace SplatXR
         }
 
         private void SetOrder(in View finished, int count, float ms, double started, int[] coarse = null,
-            HeldOrder saved = default)
+            HeldOrder saved = default, int[] transition = null)
         {
             TemporaryCoverage = coarse != null;
             orderMotion = finished.Motion;
@@ -1036,7 +1055,7 @@ namespace SplatXR
             AppliedSplatBudget = finished.Lod.SplatBudget;
             AppliedPixelBudget = finished.Lod.PixelBudget;
             displayedDetail = finished.Detail;
-            var order = coarse ?? saved.Ids ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
+            var order = transition ?? coarse ?? saved.Ids ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
             if (saved.Ids != null)
             {
                 orderProxyCount = saved.Proxies;

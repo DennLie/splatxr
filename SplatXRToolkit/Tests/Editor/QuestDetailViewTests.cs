@@ -25,6 +25,62 @@ namespace SplatXR.Tests
             View(new[] { 0, 3, 5, Source + 64 + 4, 257, 258 }, .2f),
         });
 
+        [Test]
+        public void PresortChoosesOneFittingLevelAndKeepsTheSpatialListsIntact()
+        {
+            var top = View(new[] { 0, 1, 2, 3 });
+            var tier = View(new[] { 0, 1, 3 }, parent: top);
+            var tiny = View(new[] { 1, 3 }, parent: tier);
+            var next = View(new[] { 8, 9 }, .2f);
+            var views = new QuestDetailViews(Id, Source, new[] { top, tier, tiny, next });
+            var centers = new Vector3[QuestScenePackage.RecordCount(Source)];
+            centers[0] = Vector3.up;
+            centers[1] = 4 * Vector3.up;
+            centers[3] = 2 * Vector3.up;
+            centers[9] = 4 * Vector3.up;
+            var saved = Serialize(views);
+            var sorted = views.WithTransitionOrders(centers, 3, default);
+            int[] Order(QuestDetailView v) => sorted.TransitionOrder(v, Matrix4x4.identity, v.Position);
+            Assert.IsNull(views.TransitionOrder(tier, Matrix4x4.identity, tier.Position));
+            Assert.IsNull(Order(top));
+            Assert.IsNull(Order(tiny));
+            CollectionAssert.AreEqual(new[] { 1, 3, 0 }, Order(tier));
+            CollectionAssert.AreEqual(new[] { 9, 8 }, Order(next));
+            Assert.IsNull(Order(View(new[] { 8, 9 }, .2f)), "wrong source");
+            CollectionAssert.AreEqual(new[] { 0, 1, 3 }, tier.SpatialIds());
+            CollectionAssert.AreEqual(saved, Serialize(sorted));
+        }
+
+        [Test]
+        public void PresortRespectsMemoryAndCancellation()
+        {
+            var views = Make();
+            var centers = new Vector3[QuestScenePackage.RecordCount(Source)];
+            var limited = views.WithTransitionOrders(centers, 6, default, 10);
+            Assert.NotNull(limited.TransitionOrder(views.Items[0], Matrix4x4.identity, Vector3.zero));
+            Assert.IsNull(limited.TransitionOrder(views.Items[1], Matrix4x4.identity, views.Items[1].Position));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                views.WithTransitionOrders(centers, 6, default, QuestDetailViews.MaxWords + 1));
+            Assert.Throws<ArgumentException>(() => views.WithTransitionOrders(new Vector3[Source], 6, default));
+            Assert.Throws<OperationCanceledException>(() =>
+                views.WithTransitionOrders(centers, 6, new CancellationToken(true)));
+        }
+
+        [Test]
+        public void TransitionDistanceUsesTheScaledCaptureOrigin()
+        {
+            var views = Make();
+            var centers = new Vector3[QuestScenePackage.RecordCount(Source)];
+            var sorted = views.WithTransitionOrders(centers, 6, default);
+            var item = sorted.Items[1];
+            var m = Matrix4x4.TRS(new Vector3(3, -5, 1), Quaternion.Euler(35, 40, 0), 2 * Vector3.one);
+            var origin = m.MultiplyPoint3x4(item.Position);
+            Assert.NotNull(sorted.TransitionOrder(item, m, origin + .063f * Vector3.up));
+            Assert.IsNull(sorted.TransitionOrder(item, m, origin + .065f * Vector3.up));
+            Assert.IsNull(sorted.TransitionOrder(item, m, item.Position));
+            Assert.IsNull(sorted.TransitionOrder(null, m, origin));
+        }
+
         private static byte[] Serialize(QuestDetailViews views)
         {
             using var buffer = new MemoryStream();

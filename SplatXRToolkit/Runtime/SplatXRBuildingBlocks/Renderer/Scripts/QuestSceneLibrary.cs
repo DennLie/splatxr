@@ -18,6 +18,8 @@ namespace SplatXR
         public bool loadFirstOnEnable = true;
         [Tooltip("On load, also read the optional .sxrv file beside the .sxrq. Prepared static selections are used only inside their recorded views. Reload after enabling.")]
         public bool usePreparedDetailViews;
+        [Tooltip("On load, sort one level per prepared pose at the current splat budget. Adds up to 16 MiB of IDs per scene to cover fast turns while the exact order is computed.")]
+        public bool preSortDetailTransitions;
         public int PreparedDetailViewCount => Current?.DetailViewCount ?? 0;
         public bool UsingPreparedDetailView => Current?.UsingDetailView ?? false;
         public bool UsingTemporaryCoverage => Current?.TemporaryCoverage ?? false;
@@ -207,7 +209,8 @@ namespace SplatXR
             DetailViewWarning = null;
         }
 
-        private static Loaded Read(string folder, string name, int limit, bool loadViews, CancellationToken token)
+        private static Loaded Read(string folder, string name, int limit, bool loadViews,
+            int transitionBudget, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             CheckFolder(folder);
@@ -226,6 +229,8 @@ namespace SplatXR
                     throw new IOException("Detail views require a regular .sxrv file.");
                 using var sidecar = new FileStream(companion, FileMode.Open, FileAccess.Read, FileShare.Read);
                 loaded.Views = QuestDetailViews.Read(sidecar, loaded.Scene.ContentId, loaded.Scene.OriginalCount, token);
+                if (transitionBudget > 0)
+                    loaded.Views = loaded.Views.WithTransitionOrders(loaded.Scene.Centers, transitionBudget, token);
             }
             catch (Exception error) when (error is IOException || error is InvalidDataException ||
                 error is UnauthorizedAccessException || error is NotSupportedException)
@@ -270,7 +275,8 @@ namespace SplatXR
             cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
             bool loadViews = usePreparedDetailViews;
-            reader = Task.Run(() => Read(folder, name, limit, loadViews, token), token);
+            int transitionBudget = preSortDetailTransitions ? owner.questSplatBudget : 0;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, token), token);
         }
 
         private void Fail(string message)

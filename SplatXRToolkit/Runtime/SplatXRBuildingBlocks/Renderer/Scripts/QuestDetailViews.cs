@@ -192,6 +192,60 @@ namespace SplatXR
             Items = items;
         }
 
+        // Optional loading-time sort for a fast turn across an entire overlap.
+        // Store one fitting level per capture, never more than 16 MiB of IDs.
+        // Do not change the spatial lists, their serialized form or their owner.
+        private int[][] transitionOrders;
+
+        internal QuestDetailViews WithTransitionOrders(Vector3[] centers, int budget,
+            CancellationToken token, int maxIds = MaxWords)
+        {
+            token.ThrowIfCancellationRequested();
+            if (maxIds < 0 || maxIds > MaxWords) throw new ArgumentOutOfRangeException(nameof(maxIds));
+            if (centers == null || centers.Length != QuestScenePackage.RecordCount(OriginalCount))
+                throw new ArgumentException("Expected all original and proxy centers.", nameof(centers));
+            var orders = new int[Items.Length][];
+            QuestAnchorOrder sorter = null;
+            for (int i = 0; i < Items.Length; ++i)
+            {
+                var item = Items[i];
+                if (item.Count > budget || item.Count > maxIds) continue;
+                bool selected = true;
+                for (int j = 0; j < Items.Length; ++j)
+                {
+                    var other = Items[j];
+                    if (other.Count <= budget && (other.Count > item.Count ||
+                        (other.Count == item.Count && j < i)) && item.SameCapture(other))
+                    {
+                        selected = false;
+                        break;
+                    }
+                }
+                if (!selected) continue;
+                token.ThrowIfCancellationRequested();
+                sorter ??= new QuestAnchorOrder(Math.Min(Capacity, Math.Min(budget, maxIds)));
+                item.SetSource(sorter, centers);
+                sorter.Sort(Matrix4x4.identity, item.Position);
+                token.ThrowIfCancellationRequested();
+                orders[i] = new int[item.Count];
+                Array.Copy(sorter.Order, orders[i], item.Count);
+                maxIds -= item.Count;
+            }
+            return new QuestDetailViews(ContentId, OriginalCount, Items) { transitionOrders = orders };
+        }
+
+        // Find must have approved this exact view for both eyes this frame.
+        // Bound the temporary sort error to half an eye separation of motion.
+        internal int[] TransitionOrder(QuestDetailView view, in Matrix4x4 matrix, Vector3 eye)
+        {
+            if (transitionOrders == null || view == null) return null;
+            int slot = Array.IndexOf(Items, view);
+            if (slot < 0 || transitionOrders[slot] == null) return null;
+            float limit = .5f * view.EyeDistance * ((Vector3)matrix.GetColumn(0)).magnitude;
+            return (matrix.MultiplyPoint3x4(view.Position) - eye).sqrMagnitude <= limit * limit
+                ? transitionOrders[slot] : null;
+        }
+
         internal void Write(Stream destination)
         {
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian required.");
