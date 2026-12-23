@@ -81,12 +81,32 @@ namespace SplatXR
         internal bool TemporaryCoverage { get; private set; }
         // A reserve job can refresh the live fallback while a separate
         // worker sorts prepared IDs. Only one task owns the live selector
-        // and its planes at any time. Its cache is invalid while it writes.
+        // and its planes at any time. An early refresh parks the old order.
         private Task<int> reserve;
         private View reserveView;
         private double reserveStarted;
         private float reserveMs;
         private View liveView;
+        private HeldOrder held;
+
+        // A reserve may start while the previous fallback is still usable.
+        // Swap only the completed IDs. The worker keeps all sorting scratch.
+        private readonly struct HeldOrder
+        {
+            public readonly int[] Ids;
+            public readonly int Proxies;
+            public readonly float Pixels;
+            public readonly bool OverBudget;
+
+            public HeldOrder(QuestSplatSelection owner, int[] spare)
+            {
+                Ids = owner.ExchangeOrder(spare);
+                Proxies = owner.ProxyCount;
+                Pixels = owner.EstimatedPixels;
+                OverBudget = owner.OverBudget;
+            }
+        }
+
         private int liveCount;
         private double liveStarted;
         private float liveMs;
@@ -579,13 +599,13 @@ namespace SplatXR
 
             // The previously published live fallback is for a small step only.
             // Check both eyes relative to the camera, including clip and offsets.
-            public bool CanCover(in View next, float radius)
+            public bool CanCover(in View next, float radius, float direction = .07f)
             {
                 if (Crop || Portal || Motion.Kind != Effect.Static || Matrix != next.Matrix ||
                     !SameLimits(next)) return false;
                 float scale = ((Vector3)Matrix.GetColumn(0)).magnitude;
                 float limit = Mathf.Max(.25f, Mathf.Min(.5f, 2 * radius * scale));
-                return Nearby(next, limit, .07f, .005f);
+                return Nearby(next, limit, direction, .005f);
             }
 
             // During a handoff, avoid replacing coverage with a result for a
@@ -752,12 +772,12 @@ namespace SplatXR
                 source.GetFloat(EffectActiveId) <= .5f);
             // Complete one live selection before preparing detail. The library
             // can then switch scenes even while the head keeps moving.
-            bool displayedValid = false;
+            bool displayedValid = false, nearTurnLimit = false;
             if (detailViews != null && HasOrder && !requireLive && AllowDetailViews && stationary && !pair && !crop &&
                 !camera.orthographic && preciseDistance && denseProxies && trimEdges && backdropStart <= 0f &&
                 pixelBudget <= 0f && source.GetFloat(TransparencyId) == 1f)
                 view.Detail = QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
-                    view.Stereo, view.Lod.Near, view.Lod.Far, splatBudget, displayedDetail, out displayedValid);
+                    view.Stereo, view.Lod.Near, view.Lod.Far, splatBudget, displayedDetail, out displayedValid, out nearTurnLimit);
 
             // If a teleport leaves both the prepared region and the previous
             // live view, use a complete proxy level for this scan. The
@@ -789,7 +809,7 @@ namespace SplatXR
             }
 
             // Enter with a detail worker or no worker. Only reuse a completed
-            // live result. A reserve job in progress invalidates liveCount.
+            // live result, never a buffer being filled by the reserve.
             void ReturnToLive()
             {
                 view.Detail = null;
@@ -799,7 +819,8 @@ namespace SplatXR
                 transitionRadius = displayedDetail?.Radius ?? 0f;
                 if (liveCount > 0 && liveView.CanCover(view, transitionRadius))
                 {
-                    if (displayedDetail != null) SetOrder(liveView, liveCount, liveMs, liveStarted);
+                    if (displayedDetail != null)
+                        SetOrder(liveView, liveCount, liveMs, liveStarted, saved: reserve != null ? held : default);
                 }
                 else UseCoverage();
             }
@@ -808,6 +829,8 @@ namespace SplatXR
             {
                 liveCount = reserve.GetAwaiter().GetResult();
                 reserve = null;
+                // Do not retain oversized storage from a previous unlimited draw.
+                if (held.Ids != null && held.Ids.Length > QuestDetailViews.MaxPerView) held = default;
                 liveView = reserveView;
                 liveMs = reserveMs;
                 liveStarted = reserveStarted;
@@ -897,15 +920,24 @@ namespace SplatXR
             // in parallel. The detail sorter never reads the live planes,
             // planner or order. Do not refresh for small head movements.
             if (displayedDetail != null && view.Detail != null && reserve == null &&
-                (pending == null || lastView.Detail != null) && !liveView.CanCover(view, view.Detail.Radius))
+                (pending == null || lastView.Detail != null))
             {
-                liveCount = 0;
-                reserveView = view;
-                reserveView.Detail = null;
-                ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
-                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
-                reserveStarted = now;
-                reserve = Task.Run(PrepareReserve);
+                bool covered = liveView.CanCover(view, view.Detail.Radius);
+                // Near the angular boundary, refresh after ~2.9 degrees instead
+                // of waiting for the ~4 degree reuse limit. Never relax reuse.
+                bool early = covered && nearTurnLimit && liveCount > 0 &&
+                    liveCount <= QuestDetailViews.MaxPerView && !liveView.CanCover(view, view.Detail.Radius, .05f);
+                if (!covered || early)
+                {
+                    if (early) held = new HeldOrder(selection, held.Ids);
+                    else liveCount = 0;
+                    reserveView = view;
+                    reserveView.Detail = null;
+                    ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
+                    if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
+                    reserveStarted = now;
+                    reserve = Task.Run(PrepareReserve);
+                }
             }
 
             // Rain starts fully transparent. Never show the completed model
@@ -989,7 +1021,8 @@ namespace SplatXR
             HasOrder = false;
         }
 
-        private void SetOrder(in View finished, int count, float ms, double started, int[] coarse = null)
+        private void SetOrder(in View finished, int count, float ms, double started, int[] coarse = null,
+            HeldOrder saved = default)
         {
             TemporaryCoverage = coarse != null;
             orderMotion = finished.Motion;
@@ -997,10 +1030,19 @@ namespace SplatXR
             AppliedSplatBudget = finished.Lod.SplatBudget;
             AppliedPixelBudget = finished.Lod.PixelBudget;
             displayedDetail = finished.Detail;
-            var order = coarse ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
-            orderProxyCount = TemporaryCoverage ? count : displayedDetail?.ProxyCount ?? selection.ProxyCount;
-            EstimatedPixels = TemporaryCoverage ? 0f : displayedDetail?.QuadPixels ?? selection.EstimatedPixels;
-            OverBudget = !TemporaryCoverage && displayedDetail == null && selection.OverBudget;
+            var order = coarse ?? saved.Ids ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
+            if (saved.Ids != null)
+            {
+                orderProxyCount = saved.Proxies;
+                EstimatedPixels = saved.Pixels;
+                OverBudget = saved.OverBudget;
+            }
+            else
+            {
+                orderProxyCount = TemporaryCoverage ? count : displayedDetail?.ProxyCount ?? selection.ProxyCount;
+                EstimatedPixels = TemporaryCoverage ? 0f : displayedDetail?.QuadPixels ?? selection.EstimatedPixels;
+                OverBudget = !TemporaryCoverage && displayedDetail == null && selection.OverBudget;
+            }
             SelectionMs = ms;
             displayedAt = started;
             if (count > 0)

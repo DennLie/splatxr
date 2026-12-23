@@ -97,9 +97,15 @@ namespace SplatXR
 
         internal static QuestDetailView Find(QuestDetailViews views, in Matrix4x4 model, Vector3 camera,
             in Matrix4x4 left, in Matrix4x4 right, bool stereo, float near, float far,
-            int budget, QuestDetailView preferred, out bool preferredValid)
+            int budget, QuestDetailView preferred, out bool preferredValid) =>
+            Find(views, model, camera, left, right, stereo, near, far, budget, preferred, out preferredValid, out _);
+
+        internal static QuestDetailView Find(QuestDetailViews views, in Matrix4x4 model, Vector3 camera,
+            in Matrix4x4 left, in Matrix4x4 right, bool stereo, float near, float far,
+            int budget, QuestDetailView preferred, out bool preferredValid, out bool nearTurnLimit)
         {
             preferredValid = false;
+            nearTurnLimit = false;
             if (views == null || budget <= 0 || budget >= views.OriginalCount) return null;
             Vector3 x = model.GetColumn(0), y = model.GetColumn(1), z = model.GetColumn(2);
             float scale = x.magnitude;
@@ -119,8 +125,9 @@ namespace SplatXR
             // displaced custom culling frustum.
             if (!((model.MultiplyPoint3x4(center) - camera).sqrMagnitude < .000025f)) return null;
             float separation = (l.Origin - r.Origin).magnitude;
-            float best = float.MaxValue;
+            float best = float.MaxValue, closestTurn = float.MaxValue;
             QuestDetailView result = null;
+            bool severalDirections = false;
             foreach (var view in views.Items)
             {
                 if (view.Count > budget || !(near / scale >= view.Near * .9999f &&
@@ -134,6 +141,8 @@ namespace SplatXR
                     if (!r.Within(view, out float other)) continue;
                     turn = Mathf.Max(turn, other);
                 }
+                closestTurn = Mathf.Min(closestTurn, turn);
+                if (result != null && result.Rotation != view.Rotation) severalDirections = true;
                 // Measure translation and rotation in units of their own limits.
                 // With unscaled angles the preference bonus can exceed the
                 // entire turn range and delay a handoff until the old view expires.
@@ -159,6 +168,10 @@ namespace SplatXR
                 foreach (var level in views.Items)
                     if (level.Count > result.Count && level.Count <= budget &&
                         result.SameCapture(level)) result = level;
+            // Turning in three-degree steps can leave a five-degree view
+            // before a later request. Start near 60% of the last available
+            // angle. In an overlap, wait until all directions reach 70%.
+            nearTurnLimit = result != null && closestTurn >= (severalDirections ? .49f : .35f);
             return result;
         }
     }

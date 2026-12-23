@@ -122,7 +122,7 @@ namespace SplatXR.Tests
             }
         }
 
-        private string AddViews(string package, string source, bool two = false, bool turn = false)
+        private string AddViews(string package, string source, bool two = false, bool turn = false, float degrees = 6f)
         {
             QuestScenePackage data;
             using (var stream = File.OpenRead(Path.Combine(library.FolderPath, source)))
@@ -133,9 +133,9 @@ namespace SplatXR.Tests
             // Original 0 is stored in the second spatial slot. The live
             // selection at a limit of 1 resolves the pair to a proxy.
             var fixedView = new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129,
-                .064f, .01f, 1300, .11f, 6, 1000, data.OriginalCount, new[] { 1 });
+                .064f, .01f, 1300, .11f, degrees, 1000, data.OriginalCount, new[] { 1 });
             var items = two ? new[] { fixedView, new QuestDetailView(turn ? Vector3.zero : .2f * Vector3.right,
-                turn ? Quaternion.Euler(0, 6, 0) : Quaternion.identity, 85, 129, 129, .064f, .01f, 1300, .11f, 6, 2000,
+                turn ? Quaternion.Euler(0, 6, 0) : Quaternion.identity, 85, 129, 129, .064f, .01f, 1300, .11f, degrees, 2000,
                 data.OriginalCount, new[] { 0 }) } : new[] { fixedView };
             new QuestDetailViews(data.ContentId, data.OriginalCount, items).Write(dest);
             return path;
@@ -734,6 +734,93 @@ namespace SplatXR.Tests
             Assert.IsNull(field.GetValue(active), "no more sorting at rest");
             Assert.AreEqual(1, active.SubmittedCount);
             Assert.IsTrue(active.UsingDetailView);
+        }
+
+        [UnityTest]
+        public IEnumerator RefreshBeforeLeavingTheLastPreparedAngle() =>
+            ApproachTurnLimit(false);
+
+        [UnityTest]
+        public IEnumerator OldLiveOrderSurvivesAnEarlyRefreshInFlight() =>
+            ApproachTurnLimit(true);
+
+        private IEnumerator ApproachTurnLimit(bool interrupt)
+        {
+            AddViews(red, red, degrees: 5);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Turn(float angle)
+            {
+                camera.transform.rotation = Quaternion.Euler(0, angle, 0);
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var field = typeof(QuestSplatRenderer).GetField("reserve", flags);
+            var worker = (QuestSplatSelection)typeof(QuestSplatRenderer).GetField("selection", flags).GetValue(active);
+            var previous = worker.Order;
+            int id = previous[0];
+            float pixels = worker.EstimatedPixels;
+            Turn(2.75f);
+            Assert.IsNull(field.GetValue(active), "keep the old reserve away from the limit");
+            Turn(3);
+            Assert.IsTrue(active.UsingDetailView);
+            var job = (System.Threading.Tasks.Task<int>)field.GetValue(active);
+            Assert.IsNotNull(job, "refresh while the last live order still covers the turn");
+            Assert.IsTrue(job.Wait(5000));
+            Assert.AreNotSame(previous, worker.Order);
+            Assert.AreEqual(id, previous[0]);
+
+            if (interrupt)
+            {
+                // Hold publication, then opt out while the old live order still fits.
+                var waiting = new System.Threading.Tasks.TaskCompletionSource<int>();
+                field.SetValue(active, waiting.Task);
+                try
+                {
+                    active.AllowDetailViews = false;
+                    Turn(3);
+                    Assert.IsFalse(active.UsingDetailView);
+                    Assert.IsFalse(active.TemporaryCoverage);
+                    Assert.AreEqual(1, active.SubmittedCount);
+                    Assert.AreEqual(1, active.ProxyCount);
+                    Assert.AreEqual(pixels, active.EstimatedPixels);
+                    Turn(14);
+                    Assert.IsTrue(active.TemporaryCoverage, "a held order must still pass the original checks");
+                }
+                finally
+                {
+                    waiting.SetResult(job.Result);
+                    field.SetValue(active, job);
+                }
+            }
+            else
+            {
+                Turn(6);
+                Assert.IsFalse(active.UsingDetailView);
+                Assert.IsFalse(active.TemporaryCoverage, "the newer order covers the last three degrees");
+                Assert.AreEqual(1, active.SubmittedCount);
+                Assert.AreEqual(1, active.ProxyCount);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator AnotherPreparedAngleAvoidsEarlyReserveWork()
+        {
+            AddViews(red, red, true, true, 5);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            camera.transform.rotation = Quaternion.Euler(0, 3, 0);
+            active.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true, submit: false);
+            var field = typeof(QuestSplatRenderer).GetField("reserve",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.IsNull(field.GetValue(active), "the overlapping views are both three degrees away");
         }
 
         [UnityTest]

@@ -159,15 +159,25 @@ namespace SplatXR
             return new Bounds { center = middle, extents = half + guard * Vector3.Max(-low, high) };
         }
 
+        // Called only between jobs. The caller owns the detached output until it
+        // supplies that array again. Sorting scratch stays with the selector.
+        internal int[] ExchangeOrder(int[] spare)
+        {
+            var completed = Order;
+            Order = spare ?? Array.Empty<int>();
+            return completed;
+        }
+
         // Power-of-two growth keeps small pose changes from allocating every frame.
         // No copy is needed. The completed prefix is uploaded before the next Select.
         private void EnsureCapacity(int required)
         {
-            if (required <= Order.Length) return;
+            if (required <= Order.Length && required <= keys.Length) return;
             int capacity = 1;
             while (capacity < required && capacity <= originalCount / 2) capacity *= 2;
             if (capacity < required) capacity = originalCount;
-            Order = new int[capacity];
+            if (required > Order.Length) Order = new int[capacity];
+            if (required <= keys.Length) return;
             candidates = new int[capacity];
             keys = new ushort[capacity];
         }
