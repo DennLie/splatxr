@@ -70,8 +70,17 @@ namespace SplatXR
             if (mask == null) return rootIds;
             if (dest.Length < Count) throw new ArgumentException("Insufficient detail capacity.", nameof(dest));
             int next = 0;
-            for (int i = 0; i < rootIds.Length; ++i)
-                if ((mask[i >> 5] & (1 << (i & 31))) != 0) dest[next++] = rootIds[i];
+            // ValidateMask already checked padding and population. Until the last
+            // set bit, a skipped slot can safely reuse the next output position.
+            for (int word = 0; word < mask.Length; ++word)
+            {
+                uint bits = unchecked((uint)mask[word]);
+                for (int i = word * 32; bits != 0; ++i, bits >>= 1)
+                {
+                    dest[next] = rootIds[i];
+                    next += (int)(bits & 1);
+                }
+            }
             return dest;
         }
 

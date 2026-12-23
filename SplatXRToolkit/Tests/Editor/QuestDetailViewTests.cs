@@ -93,6 +93,36 @@ namespace SplatXR.Tests
             Assert.Throws<InvalidDataException>(() => Read(bytes));
         }
 
+        [TestCase(31)]
+        [TestCase(32)]
+        [TestCase(33)]
+        [TestCase(64)]
+        [TestCase(257)]
+        public void SubsetExpansionStopsAtLastSetBit(int n)
+        {
+            var ids = new int[n];
+            for (int i = 0; i < n; ++i) ids[i] = 2 * i;
+            var root = View(ids, n: 2 * n);
+            var prefix = new int[Math.Min(32, n - 1)];
+            Array.Copy(ids, prefix, prefix.Length);
+            var centers = new Vector3[2 * n];
+            foreach (var expected in new[]
+            {
+                new[] { ids[0] }, new[] { ids[Math.Min(31, n - 1)] },
+                new[] { ids[0], ids[n - 1] }, prefix,
+            })
+            {
+                var child = View(expected, n: 2 * n, parent: root);
+                CollectionAssert.AreEqual(expected, child.SpatialIds());
+                var order = new QuestAnchorOrder(expected.Length + 1);
+                order.Order[expected.Length] = -1;
+                child.SetSource(order, centers);
+                Assert.AreEqual(expected.Length, order.Count);
+                Assert.IsTrue(order.Order.AsSpan(0, order.Count).SequenceEqual(expected));
+                Assert.AreEqual(-1, order.Order[order.Count]);
+            }
+        }
+
         [TestCase(32)]
         [TestCase(33)]
         [TestCase(64)]
