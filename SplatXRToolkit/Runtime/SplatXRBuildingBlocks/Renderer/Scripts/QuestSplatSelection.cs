@@ -238,13 +238,21 @@ namespace SplatXR
                 int before = count;
                 if (diagonal && !clip && !crop)
                 {
-                    for (int i = start; i < end; ++i)
+                    if (preciseDistance)
                     {
-                        ref readonly Vector3 center = ref centers[i];
-                        float x = localToWorld.m00 * center.x + localToWorld.m03;
-                        float y = localToWorld.m11 * center.y + localToWorld.m13;
-                        float z = localToWorld.m22 * center.z + localToWorld.m23;
-                        AddCandidate(i, count++, x, y, z, preciseDistance);
+                        AddDenseRange(start, end, count, localToWorld);
+                        count += size;
+                    }
+                    else
+                    {
+                        for (int i = start; i < end; ++i)
+                        {
+                            ref readonly Vector3 center = ref centers[i];
+                            float x = localToWorld.m00 * center.x + localToWorld.m03;
+                            float y = localToWorld.m11 * center.y + localToWorld.m13;
+                            float z = localToWorld.m22 * center.z + localToWorld.m23;
+                            AddCandidate(i, count++, x, y, z, false);
+                        }
                     }
                     if (proxy) ProxyCount += size;
                     continue;
@@ -282,6 +290,38 @@ namespace SplatXR
             for (int i = 0; i < count; ++i)
                 Order[buckets[keys[i]]++] = candidates[i];
             return count;
+        }
+
+        // The entire range survives clipping. Hoist array and transform
+        // loads out of the per-splat loop, preserving the input order.
+        private void AddDenseRange(int start, int end, int pos, in Matrix4x4 matrix)
+        {
+            var input = centers;
+            var histogram = buckets;
+            var distances = keys;
+            var ids = candidates;
+            float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
+            float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
+            for (int i = start; i < end; ++i)
+            {
+                ref readonly Vector3 center = ref input[i];
+                float x = sx * center.x + tx;
+                float y = sy * center.y + ty;
+                float z = sz * center.z + tz;
+                ushort key = OffsetKey(x, y, z);
+                ++histogram[key];
+                distances[pos] = key;
+                ids[pos++] = i;
+            }
+        }
+
+        // Keep the same float argument boundary as AddCandidate. This
+        // also avoids extended intermediates on legacy x86 Mono runtimes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ushort OffsetKey(float x, float y, float z)
+        {
+            float squared = x * x + y * y + z * z;
+            return PreciseDistanceKey(squared);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

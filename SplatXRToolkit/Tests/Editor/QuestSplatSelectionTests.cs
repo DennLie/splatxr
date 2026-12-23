@@ -20,6 +20,36 @@ namespace SplatXR.Tests
                 Assert.That(selection.Order[i], Is.EqualTo(expected[i]), $"Draw slot {i}");
         }
 
+        [TestCase(1f)]
+        [TestCase(2f)]
+        public void PreciseRangesMatchIndividualSelectionAfterRejectedAndClippedBlocks(float radiusScale)
+        {
+            // A rejected block, a clipped block, a full block and a short tail.
+            // Neither the first full range nor the tail starts at draw slot zero.
+            var centers = new Vector3[773];
+            var radii = new float[centers.Length];
+            for (int i = 0; i < centers.Length; ++i)
+            {
+                float z = i < 256 ? -4f : i < 512 ? (i % 2 == 0 ? -.03f : 1f) : 2f;
+                centers[i] = new Vector3((i % 17) * .125f, (i % 7) * .125f, z);
+                radii[i] = .02f;
+            }
+            var matrix = Matrix4x4.TRS(new Vector3(1f, 2f, 0), Quaternion.identity, new Vector3(-2, .5f, 1));
+            var camera = new Vector3(.25f, .75f, -1.5f);
+            var planes = new[] { new Plane(Vector3.forward, 0f) };
+            var selection = new QuestSplatSelection(centers, radii);
+            int Run(bool crop) => selection.Select(matrix, camera, planes, null, 0f, crop,
+                -Vector3.one * 10, Vector3.one * 10, Quaternion.identity, preciseDistance: true, radiusScale: radiusScale);
+
+            // An all-containing crop forces individual tests on the same input.
+            int count = Run(true);
+            Assert.AreEqual((radiusScale == 1f ? 128 : 256) + 261, count);
+            var expected = new int[count];
+            for (int i = 0; i < count; ++i) expected[i] = (int)selection.Order[i];
+            AssertOrder(selection, Run(false), expected);
+            AssertOrder(selection, Run(true), expected);
+        }
+
         [Test]
         public void EmptySourceProducesNoDraws()
         {
