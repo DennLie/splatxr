@@ -73,6 +73,9 @@ namespace SplatXR
         private Upload upload;
         private BoundsJob boundsJob;
         public bool Ready => selection != null;
+        internal bool HasOrder { get; private set; }
+        private QuestScenePackage preparing;
+        private int uploaded;
         private readonly GraphicsBuffer[] pages;
         private Material material;
         private readonly int batchSize;
@@ -142,17 +145,20 @@ namespace SplatXR
         }
 
         public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree,
-            long maxPageBytes = long.MaxValue)
+            long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null)
         {
+            if (prepared != null && (!packed || tree != null || originalCount != prepared.OriginalCount))
+                throw new ArgumentException("Prepared scenes require their own packed LoD records.", nameof(prepared));
             Packed = packed;
-            LodActive = tree != null;
+            LodActive = tree != null || prepared != null;
             if (originalCount <= 0) throw new ArgumentException("Expected a nonempty splat source.");
-            int count = checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
+            int count = prepared?.Records.Length ?? checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
             int stride = packed ? QuestPackedSplatData.Stride : 64;
             int capacity = RecordsPerPage(count, stride, Math.Min(maxPageBytes, SystemInfo.maxGraphicsBufferSize),
                 SystemInfo.maxComputeBufferInputsVertex);
             pages = new GraphicsBuffer[1 + (count - 1) / capacity];
-            upload = new Upload(originalCount, packed, tree, count);
+            preparing = prepared;
+            if (prepared == null) upload = new Upload(originalCount, packed, tree, count);
             try
             {
                 for (int i = 0; i < pages.Length; ++i)
@@ -204,6 +210,32 @@ namespace SplatXR
             mesh.vertices = vertices;
             mesh.triangles = triangles;
             mesh.UploadMeshData(true);
+        }
+
+        // Prepared scenes arrive in GPU order. Upload only whole records, never
+        // cross a page, then drop the CPU copy of the packed data.
+        internal bool PreparePackage(float budgetMs)
+        {
+            if (Ready) return true;
+            if (preparing == null) throw new InvalidOperationException("No prepared scene.");
+            using (PackMarker.Auto())
+            {
+                double started = Time.realtimeSinceStartupAsDouble;
+                int capacity = pages[0].count;
+                var records = preparing.Records;
+                while (uploaded < records.Length)
+                {
+                    int local = uploaded % capacity;
+                    int count = Math.Min(16384, Math.Min(records.Length - uploaded, capacity - local));
+                    pages[uploaded / capacity].SetData(records, uploaded, local, count);
+                    uploaded += count;
+                    if (uploaded < records.Length && (Time.realtimeSinceStartupAsDouble - started) * 1000 >= budgetMs)
+                        return false;
+                }
+                selection = preparing.Selection;
+                preparing = null;
+                return true;
+            }
         }
 
         // A partial upload owns the same pages as the final draw. No camera
@@ -486,7 +518,7 @@ namespace SplatXR
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
-            Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false)
+            Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -607,7 +639,7 @@ namespace SplatXR
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
                 (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
-            if (SubmittedCount == 0) return;
+            if (!submit || SubmittedCount == 0) return;
             using (DrawMarker.Auto())
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
@@ -689,6 +721,7 @@ namespace SplatXR
                     properties.SetBuffer(OrderId, orders[front]);
                 }
             }
+            HasOrder = true;
         }
 
         private static void ExtractPlanes(Matrix4x4 clip, Plane[] planes, Vector4 limits, in Motion motion)

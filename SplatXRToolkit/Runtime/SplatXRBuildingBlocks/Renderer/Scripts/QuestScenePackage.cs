@@ -1,0 +1,259 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using UnityEngine;
+
+namespace SplatXR
+{
+    // One data-only file. No executable content, Unity object graph or scene-specific
+    // renderer settings. GPU records are already reflected and in spatial order.
+    internal sealed class QuestScenePackage
+    {
+        private const string Magic = "SXRQPKG\0";
+        private const int Version = 1, CellSize = 256, HashSize = 32, HeaderSize = 32;
+        // Three packed pages at the Quest 3's 128 MiB storage-buffer range.
+        internal const int MaxRecords = 3 * 4194304;
+        internal readonly QuestPackedSplatData[] Records;
+        internal readonly Vector3[] Centers;
+        internal readonly int[] SourceIds;
+        internal readonly QuestSplatSelection Selection;
+        internal int OriginalCount => SourceIds.Length;
+
+        private QuestScenePackage(QuestPackedSplatData[] records, int[] ids, Vector3[] centers,
+            QuestSplatSelection selection)
+        {
+            Records = records;
+            Centers = centers;
+            SourceIds = ids;
+            Selection = selection;
+        }
+
+        private static int Groups(int n, int size) => (n - 1) / size + 1;
+
+        internal static int RecordCount(int n)
+        {
+            if (n <= 0 || n > MaxRecords ||
+                n + Groups(n, 4) + Groups(n, 16) + Groups(n, 64) > MaxRecords)
+                throw new InvalidDataException($"Cannot prepare {n:N0} originals. A Quest scene must fit " +
+                    $"within {MaxRecords:N0} packed records including all three LoD levels. Split large scenes before baking.");
+            return n + Groups(n, 4) + Groups(n, 16) + Groups(n, 64);
+        }
+
+        // Header, source permutation, three priorities per cell, GPU records,
+        // support radii, four raster weights per cell and a SHA-256 trailer.
+        internal static long ByteLength(int n) =>
+            HeaderSize + 4L * n + 28L * Groups(n, CellSize) + 36L * RecordCount(n) + HashSize;
+
+        private static QuestLodCell[] Cells(int n)
+        {
+            var cells = new QuestLodCell[Groups(n, CellSize)];
+            int proxy = 0;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                int start = i * CellSize;
+                var cell = new QuestLodCell(start, Math.Min(CellSize, n - start), proxy);
+                cells[i] = cell;
+                proxy += cell.Size(1) + cell.Size(2) + cell.Size(3);
+            }
+            return cells;
+        }
+
+        private static byte[] Header(int n)
+        {
+            if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian data required.");
+            var b = new byte[HeaderSize];
+            for (int i = 0; i < Magic.Length; i++) b[i] = (byte)Magic[i];
+            BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(8), Version);
+            BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(12), n);
+            BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(16), RecordCount(n));
+            BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(20), QuestPackedSplatData.Stride);
+            BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(24), CellSize);
+            return b;
+        }
+
+        private static bool FinitePair(uint pair) =>
+            (pair & 0x7c00u) != 0x7c00u && (pair & 0x7c000000u) != 0x7c000000u;
+
+        private static void CheckRecord(in QuestPackedSplatData record, float radius, int i)
+        {
+            Vector3 p = record.Center;
+            if (!(radius >= 0f) || !float.IsFinite(p.sqrMagnitude + radius * radius) ||
+                !FinitePair(record.RedGreen) || !FinitePair(record.BlueOpacity) ||
+                (record.BlueOpacity >> 16) > 0x3c00u || !FinitePair(record.L00L10) ||
+                !FinitePair(record.L11L20) || !FinitePair(record.L22L21))
+                throw new InvalidDataException($"Invalid packed record {i}.");
+        }
+
+        private static void CheckWeights(Vector4[] weights)
+        {
+            for (int i = 0; i < weights.Length; ++i)
+                for (int k = 0; k < 4; ++k)
+                    if (!(weights[i][k] >= 0f && float.IsFinite(weights[i][k])))
+                        throw new InvalidDataException($"Invalid raster weight in cell {i}.");
+        }
+
+        internal static void Write(Stream destination, QuestSplatData[] originals, QuestLodTree tree,
+            float[] detail, Action<string, float> progress = null)
+        {
+            if (!destination.CanWrite || !destination.CanSeek || destination.Position != 0 || destination.Length != 0)
+                throw new ArgumentException("Expected a new seekable output stream.", nameof(destination));
+            int n = originals.Length, total = RecordCount(n);
+            if (!tree.IsValid(n) || !MemoryMarshal.AsBytes(tree.Cells.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(Cells(n).AsSpan())) ||
+                !QuestLodAsset.ValidDetail(tree.Cells, detail))
+                throw new InvalidDataException("Mismatched Quest LoD data.");
+
+            using var io = new Transfer(destination, true, default);
+            io.Move(Header(n));
+            io.Move(MemoryMarshal.AsBytes(tree.OriginalIds.AsSpan()));
+            io.Move(MemoryMarshal.AsBytes(detail.AsSpan()));
+            var weights = new QuestSplatRenderer.CellWeights(tree.Cells);
+            var radii = new float[total];
+            var chunk = new QuestPackedSplatData[Math.Min(16384, total)];
+            var proxies = tree.Proxies;
+            for (int start = 0; start < total; start += chunk.Length)
+            {
+                int count = Math.Min(chunk.Length, total - start);
+                for (int j = 0; j < count; ++j)
+                {
+                    int i = start + j;
+                    var record = i < n ? originals[tree.OriginalIds[i]] : proxies[i - n];
+                    chunk[j] = new QuestPackedSplatData(record);
+                    radii[i] = record.Radius * 1.001f;
+                    CheckRecord(chunk[j], radii[i], i);
+                    weights.Add(QuestLodPlanner.Weight(record));
+                }
+                io.Move(MemoryMarshal.AsBytes(chunk.AsSpan(0, count)));
+                progress?.Invoke("Packing GPU data", .7f + .25f * (start + count) / total);
+            }
+            CheckWeights(weights.Values);
+            io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
+            io.Move(MemoryMarshal.AsBytes(weights.Values.AsSpan()));
+            io.Finish();
+            if (destination.Position != ByteLength(n)) throw new IOException("Incomplete Quest scene.");
+        }
+
+        // This method may run on a worker. It never uses a material, camera or GPU handle.
+        internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
+            int recordLimit = MaxRecords)
+        {
+            if (!input.CanRead || !input.CanSeek || input.Position != 0)
+                throw new ArgumentException("Expected a seekable input stream at byte zero.", nameof(input));
+            token.ThrowIfCancellationRequested();
+            using var io = new Transfer(input, false, token);
+            var header = new byte[HeaderSize];
+            io.Move(header);
+            for (int i = 0; i < Magic.Length; i++)
+                if (header[i] != Magic[i]) throw new InvalidDataException("Expected a SplatXR Quest scene (.sxrq).");
+            int n = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(12));
+            int total = RecordCount(n);
+            if (!header.AsSpan().SequenceEqual(Header(n)) || input.Length != ByteLength(n))
+                throw new InvalidDataException("Unsupported or incomplete Quest scene. Export it again.");
+            if (total > recordLimit)
+                throw new InvalidDataException($"Scene requires {total:N0} records, device limit is {recordLimit:N0}.");
+
+            var cells = Cells(n);
+            var ids = new int[n];
+            io.Move(MemoryMarshal.AsBytes(ids.AsSpan()));
+            var seen = new uint[Groups(n, 32)];
+            for (int i = 0; i < n; ++i)
+            {
+                int id = ids[i];
+                uint bit = 1u << (id & 31);
+                if ((uint)id >= n || (seen[id >> 5] & bit) != 0)
+                    throw new InvalidDataException($"Invalid or repeated original ID at slot {i}.");
+                seen[id >> 5] |= bit;
+            }
+            var detail = new float[3 * cells.Length];
+            io.Move(MemoryMarshal.AsBytes(detail.AsSpan()));
+            if (!QuestLodAsset.ValidDetail(cells, detail))
+                throw new InvalidDataException("Invalid Quest LoD priorities.");
+            var records = new QuestPackedSplatData[total];
+            io.Move(MemoryMarshal.AsBytes(records.AsSpan()));
+            var radii = new float[total];
+            io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
+            var weights = new Vector4[cells.Length];
+            io.Move(MemoryMarshal.AsBytes(weights.AsSpan()));
+            io.Finish();
+            CheckWeights(weights);
+            var centers = new Vector3[total];
+            for (int i = 0; i < total; ++i)
+            {
+                if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
+                CheckRecord(records[i], radii[i], i);
+                centers[i] = records[i].Center;
+            }
+            var selection = new QuestSplatSelection(centers, radii, n, cells, weights, detail, true);
+            while (!selection.BuildBounds(32)) token.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
+            return new QuestScenePackage(records, ids, centers, selection);
+        }
+
+        // A bounded scratch buffer keeps both the digest and the stream independent
+        // of the file size. Never materialize the complete file as a second byte[].
+        private sealed class Transfer : IDisposable
+        {
+            private readonly Stream stream;
+            private readonly bool writing;
+            private readonly CancellationToken token;
+            private readonly HashAlgorithm hash = SHA256.Create();
+            private readonly byte[] scratch = new byte[256 * 1024];
+
+            public Transfer(Stream stream, bool writing, CancellationToken token)
+            {
+                this.stream = stream;
+                this.writing = writing;
+                this.token = token;
+            }
+
+            private void Fill(int n)
+            {
+                int offset = 0;
+                while (offset < n)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int read = stream.Read(scratch, offset, n - offset);
+                    if (read == 0) throw new EndOfStreamException("Truncated Quest scene.");
+                    offset += read;
+                }
+            }
+
+            public void Move(Span<byte> bytes)
+            {
+                while (!bytes.IsEmpty)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int n = Math.Min(bytes.Length, scratch.Length);
+                    if (writing)
+                    {
+                        bytes.Slice(0, n).CopyTo(scratch);
+                        stream.Write(scratch, 0, n);
+                    }
+                    else
+                    {
+                        Fill(n);
+                        scratch.AsSpan(0, n).CopyTo(bytes);
+                    }
+                    hash.TransformBlock(scratch, 0, n, scratch, 0);
+                    bytes = bytes.Slice(n);
+                }
+            }
+
+            public void Finish()
+            {
+                hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                if (writing) stream.Write(hash.Hash, 0, HashSize);
+                else
+                {
+                    Fill(HashSize);
+                    if (!scratch.AsSpan(0, HashSize).SequenceEqual(hash.Hash) || stream.Position != stream.Length)
+                        throw new InvalidDataException("Quest scene integrity check failed. Copy or export it again.");
+                }
+            }
+
+            public void Dispose() => hash.Dispose();
+        }
+    }
+}

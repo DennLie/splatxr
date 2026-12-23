@@ -63,6 +63,9 @@ namespace SplatXR
         public bool questDenseProxies;
 
         private QuestSplatRenderer questRenderer;
+        internal QuestSceneLibrary Library { get; set; }
+        private QuestSplatRenderer ActiveRenderer => Library?.Current ?? questRenderer;
+        private bool UseLibrary => Library != null && Library.HasContent;
         private QuestLodAsset loadedLod, blockedLod;
 #if UNITY_EDITOR
         private Hash128 preparingSourceHash, preparingLodHash;
@@ -81,16 +84,17 @@ namespace SplatXR
         // The TextAsset owns the binary payload. Reopen its slices only for
         // synchronous work on the main thread, never inside a sorting task.
         private int binaryCount;
-        public bool QuestInitializing => questRenderer != null && !questRenderer.Ready;
-        public bool QuestRendererActive => questRenderer != null && questRenderer.Ready;
-        public int QuestSubmittedCount => questRenderer != null && meshRenderer != null &&
-            meshRenderer.enabled && !meshRenderer.forceRenderingOff ? questRenderer.SubmittedCount : 0;
-        public float QuestSelectionMs => questRenderer?.SelectionMs ?? 0;
-        public float QuestOrderAgeMs => questRenderer?.OrderAgeMs ?? 0;
-        public bool QuestLodActive => QuestRendererActive && questRenderer.LodActive;
-        public int QuestProxyCount => questRenderer?.ProxyCount ?? 0;
-        public float QuestEstimatedPixels => questRenderer?.EstimatedPixels ?? 0;
-        public bool QuestOverBudget => questRenderer?.OverBudget ?? false;
+        public bool QuestInitializing => (Library != null && Library.IsLoading) ||
+            (questRenderer != null && !questRenderer.Ready);
+        public bool QuestRendererActive => ActiveRenderer != null && ActiveRenderer.Ready;
+        public int QuestSubmittedCount => ActiveRenderer != null && meshRenderer != null &&
+            meshRenderer.enabled && !meshRenderer.forceRenderingOff ? ActiveRenderer.SubmittedCount : 0;
+        public float QuestSelectionMs => ActiveRenderer?.SelectionMs ?? 0;
+        public float QuestOrderAgeMs => ActiveRenderer?.OrderAgeMs ?? 0;
+        public bool QuestLodActive => QuestRendererActive && ActiveRenderer.LodActive;
+        public int QuestProxyCount => ActiveRenderer?.ProxyCount ?? 0;
+        public float QuestEstimatedPixels => ActiveRenderer?.EstimatedPixels ?? 0;
+        public bool QuestOverBudget => ActiveRenderer?.OverBudget ?? false;
 
         [HideInInspector]
         public Material material;
@@ -149,13 +153,14 @@ namespace SplatXR
     #if UNITY_EDITOR
             SceneView.duringSceneGui -= OnSceneGUI;
     #endif
+            Library?.Suspend();
             ReleaseQuestRenderer();
         }
 
     #if UNITY_EDITOR
         void OnSceneGUI(SceneView sceneView)
         {
-            if (Application.IsPlaying(gameObject) && useQuestRenderer) return;
+            if (Application.IsPlaying(gameObject) && (useQuestRenderer || UseLibrary)) return;
             Camera cam = sceneView.camera;
 
             if (cam.transform.position != lastCamPosition || cam.transform.rotation != lastCamRotation)
@@ -205,7 +210,7 @@ namespace SplatXR
 
             meshRenderer = GetComponent<MeshRenderer>();
 
-            meshRenderer.forceRenderingOff = false;
+            if (Library == null) meshRenderer.forceRenderingOff = false;
             meshRenderer.allowOcclusionWhenDynamic = false;
             meshRenderer.bounds = new Bounds(Vector3.zero, Vector3.one * 10000f);
             LoadFromCSV();
@@ -223,7 +228,8 @@ namespace SplatXR
             if (splatFilePath == null)
             {
                 if (mesh != null) mesh.Clear();
-                Debug.LogError("Assign a SplatXR CSV or binary asset in the inspector.");
+                if (!TryGetComponent<QuestSceneLibrary>(out _))
+                    Debug.LogError("Assign a SplatXR CSV or binary asset in the inspector.");
                 return;
             }
 
@@ -286,24 +292,30 @@ namespace SplatXR
 
         private string QuestFallbackMessage => BufferedOnly ? "Mesh fallback disabled." : "Using mesh renderer.";
 
+        internal void PackageReady()
+        {
+            ReleaseQuestRenderer();
+            ClearMeshData();
+            binaryCount = 0;
+            lastCsvFile = null; // Reopen the inspector asset if the library is disabled.
+            if (mesh != null && mesh.vertexCount != 0) mesh.Clear();
+        }
+
         private bool TryRenderQuest()
         {
-            if (!useQuestRenderer)
+            bool library = UseLibrary;
+            if (!useQuestRenderer && !library)
             {
                 questFailed = false;
                 blockedLod = null;
                 incompatibleQuestShader = null;
                 return false;
             }
-            if (questFailed || !Application.IsPlaying(gameObject) ||
-                LoadedSplatCount == 0 || meshRenderer == null)
-                return false;
-
-            // An invalid assigned hierarchy is recoverable. Avoid repeated hashing
-            // while hidden, but retry on a new asset, source reload or policy change.
-            if (BufferedOnly && blockedLod != null && blockedLod == questLod)
-                return false;
-            blockedLod = null;
+            if (!Application.IsPlaying(gameObject) || meshRenderer == null) return false;
+            // Do not let an invalid inspector asset block an independent prepared scene.
+            bool canUseAsset = useQuestRenderer && !questFailed && LoadedSplatCount != 0 &&
+                !(BufferedOnly && blockedLod != null && blockedLod == questLod);
+            if (!canUseAsset && !library) return false;
 
             var camera = Camera.main;
             if (camera == null) return false;
@@ -327,7 +339,9 @@ namespace SplatXR
             {
                 var source = meshRenderer.sharedMaterial;
                 var shader = source != null ? source.shader : null;
-                if (shader == null || shader == incompatibleQuestShader) return false;
+                if (library && Library.Draw(camera, source, left, right)) return true;
+                if (!canUseAsset || shader == null || shader == incompatibleQuestShader) return false;
+                blockedLod = null;
 
                 if (questRenderer != null && (questRenderer.Packed != questPacked || loadedLod != questLod ||
                     !ReferenceEquals(left, loadedLeft) || !ReferenceEquals(right, loadedRight) ||
@@ -394,12 +408,7 @@ namespace SplatXR
                         covariances3_6, binaryCount > 0 ? questInitializationBudgetMs : 0f))
                         return true;
                 }
-                if (meshRenderer.enabled && !meshRenderer.forceRenderingOff)
-                    questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
-                        Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                        Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
-                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
-                        questPrioritizeLocalDetail);
+                DrawQuest(questRenderer, camera, source, left, right);
                 return true;
             }
             catch (System.Exception exception)
@@ -410,9 +419,21 @@ namespace SplatXR
             }
         }
 
+        internal void DrawQuest(QuestSplatRenderer target, Camera camera, Material source, Camera left, Camera right,
+            bool prepareHidden = false)
+        {
+            bool submit = meshRenderer.enabled && !meshRenderer.forceRenderingOff;
+            if (submit || prepareHidden)
+                target.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
+                    Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
+                    Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
+                    questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
+                    questPrioritizeLocalDetail, submit);
+        }
+
         private void Update()
         {
-            deferPortal = useQuestRenderer && questUsePortalPair && Application.IsPlaying(gameObject);
+            deferPortal = (useQuestRenderer || UseLibrary) && questUsePortalPair && Application.IsPlaying(gameObject);
             if (!deferPortal) RenderFrame();
         }
 
@@ -427,15 +448,15 @@ namespace SplatXR
         {
             bool csvFileChanged = splatFilePath != lastCsvFile;
 #if UNITY_EDITOR
-            if (QuestInitializing && (preparingSourceHash != ImportHash(splatFilePath) ||
+            if (questRenderer != null && !questRenderer.Ready && (preparingSourceHash != ImportHash(splatFilePath) ||
                 preparingLodHash != ImportHash(questLod))) csvFileChanged = true;
 #endif
-            if (csvFileChanged)
+            if (csvFileChanged && Library?.Current == null)
             {
                 LoadFromCSV();
                 lastCsvFile = splatFilePath;
             }
-            if (TryRenderQuest()) return;
+            if (TryRenderQuest() || Library?.Current != null) return;
             ReleaseQuestRenderer();
             if (useQuestRenderer && BufferedOnly && Application.IsPlaying(gameObject))
             {
@@ -866,20 +887,21 @@ namespace SplatXR
             enableCropping = enabled;
         }
     
-        public int LoadedSplatCount => positions?.Length ?? binaryCount;
+        public int LoadedSplatCount => Library?.OriginalCount ?? positions?.Length ?? binaryCount;
 
         public int GetVisibleSplatCount()
         {
             int total = LoadedSplatCount;
             if (!enableCropping || total == 0) return total;
             QuestSplatBinary.View view = default;
-            if (positions == null && (!QuestSplatBinary.TryOpen(splatFilePath, out view) ||
+            var prepared = Library?.Centers;
+            if (prepared == null && positions == null && (!QuestSplatBinary.TryOpen(splatFilePath, out view) ||
                 view.Count != total)) return 0;
             int count = 0;
             for (int i = 0; i < total; i++)
             {
-                Vector3 pos = positions == null ? view.GetPosition(i) : positions[i];
-                pos.x = -pos.x;
+                Vector3 pos = prepared != null ? prepared[i] : positions == null ? view.GetPosition(i) : positions[i];
+                if (prepared == null) pos.x = -pos.x;
                 if (IsPositionWithinCropBounds(pos))
                     count++;
             }

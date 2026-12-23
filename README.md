@@ -110,6 +110,38 @@ Select **Base Renderer** and check **Quest Renderer (Experimental)** in the buil
 
 The renderer uploads static attributes once in chunks of up to 16,384 records. A worker checks blocks of up to 256 against both eye frusta, tests individual bounds and cropping, then uses a stable 16-bit counting sort on distance from the head. Only the resulting 32-bit IDs are uploaded to alternating buffers. For the main camera, one instanced quad draw uses the same order for both eyes and projects each eye separately.
 
+#### Prepare scenes in Unity and switch files on the headset
+
+1. Open **SplatXR > Prepare Quest Scenes**. Drag files or folders into the window. Choose the source up axis, scale and offset. The batch shares this transform. Use separate batches for different coordinate systems. Inspect a known direction and object size before shipping.
+2. Select an output folder outside `Assets` and `Packages`, for example `Build/QuestScenes`. Choose **Prepare .sxrq Packages**. Each input gets a separate file with packed originals, three spatial detail levels, local priorities, raster estimates and the original index mapping. Existing files are preserved. A failed input does not discard other completed files.
+3. Add **Quest Scene Library** to the GameObject with **Base Renderer Splat XR**. Assign a supported SplatXR material on the Mesh Renderer and use a camera tagged `MainCamera`. The library always uses packed buffered rendering. The inspector CSV or binary is optional and can provide a starting scene. Its separate Quest Renderer toggle and baked assets still work independently.
+4. Start the app once to create `Application.persistentDataPath/SplatXR`. Copy the completed packages there. For Quest builds, this is typically `/sdcard/Android/data/<application-id>/files/SplatXR`. Example for an app installed on your own development headset, replacing `com.example.viewer` with its Android application ID. Copy to a temporary name and rename after transfer so the file list only shows complete packages. Use a fresh name for every revision.
+
+```sh
+adb push orchard.sxrq /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.part
+adb shell mv -n /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.part /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.sxrq
+```
+
+5. Choose **Initial File** (a file name only) or leave **Load First On Enable** on for the first file in ordinal name order. Bind controller or UI events to `NextScene()`, `PreviousScene()` or `LoadScene(string fileName)`. In Play Mode the library inspector shows the local folder, files and status. `Refresh()` updates `Files`. Copying files into the app directory needs no app rebuild. Keep your original exports outside the app directory.
+
+**Supported inputs**
+
+| Input | Interpretation |
+|---|---|
+| Binary little-endian 3DGS PLY | XYZ, DC color, log scales, WXYZ rotation and logit opacity. An explicit `opacity_linear` takes precedence. |
+| PlayCanvas compressed PLY | Chunk ranges and packed position, rotation, scale and color. |
+| Headerless `.splat` | 32-byte records with XYZ, linear scales, RGBA and byte-coded WXYZ. |
+| SplatXR `.csv` or `.bytes` | Existing SplatXR columns or binary snapshot in source space, with covariance and linear opacity. |
+
+This workflow renders base color. It skips higher spherical harmonics and preserves faint originals. The transform rotates and scales the ellipsoid as well as its center, followed by SplatXR's X reflection exactly once. Use a supported export for ASCII PLY, SOG, SPZ or KSPLAT inputs. The decoders add no external libraries. Check the rights to each source scan separately.
+
+**Runtime behavior**
+
+- The reader validates sizes, layout, values, index mapping and SHA-256 on a worker. Use trusted data. The digest detects copying errors and does not authenticate a publisher. `Upload Budget Ms` is a soft per-frame target for uploading packed chunks. Buffer allocation, GC and the first order can still cause longer frames.
+- The previous view stays active during preparation. A failed or cancelled load keeps it. The latest request wins. Watch `IsLoading`, `PendingFile`, `CurrentFile` and `LastError`. A valid camera and supported material are required for the switch. `CancelLoad()` abandons the request and `ClearScene()` releases the prepared scene. The `sceneChanged` event carries the file name when the first selection is ready, even if the current view contains zero visible splats. Use it to change matching collision meshes and other scene objects. Packages contain only splat data. Portal cameras and effects use the same renderer settings as the inspector path.
+- The file uses about 52 MB per million originals. It loads fully into memory. During a switch the current scene and incoming scene can coexist, including CPU arrays and GPU buffers. Check peak memory on the device. Lowering the visible budget only reduces selection and draw costs. The file format allows at most 12,582,912 packed records including proxies across three 128 MiB pages. The actual device and available memory may impose smaller limits.
+- Start at **300,000** submitted splats, compare 200,000 and 400,000, and check estimated pixels, both eyes and frame times over several different scenes. The active count includes LoD proxies. `TryGetSourceIndex` maps an original's spatial slot to its zero-based input row. A merged proxy represents more than one source row.
+
 #### Optional portal pair in the Built-in Render Pipeline
 
 1. Set up the Blending portal as usual. Keep its two enabled perspective cameras as direct children of the camera tagged `MainCamera`, with one `BlendingPortalCamera` per eye. Include the splat layer in both eye cameras and exclude it from the main camera.
@@ -163,7 +195,7 @@ For example, a 128 MiB limit allows 4,194,304 packed records or 2,097,152 full-p
 | Original data only | 72 MB | 40 MB |
 | With all three proxy levels | ~93 MB | ~50.5 MB |
 
-These are decimal MB for the buffers alone. CPU arrays, the source asset, baked LoD, import scratch space and driver memory are additional. The entire dataset still loads at startup. The CSV parser scans spans without allocating per-field strings. The PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. Unpack compressed PLY files before import.
+These are decimal MB for the buffers alone. CPU arrays, the source asset, baked LoD, import scratch space and driver memory are additional. The entire dataset still loads at startup. The CSV parser scans spans without allocating per-field strings. The legacy PLY importer accepts unpacked little-endian float32 vertices. It treats `opacity` as a logit, and prefers `opacity_linear` when present. Linear alpha is clamped to [0, 1], which can change the appearance of merged splats. The separate Prepare Quest Scenes workflow accepts both ordinary and PlayCanvas compressed PLY files.
 
 #### Validation
 

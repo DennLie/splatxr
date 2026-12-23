@@ -15,12 +15,23 @@ namespace SplatXR
         private const int Version = 1;
         private const int GuidOffset = 16;
         private const int GuidLength = 32;
-        private const int HeaderSize = GuidOffset + GuidLength;
-        private const int BytesPerSplat = 13 * sizeof(float);
+        internal const int HeaderSize = GuidOffset + GuidLength;
+        internal const int BytesPerSplat = 13 * sizeof(float);
 
-        public static bool IsBinary(TextAsset file) => file != null && HasMagic(file.GetData<byte>());
+        public static bool IsBinary(TextAsset file)
+        {
+            Span<byte> magic = stackalloc byte[Magic.Length];
+            return file != null && CopyPrefix(file.GetData<byte>(), magic) && HasMagic(magic);
+        }
 
-        private static bool HasMagic(NativeArray<byte> bytes)
+        private static bool CopyPrefix(NativeArray<byte> bytes, Span<byte> prefix)
+        {
+            if (bytes.Length < prefix.Length) return false;
+            for (int i = 0; i < prefix.Length; ++i) prefix[i] = bytes[i];
+            return true;
+        }
+
+        private static bool HasMagic(ReadOnlySpan<byte> bytes)
         {
             if (bytes.Length < Magic.Length) return false;
             for (int i = 0; i < Magic.Length; i++)
@@ -33,13 +44,19 @@ namespace SplatXR
 
         private static bool ReadHeader(NativeArray<byte> bytes, out int count)
         {
+            Span<byte> header = stackalloc byte[HeaderSize];
+            count = 0;
+            return CopyPrefix(bytes, header) && ReadHeader(header, bytes.Length, out count);
+        }
+
+        internal static bool ReadHeader(ReadOnlySpan<byte> bytes, long length, out int count)
+        {
             count = 0;
             if (!BitConverter.IsLittleEndian || bytes.Length < HeaderSize || !HasMagic(bytes)) return false;
-            var fields = bytes.GetSubArray(8, 8).Reinterpret<int>(sizeof(byte));
-            if (fields[0] != Version) return false;
-            count = fields[1];
+            if (BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(8)) != Version) return false;
+            count = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(12));
             // Validate the entire payload with wide arithmetic before allocating anything.
-            if (count <= 0 || bytes.Length != HeaderSize + (long)count * BytesPerSplat) return false;
+            if (count <= 0 || length > int.MaxValue || length != HeaderSize + (long)count * BytesPerSplat) return false;
             bool missing = bytes[GuidOffset] == 0;
             for (int i = GuidOffset; i < HeaderSize; i++)
                 if (missing ? bytes[i] != 0 : !IsHex(bytes[i])) return false;

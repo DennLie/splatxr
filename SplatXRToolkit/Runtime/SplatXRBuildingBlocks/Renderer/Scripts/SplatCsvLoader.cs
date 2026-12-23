@@ -8,7 +8,7 @@ namespace SplatXR
     // x,y,z,opacity,f_dc_0,f_dc_1,f_dc_2,cov0,cov1,cov2,cov3,cov4,cov5
     public static class SplatCsvLoader
     {
-        private const int ColumnCount = 13;
+        internal const int ColumnCount = 13;
 
         public const int RecommendedMaxSplats = 200000;
 
@@ -118,12 +118,12 @@ namespace SplatXR
             return value;
         }
 
-        private static bool TryParseValues(ReadOnlySpan<char> line, Span<float> values)
+        internal static bool TryParseValues(ReadOnlySpan<char> line, Span<float> values, bool strict = false)
         {
-            // Missing fields yield an empty span and fail parsing. Extra columns are ignored.
+            // Only the strict stream importer requires the last field to consume the whole line.
             for (int i = 0; i < ColumnCount; i++)
             {
-                var field = TakeUntil(ref line, ',');
+                var field = strict && i == ColumnCount - 1 ? line : TakeUntil(ref line, ',');
                 if (!float.TryParse(field, NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]))
                 {
                     return false;

@@ -43,22 +43,28 @@ namespace SplatXR
 
         public QuestSplatSelection(Vector3[] centers, float[] radii, QuestLodTree tree = null,
             Vector4[] weights = null, bool deferBounds = false)
+            : this(centers, radii, tree?.OriginalIds.Length ?? centers?.Length ?? 0,
+                tree?.Cells, weights, tree?.Detail, deferBounds) { }
+
+        // Prepared scenes already store the GPU records in spatial order.
+        internal QuestSplatSelection(Vector3[] centers, float[] radii, int originalCount, QuestLodCell[] cells,
+            Vector4[] weights, float[] detail, bool deferBounds)
         {
             this.centers = centers ?? throw new ArgumentNullException(nameof(centers));
             this.radii = radii ?? throw new ArgumentNullException(nameof(radii));
             if (radii.Length != centers.Length)
                 throw new ArgumentException("Expected one radius per splat.", nameof(radii));
 
-            originalCount = tree?.OriginalIds.Length ?? centers.Length;
-            cells = tree?.Cells;
+            this.originalCount = originalCount;
+            this.cells = cells;
             Order = candidates = Array.Empty<int>();
             keys = Array.Empty<ushort>();
-            if (tree != null)
+            if (cells != null)
             {
-                planner = new QuestLodPlanner(tree.Cells, originalCount, weights, tree.Detail);
-                blocks = new Bounds[tree.Cells.Length];
-                centerBounds = new Bounds[tree.Cells.Length];
-                blockMasks = new BlockMasks[tree.Cells.Length];
+                planner = new QuestLodPlanner(cells, originalCount, weights, detail);
+                blocks = new Bounds[cells.Length];
+                centerBounds = new Bounds[cells.Length];
+                blockMasks = new BlockMasks[cells.Length];
             }
             else
             {

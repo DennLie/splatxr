@@ -124,7 +124,8 @@ namespace SplatXR
 
         public override bool RequiresConstantRepaint()
         {
-            return Application.isPlaying && target is BaseRendererSplatXR renderer && renderer.useQuestRenderer;
+            return Application.isPlaying && target is BaseRendererSplatXR renderer &&
+                (renderer.useQuestRenderer || renderer.TryGetComponent<QuestSceneLibrary>(out _));
         }
 
         public override void OnInspectorGUI()
@@ -168,7 +169,11 @@ namespace SplatXR
         {
             var quest = serializedObject.FindProperty("useQuestRenderer");
             EditorGUILayout.PropertyField(quest, new GUIContent("Quest Renderer", SplatRendererBlock.QuestRendererTooltip));
-            if (quest.hasMultipleDifferentValues || !quest.boolValue)
+            bool library = !serializedObject.isEditingMultipleObjects &&
+                ((BaseRendererSplatXR)target).TryGetComponent<QuestSceneLibrary>(out _);
+            if (library)
+                EditorGUILayout.HelpBox("The scene library always uses packed buffered rendering and its own LoD data. The Quest Renderer toggle and asset bake settings apply to the inspector file.", MessageType.Info);
+            if (!library && (quest.hasMultipleDifferentValues || !quest.boolValue))
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("sortingRate"));
                 return;
@@ -202,7 +207,7 @@ namespace SplatXR
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questBackdropStart"));
                 EditorGUI.indentLevel--;
             }
-            DrawQuestLodSettings();
+            DrawQuestLodSettings(library);
 
             var renderer = (BaseRendererSplatXR)target;
             if (!Application.isPlaying || serializedObject.isEditingMultipleObjects)
@@ -211,7 +216,11 @@ namespace SplatXR
             }
             else if (renderer.QuestInitializing)
             {
-                EditorGUILayout.HelpBox("Preparing binary splats. Drawing starts once the first complete view is ready.", MessageType.Info);
+                EditorGUILayout.HelpBox("Preparing splats. A new scene takes over once the first complete selection is ready.", MessageType.Info);
+            }
+            else if (library && !renderer.QuestRendererActive && renderer.splatFilePath == null)
+            {
+                EditorGUILayout.HelpBox("Choose a prepared scene on the Quest Scene Library component.", MessageType.Info);
             }
             else if (!renderer.QuestRendererActive && (renderer.questRequireBuffered || renderer.questUsePortalPair))
             {
@@ -225,7 +234,7 @@ namespace SplatXR
             else
             {
                 EditorGUILayout.LabelField("Quest Renderer · Active", EditorStyles.boldLabel);
-                EditorGUILayout.LabelField(new GUIContent("Submitted / Loaded", "Submitted splats are draw instances. Some may contribute no visible pixels."),
+                EditorGUILayout.LabelField(new GUIContent("Submitted / Loaded", "Submitted splats include selected originals and LoD proxies. Some may contribute no visible pixels."),
                     new GUIContent($"{renderer.QuestSubmittedCount:N0} / {renderer.LoadedSplatCount:N0}"));
                 EditorGUILayout.LabelField("Selection Time", $"{renderer.QuestSelectionMs:F2} ms");
                 EditorGUILayout.LabelField("Order Age", $"{renderer.QuestOrderAgeMs:F1} ms");
@@ -294,7 +303,7 @@ namespace SplatXR
             return null;
         }
 
-        private void DrawQuestLodSettings()
+        private void DrawQuestLodSettings(bool library)
         {
             var lod = serializedObject.FindProperty("questLod");
             using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode))
@@ -349,7 +358,7 @@ namespace SplatXR
                 }
             }
 
-            if (lod.hasMultipleDifferentValues || lod.objectReferenceValue == null) return;
+            if (!library && (lod.hasMultipleDifferentValues || lod.objectReferenceValue == null)) return;
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSplatBudget"),
                 new GUIContent("Splat Budget", "Target number of submitted splats. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPixelBudget"),
