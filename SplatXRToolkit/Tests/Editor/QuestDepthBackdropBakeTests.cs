@@ -60,6 +60,7 @@ namespace SplatXR.Tests
             Assert.AreEqual(3, asset.FarCount);
             Assert.AreEqual(4, AssetDatabase.LoadAllAssetsAtPath(path).Length);
             Assert.AreEqual(2, asset.Material.GetFloat("_DepthScale"));
+            Assert.False(asset.Material.IsKeywordEnabled("SPLATXR_DETAIL_VIEW"));
             var layers = (Texture2DArray)asset.Material.GetTexture("_Layers");
             var depth = (Texture2DArray)asset.Material.GetTexture("_InverseZ");
             Assert.AreEqual(6, layers.depth);
@@ -80,6 +81,78 @@ namespace SplatXR.Tests
             Assert.AreEqual(new Color32(0, 0, 0, 255), Pixel(depth, 0, 128, 128));
             Assert.Throws<IOException>(() => Bake(source));
             Assert.AreEqual(asset, AssetDatabase.LoadMainAssetAtPath(path));
+        }
+
+        [Test]
+        public void DualViewPreservesBothEyePairsAndExcludesTheEffectBoxAfterReimport()
+        {
+            // Focal lengths in UV units are .5 and 1, so inner offsets double.
+            var source = new[] { Splat(0, 1, 4, Vector3.forward), Splat(-4, -2, 16, Vector3.right),
+                Splat(0, 0, 1, Vector3.one), Splat(1.5f, -1.5f, 8, Vector3.up),
+                Splat(-1.25f, .75f, 4, Vector3.one) };
+            var box = new Bounds(new Vector3(-1.25f, .75f, 4), Vector3.one);
+            float previous = -1;
+            QuestDepthBackdropBaker.Bake(source, path, 2, Depths, 90, 256, .125f, (_, progress) =>
+            {
+                Assert.That(progress, Is.InRange(previous, 1f));
+                previous = progress;
+            }, box, 53.130102f);
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+            var asset = AssetDatabase.LoadAssetAtPath<QuestDepthBackdropAsset>(path);
+            Assert.AreEqual(4, AssetDatabase.LoadAllAssetsAtPath(path).Length);
+            Assert.AreEqual(5, asset.SourceCount);
+            Assert.AreEqual(3, asset.FarCount);
+            Assert.AreEqual(90f, asset.VerticalFov);
+            var mat = asset.Material;
+            Assert.True(mat.IsKeywordEnabled("SPLATXR_DETAIL_VIEW"));
+            Assert.Less((mat.GetVector("_Focal") - new Vector4(.5f, .5f, 0, 0)).magnitude, .00001f);
+            Assert.Less((mat.GetVector("_DetailProjection") - new Vector4(1, 1, 2, 0)).magnitude, .00001f);
+            var layers = (Texture2DArray)mat.GetTexture("_Layers");
+            var depth = (Texture2DArray)mat.GetTexture("_InverseZ");
+            Assert.AreEqual(12, layers.depth);
+            Assert.AreEqual(4, depth.depth);
+            Assert.True(layers.isDataSRGB);
+            Assert.False(depth.isDataSRGB);
+            Assert.AreEqual(FilterMode.Bilinear, layers.filterMode);
+            Assert.AreEqual(FilterMode.Point, depth.filterMode);
+            for (int field = 0; field < 2; ++field)
+            for (int eye = 0; eye < 2; ++eye)
+            {
+                int k = field + 1, side = eye == 0 ? 1 : -1;
+                int layer = 6 * field + eye, code = 2 * field + eye;
+                int nearX = 128 + k * 2 * side, nearY = 128 + k * 32;
+                int midX = 128 + k * (24 + side), midY = 128 - k * 24;
+                int farX = 128 - k * 32 + (eye == 0 ? field : -1), farY = 128 - k * 16;
+                Assert.Greater(Pixel(layers, layer, farX, farY).r, 200);
+                Assert.Greater(Pixel(layers, layer + 2, midX, midY).g, 200);
+                Assert.Greater(Pixel(layers, layer + 4, nearX, nearY).b, 200);
+                Assert.Greater(Pixel(layers, layer + 4, nearX, nearY).a,
+                    Pixel(layers, layer + 4, 256 - nearX, nearY).a + 80);
+                Assert.That(Pixel(depth, code, farX, farY).r, Is.EqualTo(32).Within(1));
+                Assert.That(Pixel(depth, code, midX, midY).g, Is.EqualTo(64).Within(1));
+                Assert.That(Pixel(depth, code, nearX, nearY).b, Is.EqualTo(128).Within(1));
+                int boxX = nearX - k * 40, boxY = 128 + k * 24;
+                Assert.AreEqual(0, Pixel(layers, layer + 4, boxX, boxY).a);
+                Assert.AreEqual(0, Pixel(depth, code, boxX, boxY).b);
+            }
+        }
+
+        [Test]
+        public void CanceledOrEmptyInnerViewDoesNotPublishOuterView()
+        {
+            var source = new[] { Splat(0, 0, 4, Vector3.one) };
+            Assert.Throws<OperationCanceledException>(() => QuestDepthBackdropBaker.Bake(
+                source, path, 2, Depths, 90, 256, .125f, (_, progress) =>
+                {
+                    if (progress >= .7f && progress < .95f) throw new OperationCanceledException();
+                }, detailFov: 50));
+            Assert.False(File.Exists(path));
+            Assert.False(File.Exists(path + ".meta"));
+            var ex = Assert.Throws<InvalidDataException>(() => QuestDepthBackdropBaker.Bake(
+                new[] { Splat(3.2f, 0, 4, Vector3.one) }, path, 2, Depths, 90, 256, .125f, null, detailFov: 50));
+            StringAssert.Contains("inner", ex.Message);
+            Assert.False(File.Exists(path));
+            Assert.False(File.Exists(path + ".meta"));
         }
 
         [Test]

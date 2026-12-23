@@ -7,7 +7,7 @@ using Object = UnityEngine.Object;
 
 namespace SplatXR
 {
-    // One static view with three transparent layers. Keep the source unmodified
+    // Three transparent layers per field of view. Keep the source unmodified
     // so the full renderer can still be used for animation and other viewpoints.
     internal static class QuestDepthBackdropBaker
     {
@@ -15,13 +15,15 @@ namespace SplatXR
 
         internal static void Bake(QuestSplatData[] source, string assetPath, float start,
             Vector3 planes, float verticalFov, int resolution, float eyeSeparation,
-            Action<string, float> progress, Bounds? effectBox = null)
+            Action<string, float> progress, Bounds? effectBox = null, float detailFov = 0f)
         {
             if (source == null || source.Length == 0) throw new ArgumentException("Expected a non-empty source.");
             if (effectBox.HasValue && !QuestDepthBackdropWindow.ValidBox(effectBox.Value))
                 throw new ArgumentOutOfRangeException(nameof(effectBox));
             if (!QuestDepthBackdropWindow.ValidSettings(start, planes, verticalFov, resolution, eyeSeparation))
                 throw new ArgumentOutOfRangeException(nameof(planes));
+            if (!QuestDepthBackdropWindow.ValidDetailFov(detailFov, verticalFov))
+                throw new ArgumentOutOfRangeException(nameof(detailFov), "Use 0 to disable the inner view or choose 25° ≤ inner FOV < outer FOV.");
             if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.Ordinal) ||
                 !assetPath.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) || assetPath.Contains('\\') ||
                 assetPath.Contains("//") || assetPath.Contains("/./") || assetPath.Contains("/../") ||
@@ -37,6 +39,10 @@ namespace SplatXR
             if (!bakeShader || !shader || !bakeShader.isSupported || !shader.isSupported ||
                 ShaderUtil.ShaderHasError(bakeShader) || ShaderUtil.ShaderHasError(shader))
                 throw new NotSupportedException("Check the depth backdrop shaders in the current graphics API.");
+            bool dual = detailFov > 0;
+            if (dual && (shader.FindPropertyIndex("_DetailProjection") < 0 ||
+                !shader.keywordSpace.FindKeyword("SPLATXR_DETAIL_VIEW").isValid))
+                throw new NotSupportedException("The current backdrop shader does not support a second field of view.");
 
             void RequireFreePath()
             {
@@ -57,12 +63,12 @@ namespace SplatXR
             bool saved = false;
             try
             {
-                layers = new Texture2DArray(resolution, resolution, 6, TextureFormat.RGBA32, false, false)
+                layers = new Texture2DArray(resolution, resolution, dual ? 12 : 6, TextureFormat.RGBA32, false, false)
                 { name = "Stereo layers", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
-                depth = new Texture2DArray(resolution, resolution, 2, TextureFormat.RGBA32, false, true)
+                depth = new Texture2DArray(resolution, resolution, dual ? 4 : 2, TextureFormat.RGBA32, false, true)
                 { name = "Inverse depths", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
                 Render(bakeShader, source, sorted, count, layers, depth, depthScale, planes,
-                    verticalFov, eyeSeparation, progress);
+                    verticalFov, detailFov, eyeSeparation, progress);
                 progress?.Invoke("Saving depth backdrop", .99f);
                 layers.Apply(false, true);
                 depth.Apply(false, true);
@@ -70,6 +76,12 @@ namespace SplatXR
                 material.SetTexture("_Layers", layers);
                 material.SetTexture("_InverseZ", depth);
                 material.SetVector("_Focal", new Vector4(focal, focal, 0, 0));
+                if (dual)
+                {
+                    float focalDetail = .5f / Mathf.Tan(detailFov * (Mathf.Deg2Rad * .5f));
+                    material.SetVector("_DetailProjection", new Vector4(focalDetail, focalDetail, start, 0));
+                    material.EnableKeyword("SPLATXR_DETAIL_VIEW");
+                }
                 material.SetVector("_Planes", new Vector4(planes.z, planes.y, planes.x, eyeSeparation));
                 material.SetFloat("_DepthScale", depthScale);
                 asset = ScriptableObject.CreateInstance<QuestDepthBackdropAsset>();
@@ -129,7 +141,7 @@ namespace SplatXR
 
         private static void Render(Shader shader, QuestSplatData[] source, long[] order, int count,
             Texture2DArray layers, Texture2DArray depths, float depthScale, Vector3 planes, float fov,
-            float separation, Action<string, float> progress)
+            float detailFov, float separation, Action<string, float> progress)
         {
             int side = layers.width, capacity = Math.Min(Chunk, count);
             int[] ends = { 0, 0, count };
@@ -157,11 +169,8 @@ namespace SplatXR
                 depth = RenderTexture.GetTemporary(side, side, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
                 var targets = new RenderTargetIdentifier[] { color, depth };
                 read = new Texture2D(side, side, TextureFormat.RGBAFloat, false, true);
-                var lens = Matrix4x4.Perspective(fov, 1, .001f, 1000000);
                 bake = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
                 bake.SetMatrix("_SplatLocalToWorld", Matrix4x4.identity);
-                bake.SetMatrix("_BakeLens", lens);
-                bake.SetMatrix("_BakeProjection", GL.GetGPUProjectionMatrix(lens, true));
                 bake.SetVector("_BakeScreen", new Vector4(side, side, 0, 0));
                 bake.SetBuffer("_SplatOrder", identity);
                 bake.SetBuffer("_SplatData", buffer);
@@ -172,8 +181,18 @@ namespace SplatXR
                     bake.SetFloat(key, 1f);
                 var pixels = new Color32[side * side];
                 var codes = new Color32[pixels.Length];
-                for (int eye = 0; eye < 2; ++eye)
+                // Outer L/R first, then optional inner L/R. Reuse the sorted ranges,
+                // render targets, GPU buffers and readback storage for all four passes.
+                for (int slice = 0; slice < depths.depth; ++slice)
                 {
+                    int eye = slice % 2;
+                    bool detail = slice >= 2;
+                    if (eye == 0)
+                    {
+                        var lens = Matrix4x4.Perspective(detail ? detailFov : fov, 1, .001f, 1000000);
+                        bake.SetMatrix("_BakeLens", lens);
+                        bake.SetMatrix("_BakeProjection", GL.GetGPUProjectionMatrix(lens, true));
+                    }
                     float x = (eye == 0 ? -.5f : .5f) * separation;
                     var view = Matrix4x4.Scale(new Vector3(1, 1, -1)) * Matrix4x4.Translate(new Vector3(-x, 0, 0));
                     bake.SetMatrix("_BakeView", view);
@@ -189,7 +208,8 @@ namespace SplatXR
                         Graphics.ExecuteCommandBuffer(commands);
                         for (int offset = first; offset < end; offset += capacity)
                         {
-                            progress?.Invoke("Rendering stereo background", .08f + .88f * (eye + (float)offset / count) * .5f);
+                            progress?.Invoke(detail ? "Rendering inner detail" : "Rendering stereo background",
+                                .08f + .88f * (slice + (float)offset / count) / depths.depth);
                             int n = Math.Min(capacity, end - offset);
                             for (int i = 0; i < n; ++i)
                                 packed[i] = new QuestPackedSplatData(source[(int)order[offset + i]]);
@@ -201,12 +221,14 @@ namespace SplatXR
                             Graphics.ExecuteCommandBuffer(commands);
                         }
                         visible |= ReadLayer(color, depth, read, pixels, codes, band);
-                        layers.SetPixels32(pixels, 2 * band + eye);
+                        layers.SetPixels32(pixels, (detail ? 6 : 0) + 2 * band + eye);
                         first = end;
                     }
                     if (!visible)
-                        throw new InvalidDataException("The selected view has an empty eye. Check the orientation and start depth.");
-                    depths.SetPixels32(codes, eye);
+                        throw new InvalidDataException(detail
+                            ? "The inner view has an empty eye. Widen the inner FOV, adjust the camera or disable the detail view."
+                            : "The selected view has an empty eye. Check the orientation and start depth.");
+                    depths.SetPixels32(codes, slice);
                 }
             }
             finally

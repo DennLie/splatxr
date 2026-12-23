@@ -122,6 +122,30 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void OptionalDetailViewKeepsCustomAnglesAndReportsRawTextureSizes()
+        {
+            Assert.AreEqual((110f, 75f), QuestDepthBackdropWindow.InitialFields(75f));
+            Assert.AreEqual(92f, QuestDepthBackdropWindow.InitialFields(92f).outer);
+            Assert.AreEqual(25f, QuestDepthBackdropWindow.InitialFields(25f).inner);
+            Assert.AreEqual(35684352L, QuestDepthBackdropWindow.TextureBytes(1056, false));
+            Assert.AreEqual(71368704L, QuestDepthBackdropWindow.TextureBytes(1056, true));
+            Assert.AreEqual(256L * 1024 * 1024, QuestDepthBackdropWindow.TextureBytes(2048, true));
+        }
+
+        [Test]
+        public void ZeroDisablesTheDetailViewAndEnabledValuesMustFitInsideTheOuterView()
+        {
+            Assert.True(QuestDepthBackdropWindow.ValidDetailFov(0, 25));
+            Assert.True(QuestDepthBackdropWindow.ValidDetailFov(25, 25.01f));
+            foreach (float invalid in new[] { -1f, 24.9f, 90f, 91f, float.NaN, float.PositiveInfinity })
+            {
+                Assert.False(QuestDepthBackdropWindow.ValidDetailFov(invalid, 90));
+                Assert.Throws<ArgumentOutOfRangeException>(() => QuestDepthBackdropBaker.Bake(
+                    new[] { Original(8) }, "", 2, new Vector3(4, 8, 16), 90, 256, .064f, null, detailFov: invalid));
+            }
+        }
+
+        [Test]
         public void SquareCaptureLimitsAndDepthOrderAreChecked()
         {
             bool Valid(float x = 6, float y = 8, float fov = 75, int size = 1056, float eyes = .064f) =>

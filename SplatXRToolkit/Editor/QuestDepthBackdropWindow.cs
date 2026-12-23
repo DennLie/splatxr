@@ -14,6 +14,8 @@ namespace SplatXR
         [SerializeField] private int up, resolution = 1056;
         [SerializeField] private Vector3 offset, cameraEuler;
         [SerializeField] private float scale = 1f, start = 6f, verticalFov = 75f, eyeSeparation = .064f;
+        [SerializeField] private bool detailView;
+        [SerializeField] private float outerFov, detailFov;
         [SerializeField] private Vector3 planes = new Vector3(8, 16, 32);
         [SerializeField] private bool separateEffect;
         [SerializeField] private Bounds effectBox = new Bounds(new Vector3(0, 0, 8), new Vector3(2, 3, 2));
@@ -60,8 +62,18 @@ namespace SplatXR
             EditorGUILayout.Space();
             start = EditorGUILayout.FloatField("Backdrop starts at Z", start);
             planes = EditorGUILayout.Vector3Field("Depths (near, middle, far)", planes);
-            verticalFov = EditorGUILayout.Slider("Vertical FOV (degrees)", verticalFov, 25f, 130f);
+            detailView = EditorGUILayout.ToggleLeft("Add a sharper inner view", detailView);
+            if (detailView)
+            {
+                // Initialize once. Toggling preserves both the single and dual settings.
+                if (outerFov == 0) (outerFov, detailFov) = InitialFields(verticalFov);
+                outerFov = EditorGUILayout.Slider("Outer vertical FOV (°)", outerFov, 25f, 130f);
+                detailFov = EditorGUILayout.Slider("Inner vertical FOV (°)", detailFov, 25f, 130f);
+            }
+            else verticalFov = EditorGUILayout.Slider("Vertical FOV (degrees)", verticalFov, 25f, 130f);
             resolution = EditorGUILayout.IntSlider("Square side (pixels)", resolution, 256, 2048);
+            long bytes = TextureBytes(resolution, detailView);
+            EditorGUILayout.LabelField("Texture data only", $"{bytes:N0} bytes ({bytes / 1048576d:N2} MiB)");
             eyeSeparation = EditorGUILayout.FloatField("Eye separation (m)", eyeSeparation);
 
             EditorGUILayout.Space();
@@ -76,9 +88,14 @@ namespace SplatXR
             }
             if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
             EditorGUILayout.LabelField("The backdrop goes in Assets. Save live .sxrq packages outside Assets and Packages.", EditorStyles.wordWrappedLabel);
-            bool valid = ValidSettings(start, planes, verticalFov, resolution, eyeSeparation);
+            bool valid = ValidSettings(start, planes, detailView ? outerFov : verticalFov, resolution, eyeSeparation);
             if (!valid)
                 EditorGUILayout.HelpBox("Use 0 < start ≤ near < middle < far and an eye separation above 0 and up to 0.2 m.", MessageType.Warning);
+            if (detailView && !ValidDetailFov(detailFov, outerFov))
+            {
+                valid = false;
+                EditorGUILayout.HelpBox("The inner FOV must be at least 25° and smaller than the outer FOV.", MessageType.Warning);
+            }
             using (new EditorGUI.DisabledScope(!valid || (separateEffect && !ValidBox(effectBox)) || string.IsNullOrEmpty(input) || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 if (GUILayout.Button("Prepare Depth Backdrop", GUILayout.Height(28))) Prepare();
@@ -91,6 +108,15 @@ namespace SplatXR
             start > 0 && start <= depths.x && depths.x < depths.y && depths.y < depths.z &&
             float.IsFinite(depths.z) && fov >= 25f && fov <= 130f && size >= 256 && size <= 2048 &&
             separation > 0 && separation <= .2f;
+
+        internal static (float outer, float inner) InitialFields(float single) =>
+            single == 75f || single == 25f ? (110f, single) : (single, Mathf.Clamp(single * (75f / 110f), 25f, 75f));
+
+        internal static bool ValidDetailFov(float detail, float outer) =>
+            detail == 0f || (detail >= 25f && detail < outer);
+
+        // Per view: six color and two inverse-depth RGBA32 slices, without mipmaps.
+        internal static long TextureBytes(int size, bool dual) => 4L * size * size * (dual ? 16 : 8);
 
         internal static (Quaternion rotation, Vector3 translation) Alignment(int axis, Vector3 shift, Vector3 angles)
         {
@@ -235,8 +261,8 @@ namespace SplatXR
                     Publish(nearPath, near, effectPath, effect, () =>
                     {
                         Progress("Preparing stereo backdrop", .6f);
-                        QuestDepthBackdropBaker.Bake(source, asset, start, planes, verticalFov, resolution, eyeSeparation,
-                            (step, t) => Progress(step, .6f + .4f * t), box);
+                        QuestDepthBackdropBaker.Bake(source, asset, start, planes, detailView ? outerFov : verticalFov,
+                            resolution, eyeSeparation, (step, t) => Progress(step, .6f + .4f * t), box, detailView ? detailFov : 0f);
                         baked = true;
                     }, Progress);
                 }

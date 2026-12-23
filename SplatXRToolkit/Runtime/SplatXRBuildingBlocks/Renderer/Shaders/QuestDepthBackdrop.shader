@@ -5,6 +5,7 @@ Shader "SplatXR/QuestDepthBackdrop"
         [NoScaleOffset] _Layers ("Premultiplied layers (Far L/R, Mid L/R, Near L/R)", 2DArray) = "" {}
         [NoScaleOffset] _InverseZ ("Linear inverse depth (Left, Right)", 2DArray) = "" {}
         _Focal ("Focal length in UV units (X, Y)", Vector) = (0.5, 0.5, 0, 0)
+        [HideInInspector] _DetailProjection ("Inner focal XY and minimum source Z", Vector) = (0, 0, 0, 0)
         _Planes ("Anchor Z (Far, Mid, Near) and eye separation", Vector) = (32, 24, 16, 0.064)
         _DepthScale ("Inverse depth scale in anchor units", Float) = 2
         [HideInInspector] _BackdropTint ("Linear RGB and opacity", Vector) = (1,1,1,1)
@@ -33,6 +34,7 @@ Shader "SplatXR/QuestDepthBackdrop"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile_local_fragment _ SPLATXR_DETAIL_VIEW
             #include "UnityCG.cginc"
 
             // Clamp both arrays. Use bilinear sRGB color and point-filtered
@@ -42,6 +44,9 @@ Shader "SplatXR/QuestDepthBackdrop"
             float4x4 _WorldToAnchor;
             float4 _Focal;
             float4 _Planes;
+            #if defined(SPLATXR_DETAIL_VIEW)
+                float4 _DetailProjection;
+            #endif
             float _DepthScale;
             float _MonoEye;
             float4 _BackdropTint;
@@ -99,6 +104,41 @@ Shader "SplatXR/QuestDepthBackdrop"
                 return rgba * (edge.x * edge.y * forward);
             }
 
+            // The optional detailed view follows the wide view in both arrays.
+            // Each view uses three L/R color pairs and one L/R depth pair.
+            float4 sampleView(float2 slope, float2 shift, float eye, float originZ, float2 focal, float view)
+            {
+                float depthSlice = eye + 2.0 * view;
+                float first = eye + 6.0 * view;
+                // Ray at anchor depth z, projected from the selected bake eye:
+                // uv(z) = baseUV + deltaUV / z. Translation along Z matters too.
+                float2 baseUV = 0.5 + focal * slope;
+                float2 deltaUV = focal * shift;
+                float3 nominal = rcp(max(_Planes.xyz, 1e-30));
+                float3 code;
+                code.x = probe(baseUV + deltaUV * nominal.x, depthSlice).r;
+                code.y = probe(baseUV + deltaUV * nominal.y, depthSlice).g;
+                code.z = probe(baseUV + deltaUV * nominal.z, depthSlice).b;
+
+                // Linear UNorm depth stores _DepthScale / z. A missing code
+                // or an invalid scale keeps the nominal depth of that layer.
+                float invScale = _DepthScale > 0.0 ? rcp(_DepthScale) : 0.0;
+                float3 decoded = code * (isfinite(invScale) ? invScale : 0.0);
+                float3 invZ = lerp(nominal, decoded, sign(decoded));
+                float3 forward = 1.0 - step(1.0, originZ * invZ);
+                uint width, height, slices;
+                _Layers.GetDimensions(width, height, slices);
+                float2 size = float2(width, height);
+                float4 farRGBA = layer(baseUV + deltaUV * invZ.x, first, size, forward.x);
+                float4 midRGBA = layer(baseUV + deltaUV * invZ.y, first + 2.0, size, forward.y);
+                float4 nearRGBA = layer(baseUV + deltaUV * invZ.z, first + 4.0, size, forward.z);
+                farRGBA.rgb *= _LayerGains.x;
+                midRGBA.rgb *= _LayerGains.y;
+                nearRGBA.rgb *= _LayerGains.z;
+                float4 behind = midRGBA + farRGBA * (1.0 - midRGBA.a);
+                return nearRGBA + behind * (1.0 - nearRGBA.a);
+            }
+
             float4 frag(Varyings i) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
@@ -112,33 +152,26 @@ Shader "SplatXR/QuestDepthBackdrop"
                 if (i.ray.z <= 0.0) return 0.0;
                 float2 slope = i.ray.xy / i.ray.z;
                 float2 bakedEye = float2((eye - 0.5) * _Planes.w, 0.0);
-                // Ray at anchor depth z, projected from the selected bake eye:
-                // uv(z) = baseUV + deltaUV / z. Translation along Z matters too.
-                float2 baseUV = 0.5 + _Focal.xy * slope;
-                float2 deltaUV = _Focal.xy * (i.origin.xy - bakedEye - slope * i.origin.z);
-                float3 nominal = rcp(max(_Planes.xyz, 1e-30));
-                float3 code;
-                code.x = probe(baseUV + deltaUV * nominal.x, eye).r;
-                code.y = probe(baseUV + deltaUV * nominal.y, eye).g;
-                code.z = probe(baseUV + deltaUV * nominal.z, eye).b;
-
-                // Linear UNorm depth stores _DepthScale / z. A missing code
-                // or an invalid scale keeps the nominal depth of that layer.
-                float invScale = _DepthScale > 0.0 ? rcp(_DepthScale) : 0.0;
-                float3 decoded = code * (isfinite(invScale) ? invScale : 0.0);
-                float3 invZ = lerp(nominal, decoded, sign(decoded));
-                float3 forward = 1.0 - step(1.0, i.origin.z * invZ);
-                uint width, height, slices;
-                _Layers.GetDimensions(width, height, slices);
-                float2 size = float2(width, height);
-                float4 farRGBA = layer(baseUV + deltaUV * invZ.x, eye, size, forward.x);
-                float4 midRGBA = layer(baseUV + deltaUV * invZ.y, eye + 2.0, size, forward.y);
-                float4 nearRGBA = layer(baseUV + deltaUV * invZ.z, eye + 4.0, size, forward.z);
-                farRGBA.rgb *= _LayerGains.x;
-                midRGBA.rgb *= _LayerGains.y;
-                nearRGBA.rgb *= _LayerGains.z;
-                float4 behind = midRGBA + farRGBA * (1.0 - midRGBA.a);
-                float4 result = nearRGBA + behind * (1.0 - nearRGBA.a);
+                float2 shift = i.origin.xy - bakedEye - slope * i.origin.z;
+                #if defined(SPLATXR_DETAIL_VIEW)
+                    // The lookup moves along a line in inverse depth. Keep both
+                    // endpoints inside the inner image, including a lateral step.
+                    float2 inner = _DetailProjection.xy;
+                    float2 limit = slope + shift / max(_DetailProjection.z, 1e-6);
+                    float2 extent = max(abs(slope), abs(limit)) * inner;
+                    float r = max(extent.x, extent.y);
+                    float useDetail = r < 0.49 ? 1.0 : 0.0;
+                    float2 focal = useDetail > 0.0 ? inner : _Focal.xy;
+                    float4 result = sampleView(slope, shift, eye, i.origin.z, focal, useDetail);
+                    // Crossfade whole premultiplied images in a narrow overlap.
+                    UNITY_BRANCH if (r > 0.43 && r < 0.49)
+                    {
+                        float4 wide = sampleView(slope, shift, eye, i.origin.z, _Focal.xy, 0.0);
+                        result = lerp(result, wide, smoothstep(0.43, 0.49, r));
+                    }
+                #else
+                    float4 result = sampleView(slope, shift, eye, i.origin.z, _Focal.xy, 0.0);
+                #endif
                 result.rgb *= _BackdropTint.rgb;
                 return result * _BackdropTint.a;
             }
