@@ -392,6 +392,22 @@ v2f vert (appdata v)
     float2 eigenVector1 = all(axis == 0.0) ? float2(1.0, 0.0) : normalize(axis);
     float2 eigenVector2 = float2(eigenVector1.y, -eigenVector1.x);
 
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && defined(SPLATXR_FILTER_THIN)
+    // Keep the original axis direction. Broaden the thinnest projections and
+    // shorten the other axis without swapping them. Before trimming, capping
+    // and compositing, integrated opacity scales as alpha * sqrt(lambda1 * lambda2).
+    const float minVariance = 0.18;
+    if (eigenValue2 < minVariance)
+    {
+        float ratio = eigenValue2 / minVariance;
+        float shrink = max(sqrt(ratio), minVariance / eigenValue1);
+        eigenValue1 *= shrink;
+        eigenValue2 = minVariance;
+        o.colorOpacity.a *= sqrt(ratio / shrink);
+        if (o.colorOpacity.a < 1.0 / 255.0) return o;
+    }
+#endif
+
     float sqrt8 = sqrt(8.0);
     float2 basisVector1 = eigenVector1 * min(sqrt8 * sqrt(eigenValue1), 1024.0);
     float2 basisVector2 = eigenVector2 * min(sqrt8 * sqrt(eigenValue2), 1024.0);

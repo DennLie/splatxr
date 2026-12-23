@@ -1312,6 +1312,113 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator PackedThinFilterChangesOnlySmallAxesAndCanBeDisabled() => CheckThinFilter(true);
+
+        [UnityTest]
+        public IEnumerator ThinFilterLeavesUnpackedDrawsAlone() => CheckThinFilter(false);
+
+        private static IEnumerator CheckThinFilter(bool packed)
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline != null ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires the buffered renderer with floating point readback.");
+
+            // At z = 2 and a focal length of 64.5 * sqrt(3), the smaller variance
+            // of the red splat is 0.3 + 0.00003 * f^2 / 4 - sqrt(0.1) = 0.07738.
+            // Sample exactly at its center. The green splat is much wider.
+            const int size = 129;
+            var input = new TextAsset(Header +
+                "0,0,2,1,1,0,0,0.00003,0,0,0.00003,0,0.00003\n" +
+                "0.46,0,2,1,0,1,0,0.006,0,0,0.006,0,0.006\n");
+            var shader = Shader.Find("SplatXR/SplatShader");
+            var material = new Material(shader);
+            var prior = Camera.main;
+            if (prior) prior.enabled = false;
+            var camera = new GameObject("Thin splat camera").AddComponent<Camera>();
+            var target = new RenderTexture(size, size, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.tag = "MainCamera";
+            camera.targetTexture = target;
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60f;
+            camera.aspect = 1f;
+            var pixels = new Texture2D(size, size, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Thin splat scene");
+            try
+            {
+                scene.AddComponent<MeshRenderer>().sharedMaterial = material;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = true;
+                renderer.questPacked = packed;
+                Assert.IsFalse(renderer.questFilterThinSplats);
+                renderer.questTrimEdges = true;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+
+                Color[] Grab()
+                {
+                    camera.Render();
+                    var old = RenderTexture.active;
+                    try
+                    {
+                        RenderTexture.active = target;
+                        pixels.ReadPixels(new Rect(0, 0, size, size), 0, 0);
+                        return pixels.GetPixels();
+                    }
+                    finally { RenderTexture.active = old; }
+                }
+
+                const int center = size * 64 + 64;
+                yield return null;
+                Assert.IsTrue(shader.keywordSpace.FindKeyword("SPLATXR_FILTER_THIN").isValid);
+                var before = Grab();
+                Assert.Greater(before[center].r, .995f);
+                Assert.Greater(before[center - 26].g, .95f);
+                renderer.questFilterThinSplats = true;
+                yield return null;
+                var filtered = Grab();
+                Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_FILTER_THIN"));
+                if (packed)
+                {
+                    Assert.AreEqual(.81f, filtered[center].r, .012f, "Thin footprint did not change");
+                    for (int i = 0; i < before.Length; ++i)
+                        Assert.AreEqual(before[i].g, filtered[i].g, "Wide splat changed");
+                }
+                else CollectionAssert.AreEqual(before, filtered);
+                Assert.AreEqual(2, renderer.QuestSubmittedCount);
+                renderer.questFilterThinSplats = false;
+                yield return null;
+                CollectionAssert.AreEqual(before, Grab());
+                Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_BUFFERED"));
+                Assert.AreSame(shader, material.shader);
+
+                renderer.questFilterThinSplats = true;
+                material.shader = Shader.Find("SplatXR/SplatEffectRadialReveal");
+                material.SetFloat("_EffectActive", 0);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                yield return null;
+                var effect = Grab();
+                Assert.Greater(effect[center].r, .995f);
+                renderer.questFilterThinSplats = false;
+                yield return null;
+                CollectionAssert.AreEqual(effect, Grab());
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (prior) prior.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(material);
+                Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator TrimmingPreservesGaussianProfile() => CheckTrimming(false);
 
         [UnityTest]

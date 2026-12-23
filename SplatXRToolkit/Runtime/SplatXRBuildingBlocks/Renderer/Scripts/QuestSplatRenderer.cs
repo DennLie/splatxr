@@ -662,7 +662,7 @@ namespace SplatXR
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
-            QuestDisplayTiming timing = default, bool skipPixelEstimate = false)
+            QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -1021,6 +1021,11 @@ namespace SplatXR
                     properties.SetFloat(BackdropId, backdropStart > 0f ? backdropStart * backdropStart : 0f);
                 }
                 else material.DisableKeyword("SPLATXR_TRIM");
+                if (baseShader)
+                {
+                    if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
+                    else material.DisableKeyword("SPLATXR_FILTER_THIN");
+                }
                 properties.SetMatrix(MatrixId, model);
                 var renderParams = new RenderParams(material)
                 {

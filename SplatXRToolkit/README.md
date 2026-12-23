@@ -38,6 +38,8 @@ Known issues and performance tips are in the [FAQ](https://splatxr.github.io/doc
 
 ## Live LoD on Quest
 
+**Filter Thin Splats** is an optional screen-space filter for the packed base shader. When the smaller projected variance is below 0.18 square pixels, the filter widens that axis, shortens the other and reduces peak opacity. This can reduce shimmer when moving past thin details such as leaves. It can also soften fine edges and increase GPU work. Start with it off and compare the same view in motion. It takes effect on the next draw, including prepared views. The off setting uses the original vertex shader. Selection, depth order, effect shaders and unpacked draws stay unchanged. Pixel estimates still use the original footprint.
+
 If **Pixel Budget (MP)** is zero, enable **Skip Pixel Estimate** on the renderer to reduce CPU work during movement. The planner still chooses and sorts the same splats for both eyes. This switch starts off. It only skips the quad area calculation for live LoD. A positive pixel budget always enables that calculation. The inspector shows **Skipped** for orders without an estimate. Scripts can check `QuestPixelEstimateSkipped` before using `QuestEstimatedPixels`, which returns zero for those orders. Prepared views retain their baked reference cost and temporary coverage still has no estimate.
 
 ## Quest detail views (experimental)

@@ -47,6 +47,8 @@ namespace SplatXR
         public float questInitializationBudgetMs;
         [Tooltip("Shrink the bounds of faint splats to reduce raster work. Contributions below 0.5/255 alpha can be lost and accumulate across layers.")]
         public bool questTrimEdges;
+        [Tooltip("Filter very thin projections in the packed base shader. Can reduce shimmer at the cost of fine detail and extra vertex work.")]
+        public bool questFilterThinSplats;
         [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
         public float questBackdropStart;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
@@ -444,7 +446,7 @@ namespace SplatXR
                     questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
                     questPrioritizeLocalDetail, submit,
                     questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
-                    questSkipPixelEstimate);
+                    questSkipPixelEstimate, questFilterThinSplats);
         }
 
         private void Update()
