@@ -456,6 +456,52 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void MultipleLevelsFitWithOneCoverageMapAndRejectTooLittleMemory()
+        {
+            byte[] data = ThreeContributors((1.9f, .45f, .4f, .95f), (0, .1f, .3f, .95f),
+                (1.9f, .18f, 1, .95f));
+            var settings = new QuestAnchorFit.Settings { Width = 255, Height = 257, Budget = 3,
+                MaxScratchMiB = 3, AutoDiskBudget = false, ProtectCoverage = true };
+            var order = new[] { 0, 2, 1 };
+            var levels = QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2, 1 });
+            Assert.AreEqual(3, levels.Length);
+            Assert.That(levels[0].EstimatedScratchBytes, Is.InRange(2L * 1048576, 3L * 1048576));
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, levels[0].SpatialIds);
+            CollectionAssert.AreEqual(new[] { 0, 2 }, levels[1].SpatialIds);
+            CollectionAssert.IsSubsetOf(levels[2].SpatialIds, levels[1].SpatialIds);
+            settings.MaxScratchMiB = 2;
+            Assert.Throws<InvalidOperationException>(() =>
+                QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2, 1 }));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void MoreLevelsKeepIndependentResultsAndOnlyGrowByOutputSize(bool protect)
+        {
+            var plan = Inputs();
+            plan.Settings.ProtectCoverage = protect;
+            var pair = QuestDetailViewBaker.Export(package, new[] { plan }, false,
+                lowerBudgets: new[] { 500 });
+            var all = QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                lowerBudgets: new[] { 500, 301, 257, 117, 67, 25 });
+            Assert.AreEqual(7, all.Length);
+            CollectionAssert.AreEqual(pair[0].SpatialIds, all[0].SpatialIds);
+            CollectionAssert.AreEqual(pair[1].SpatialIds, all[1].SpatialIds);
+            long extra = all[0].EstimatedScratchBytes - pair[0].EstimatedScratchBytes;
+            Assert.That(extra, Is.InRange(4L * (301 + 257 + 117 + 67 + 25), 32768L));
+            for (int i = 1; i < all.Length; ++i)
+            {
+                var parent = all[i - 1];
+                var child = all[i];
+                Assert.AreNotSame(parent.SpatialIds, child.SpatialIds);
+                Assert.AreEqual(parent.Count, child.ParentCount);
+                Assert.LessOrEqual(child.Count, child.RequestedBudget);
+                CollectionAssert.IsSubsetOf(child.SpatialIds, parent.SpatialIds);
+                Assert.LessOrEqual(child.EstimatedDiskPixels, child.EffectiveDiskBudget + .001);
+            }
+        }
+
+        [Test]
         public void ChildRankingIsCancelableAndDoesNotMutateTheInput()
         {
             byte[] data = TwoContributors();

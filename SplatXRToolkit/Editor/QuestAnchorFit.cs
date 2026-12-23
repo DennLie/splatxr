@@ -180,7 +180,7 @@ namespace SplatXR
             int keep = Math.Min(candidates, settings.Budget);
             long pixels = ((settings.Width + Step - 1) / Step) * ((settings.Height + Step - 1) / Step);
             long coverage = settings.ProtectCoverage
-                ? 12L * settings.Width * settings.Height + 9L * candidates + 16L * keep : 0;
+                ? 12L * settings.Width * settings.Height : 0;
             return 1048576L + coverage + 4L * (originalCount + proxyCount) + (originalCount + 255L) / 256 +
                    4L * pixels + 20L * fullCount +
                    40L * baseCount + 36L * candidates + 20L * keep;
@@ -312,7 +312,7 @@ namespace SplatXR
         // eyes charge area. The other views defend against newly exposed silhouettes.
         static double SampleView(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order,
             Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
-            CancellationToken token, Candidate[] pool = null, bool[] chosen = null, CoveragePixel[] coverage = null,
+            CancellationToken token, Span<Candidate> pool = default, bool[] chosen = null, CoveragePixel[] coverage = null,
             ChildPixel[] child = null, bool score = false, bool protectChild = false,
             Span<CoveragePixel> local = default)
         {
@@ -529,7 +529,7 @@ namespace SplatXR
 
         // Re-evaluate the highest tier once. Its members have a different
         // neighbourhood from the original full pass or the coarse input.
-        static void RankChildren(ReadOnlySpan<Record> records, int n, Candidate[] pool,
+        static void RankChildren(ReadOnlySpan<Record> records, int n, Span<Candidate> pool,
             int[] spatialIds, int[] lookup, Settings cfg, View[] views, float[] trans,
             Action<string, float> progress, float start, float span, CancellationToken token)
         {
@@ -590,14 +590,13 @@ namespace SplatXR
         // Reserve the strongest selected contributor if the others alone leave
         // the pixel dim. Otherwise, when the entire selected sum is too low,
         // promote one discarded candidate. Rebalance under the original limits.
-        static int Protect(ReadOnlySpan<Record> records, int n, Candidate[] pool, bool[] keep,
-            Settings cfg, View[] views, CancellationToken token, bool child, float[] trans, int[] lookup)
+        static int Protect(ReadOnlySpan<Record> records, int n, Span<Candidate> pool, bool[] keep,
+            Settings cfg, View[] views, CancellationToken token, bool child, float[] trans, int[] lookup,
+            CoveragePixel[] pixels)
         {
-            var pixels = new CoveragePixel[cfg.Width * cfg.Height];
             int bumped = 0;
-            void Promote(int index)
+            void Promote(ref Candidate candidate)
             {
-                ref Candidate candidate = ref pool[index];
                 double floor = 32 + .32 * candidate.Disk;
                 if (candidate.Value >= floor) return;
                 candidate.Value = floor;
@@ -621,13 +620,13 @@ namespace SplatXR
                 foreach (ref readonly var hit in local)
                 {
                     if (hit.BestLight >= .25f && 3f * hit.KeptLight < hit.BestLight &&
-                        ++lookup[hit.Best] == 3) Promote(hit.Best);
+                        ++lookup[hit.Best] == 3) Promote(ref pool[hit.Best]);
                 }
                 for (int j = 0; j < pixels.Length; ++j)
                 {
                     ref CoveragePixel pixel = ref pixels[j];
                     if (pixel.KeptLight >= .004f || pixel.BestLight < .006f) continue;
-                    Promote(pixel.Best);
+                    Promote(ref pool[pixel.Best]);
                 }
             }
             return bumped;
@@ -782,9 +781,9 @@ namespace SplatXR
 
         // Partition only temporary scalar scores. The original spatial IDs never move.
         // Returning the first index equal to the threshold avoids another counting pass.
-        static double Threshold(double[] values, int rank, out int greater, CancellationToken token)
+        static double Threshold(double[] values, int length, int rank, out int greater, CancellationToken token)
         {
-            int lo = 0, hi = values.Length - 1;
+            int lo = 0, hi = length - 1;
             for (int depth = 0; ; ++depth)
             {
                 token.ThrowIfCancellationRequested();
@@ -812,7 +811,7 @@ namespace SplatXR
 
         static double Weight(in Candidate c, float scale) => c.Value / (1f + scale * c.Disk);
 
-        static double Select(Candidate[] pool, int requested, float scale, bool[] selected,
+        static double Select(Span<Candidate> pool, int requested, float scale, bool[] selected,
             double[] scratch, CancellationToken token, double quadScale)
         {
             token.ThrowIfCancellationRequested();
@@ -822,7 +821,7 @@ namespace SplatXR
             if (requested < count)
             {
                 for (int i = 0; i < count; ++i) scratch[i] = Weight(pool[i], scale);
-                cut = Threshold(scratch, requested - 1, out int greater, token);
+                cut = Threshold(scratch, count, requested - 1, out int greater, token);
                 ties = requested - greater;
             }
             double total = 0, quads = 0;
@@ -840,11 +839,27 @@ namespace SplatXR
             return Math.Max(total, quads * quadScale);
         }
 
-        static bool[] Trim(Candidate[] pool, Settings cfg, double limit, CancellationToken token, double quadScale = 0)
+        // Per build, never shared between anchors. Selection overwrites the active
+        // prefix on every pass, including the second pass after coverage checks.
+        sealed class TrimBuffers
+        {
+            public readonly bool[] Selected;
+            public readonly double[] Scores;
+            public Priority[] Weakest;
+
+            public TrimBuffers(int capacity)
+            {
+                Selected = new bool[capacity];
+                Scores = new double[capacity];
+            }
+        }
+
+        static bool[] Trim(Span<Candidate> pool, Settings cfg, double limit, TrimBuffers buffers,
+            CancellationToken token, double quadScale)
         {
             int count = Math.Min(cfg.Budget, pool.Length);
-            var selected = new bool[pool.Length];
-            var scores = new double[pool.Length];
+            var selected = buffers.Selected;
+            var scores = buffers.Scores;
             double total = Select(pool, count, 0f, selected, scores, token, quadScale);
             if (limit == 0 || total <= limit) return selected;
 
@@ -872,7 +887,8 @@ namespace SplatXR
 
             // The requested count is a ceiling. Large, low-value contributors may
             // still exceed the area budget even at the largest penalty.
-            var weakest = new Priority[count];
+            // Budgets and pool sizes only decrease after the first trim.
+            var weakest = buffers.Weakest ??= new Priority[count];
             int length = 0;
             for (int i = 0; i < pool.Length; ++i)
             {
@@ -904,7 +920,7 @@ namespace SplatXR
             return selected;
         }
 
-        static void Collect(ReadOnlySpan<Record> records, int n, int[] lookup, Candidate[] pool,
+        static void Collect(ReadOnlySpan<Record> records, int n, int[] lookup, Span<Candidate> pool,
             bool[] keep, int firstNew, Settings cfg, Result result, CancellationToken token)
         {
             Array.Clear(lookup, 0, lookup.Length);
@@ -956,21 +972,21 @@ namespace SplatXR
 
         // Keep only the parent list's members so changing the time budget
         // never replaces a group or reveals a different coarse approximation.
-        static Candidate[] Subset(Candidate[] pool, bool[] selected, int count, ref int insertedStart,
+        static Span<Candidate> Subset(Span<Candidate> pool, bool[] selected, int count, ref int insertedStart,
             CancellationToken cancellation)
         {
-            var next = new Candidate[count];
+            // The destination never overtakes the source. Keep order even on ties.
             int at = 0, inherited = 0;
             for (int i = 0; i < pool.Length; ++i)
             {
                 if ((i & 8191) == 0) cancellation.ThrowIfCancellationRequested();
                 if (!selected[i]) continue;
                 if (i < insertedStart) ++inherited;
-                next[at++] = pool[i];
+                pool[at++] = pool[i];
             }
             if (at != count) throw new InvalidDataException("Selection size changed while preparing a lower level.");
             insertedStart = inherited;
-            return next;
+            return pool.Slice(0, count);
         }
 
         static long AdditionalScratch(Settings cfg, int[] limits, int originals, int baseCount)
@@ -987,11 +1003,9 @@ namespace SplatXR
                 if (bytes == 0)
                     bytes += 262144L + 4L * parent +
                         20L * ((cfg.Width + Step - 1) / Step) * ((cfg.Height + Step - 1) / Step);
-                // Each subset copies at most one candidate per previous entry.
-                // Count both trims, coverage, spatial output and managed headers.
-                bytes += 4096L + 33L * parent + 20L * limit;
-                if (cfg.ProtectCoverage)
-                    bytes += 12L * cfg.Width * cfg.Height + 9L * parent + 16L * limit;
+                // All levels reuse the parent pool, trim buffers and coverage map.
+                // Only the spatial output and managed headers persist per level.
+                bytes += 4096L + 4L * limit;
                 parent = limit;
             }
             return bytes;
@@ -1056,9 +1070,11 @@ namespace SplatXR
                 SampleView(records, originalCount, fullOrder, cfg, views[i], i, views.Length, trans, fine, cancellation);
             }
             Report(progress, cancellation, "Refining visible proxy groups", .70f);
-            var candidates = Expand(records, originalCount, baseOrder, lookup, coarse, fine, cfg, result, cancellation);
+            Span<Candidate> candidates = Expand(records, originalCount, baseOrder, lookup, coarse, fine, cfg, result, cancellation);
             int insertedStart = result.BaseCount - result.ExpandedGroups;
             var results = new System.Collections.Generic.List<Result>(limits.Length + 1);
+            var buffers = new TrimBuffers(candidates.Length);
+            var pixels = cfg.ProtectCoverage ? new CoveragePixel[cfg.Width * cfg.Height] : null;
             bool[] keep = null;
             for (int level = 0; level <= limits.Length; ++level)
             {
@@ -1091,14 +1107,14 @@ namespace SplatXR
                 }
 
                 Report(progress, cancellation, $"Balancing up to {cfg.Budget} splats", start + .15f * span);
-                keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation, quadScale);
+                keep = Trim(candidates, cfg, result.EffectiveDiskBudget, buffers, cancellation, quadScale);
                 if (cfg.ProtectCoverage)
                 {
                     Report(progress, cancellation, "Checking isolated coverage across views", start + .20f * span);
                     result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views,
-                        cancellation, result.ParentCount != 0, trans, lookup);
+                        cancellation, result.ParentCount != 0, trans, lookup, pixels);
                     if (result.CoverageCandidates != 0)
-                        keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation, quadScale);
+                        keep = Trim(candidates, cfg, result.EffectiveDiskBudget, buffers, cancellation, quadScale);
                 }
                 Report(progress, cancellation, "Ordering spatial slots", start + .88f * span);
                 Collect(records, originalCount, lookup, candidates, keep, insertedStart, cfg, result, cancellation);
