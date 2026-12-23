@@ -113,6 +113,8 @@ The renderer uploads static attributes once in chunks of up to 16,384 records. A
 
 #### Prepare scenes in Unity and switch files on the headset
 
+For PlayCanvas SOG v2, use the optional [offline SOG to PLY converter](Tools/SogToPly/README.md) on your PC first. It accepts a local `.sog` archive or its unpacked scene. It needs Python, NumPy and Pillow only on the PC. Keep the original file for view-dependent color. The converter exports base color and warns when it drops higher spherical harmonics.
+
 1. Open **SplatXR > Prepare Quest Scenes**. Drag files or folders into the window. Choose the source up axis, scale and offset. The batch shares this transform. Use separate batches for different coordinate systems. Inspect a known direction and object size before shipping.
 2. Select an output folder outside `Assets` and `Packages`, for example `Build/QuestScenes`. Choose **Prepare .sxrq Packages**. Each input gets a separate file with packed originals, three spatial detail levels, local priorities, raster estimates and the original index mapping. Existing files are preserved. A failed input does not discard other completed files.
 3. Add **Quest Scene Library** to the GameObject with **Base Renderer Splat XR**. Assign a supported SplatXR material on the Mesh Renderer and use a camera tagged `MainCamera`. The library always uses packed buffered rendering. The inspector CSV or binary is optional and can provide a starting scene. Its separate Quest Renderer toggle and baked assets still work independently.
@@ -134,7 +136,7 @@ adb shell mv -n /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.pa
 | Headerless `.splat` | 32-byte records with XYZ, linear scales, RGBA and byte-coded WXYZ. |
 | SplatXR `.csv` or `.bytes` | Existing SplatXR columns or binary snapshot in source space, with covariance and linear opacity. |
 
-This workflow renders base color. It skips higher spherical harmonics and preserves faint originals. The transform rotates and scales the ellipsoid as well as its center, followed by SplatXR's X reflection exactly once. Use a supported export for ASCII PLY, SOG, SPZ or KSPLAT inputs. The decoders add no external libraries. Check the rights to each source scan separately.
+This workflow renders base color. It skips higher spherical harmonics and preserves faint originals. The transform rotates and scales the ellipsoid as well as its center, followed by SplatXR's X reflection exactly once. The Unity decoders add no external libraries. For ASCII PLY, SPZ or KSPLAT, export to a supported format first. Check the rights to each source scan separately.
 
 **Runtime behavior**
 

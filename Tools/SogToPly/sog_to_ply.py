@@ -1,0 +1,324 @@
+"""Offline SOG v2 to uncompressed Gaussian PLY for SplatXR Quest Scene Prepare."""
+import argparse
+from contextlib import contextmanager
+import io
+import json
+import ntpath
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import stat
+import sys
+import tempfile
+import warnings
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
+from zlib import error as ZlibError
+
+import numpy as np
+from PIL import Image, features
+
+
+DEFAULT_MAX_SPLATS = 9_400_000
+DEFAULT_MAX_TEXELS = 4096 * 4096
+PROPERTIES = ("x y z f_dc_0 f_dc_1 f_dc_2 opacity scale_0 scale_1 scale_2 "
+              "rot_0 rot_1 rot_2 rot_3").split()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def reserved(name):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
+
+
+def basename(name):
+    if (not isinstance(name, str) or not name or name.endswith((".", " ")) or
+            any(ord(c) < 32 or c in '/\\:*?"<>|' for c in name) or
+            reserved(name)):
+        raise ValueError(f"Expected a local filename, got {name!r}")
+    return name
+
+
+@contextmanager
+def source_files(source):
+    """Access named local files only. Do not extract an archive or follow a layer symlink."""
+    path = Path(source)
+    if path.is_dir():
+        path /= "meta.json"
+    if path.suffix.lower() == ".json":
+        def read(name, limit, optional=False):
+            file = path.parent / basename(name)
+            if optional and not os.path.lexists(file):
+                return None
+            require(not file.is_symlink() and file.is_file() and
+                    file.resolve().parent == path.parent.resolve(), f"Missing or unsafe file: {name}")
+            require(file.stat().st_size <= limit, f"File exceeds size limit: {name}")
+            with file.open("rb") as stream:
+                data = stream.read(limit + 1)
+            require(len(data) <= limit, f"File exceeds size limit: {name}")
+            return data
+
+        yield read, path.name
+        return
+
+    require(path.suffix.lower() == ".sog", "Expected a .sog archive, directory or JSON manifest.")
+    with ZipFile(path) as archive:
+        names = set()
+        for info in archive.infolist():
+            name = basename(info.orig_filename)
+            require(info.filename == name and name.casefold() not in names, f"Ambiguous ZIP entry: {name!r}")
+            names.add(name.casefold())
+            mode = stat.S_IFMT(info.external_attr >> 16)
+            require(mode in (0, stat.S_IFREG) and not info.flag_bits & 1 and
+                    info.compress_type in (ZIP_STORED, ZIP_DEFLATED), f"Unsupported ZIP entry: {name}")
+
+        def read(name, limit, optional=False):
+            try:
+                info = archive.getinfo(basename(name))
+            except KeyError:
+                if optional:
+                    return None
+                raise ValueError(f"Missing ZIP entry: {name}") from None
+            require(info.file_size <= limit, f"ZIP entry exceeds size limit: {name}")
+            with archive.open(info) as stream:
+                data = stream.read(limit + 1)
+            require(len(data) == info.file_size, f"Truncated ZIP entry: {name}")
+            return data
+
+        yield read, "meta.json"
+
+
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, f"Duplicate manifest key: {key}")
+        result[key] = value
+    return result
+
+
+def numbers(obj, field, size, dtype):
+    items = obj.get(field)
+    require(isinstance(items, list) and len(items) == size and
+            all(type(item) in (float, int) for item in items), f"Expected {size} numbers in {field}.")
+    with np.errstate(over="ignore"):
+        vals = np.asarray(items, dtype=dtype)
+    require(np.isfinite(vals).all(), f"Non-finite or out-of-range value in {field}.")
+    return vals
+
+
+def check_webp():
+    # Pillow can link to a system library, so check the actual decoder, not Pillow's version.
+    try:
+        version = features.version("webp")
+    except (AttributeError, ImportError, ValueError, RuntimeError):
+        version = None
+    valid = isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+    require(valid and tuple(map(int, version.split("."))) >= (1, 3, 2),
+            f"Need libwebp 1.3.2 or newer. Detected {version!r}. Upgrade Pillow and check its WebP support.")
+
+
+def texture(read, name, channels, count, max_texels, *, shape=None, width=None):
+    check_webp()
+    # Texture padding varies by exporter. Cap decoded image size independently of splat count.
+    raw = read(name, 8 * max_texels + (1 << 20))
+    require(raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" and
+            int.from_bytes(raw[4:8], "little") + 8 == len(raw), f"Invalid WebP container: {name}")
+    # Lossy or animated WebP cannot reliably preserve the packed integers.
+    pos, image_size = 12, None
+    while pos < len(raw):
+        tag = raw[pos:pos + 4]
+        size = int.from_bytes(raw[pos + 4:pos + 8], "little")
+        require(size > 0 and pos + 8 + size <= len(raw) and tag not in (b"VP8 ", b"ANIM", b"ANMF"),
+                f"Expected lossless, static WebP: {name}")
+        if tag == b"VP8L":
+            require(image_size is None and size >= 5 and raw[pos + 8] == 47, f"Invalid VP8L layer: {name}")
+            wh = int.from_bytes(raw[pos + 9:pos + 13], "little")
+            image_size = (1 + (wh & 16383), 1 + ((wh >> 14) & 16383))
+        pos += 8 + size + size % 2
+    require(pos == len(raw) and image_size and count <= image_size[0] * image_size[1] and
+            (shape is None or shape == image_size) and (width is None or width == image_size[0]),
+            f"Invalid or inconsistent image dimensions: {name}")
+    require(image_size[0] * image_size[1] <= max_texels, f"{name} exceeds {max_texels} texels.")
+    with Image.open(io.BytesIO(raw), formats=["WEBP"]) as img:
+        require(img.size == image_size and not getattr(img, "is_animated", False), f"Invalid texture: {name}")
+        pixels = np.asarray(img.convert("RGBA" if channels == 4 else "RGB"))
+    return pixels.reshape(-1, channels)[:count], image_size
+
+
+def layers(meta, read, n, max_texels):
+    model = meta.get("model", "default")
+    require(model != "2dgs", "Unsupported 2dgs model. This converter expects 3D Gaussian splats.")
+    require(model in ("default", "antialiased"), f"Unsupported SOG model: {model!r}.")
+    if model == "antialiased":
+        warnings.warn("The antialiased training mode is not retained in PLY. "
+                      "Gaussian coverage and brightness may differ.", UserWarning, stacklevel=3)
+    names = {}
+    seen = set()
+    has_sh = meta.get("shN") is not None
+    groups = {"means": 2, "scales": 1, "quats": 1, "sh0": 1}
+    if has_sh:
+        groups["shN"] = 2
+    for key, count in groups.items():
+        block = meta.get(key)
+        require(isinstance(block, dict), f"Missing or invalid {key} section.")
+        files = block.get("files")
+        require(isinstance(files, list) and len(files) == count, f"Expected {count} files in {key}.")
+        for name in files:
+            folded = basename(name).casefold()
+            require(folded.endswith(".webp") and folded not in seen, f"Invalid or repeated layer: {name!r}")
+            seen.add(folded)
+        names[key] = files
+
+    lo = numbers(meta["means"], "mins", 3, "f8")
+    hi = numbers(meta["means"], "maxs", 3, "f8")
+    require((lo <= hi).all() and np.max(np.abs([lo, hi])) <= np.log(float(np.finfo("f4").max)),
+            "Invalid or unrepresentable SOG position bounds.")
+    levels = numbers(meta["scales"], "codebook", 256, "<f4")
+    palette = numbers(meta["sh0"], "codebook", 256, "<f4")
+    with np.errstate(over="ignore", under="ignore"):
+        sigma = np.exp(levels.astype("f8")).astype("f4")
+    require(np.isfinite(sigma).all() and (sigma > 0).all(), "Scale codebook is outside the float32 range.")
+
+    lower, shape = texture(read, names["means"][0], 3, n, max_texels)
+    if has_sh:
+        extra = meta["shN"]
+        bands, entries = extra.get("bands"), extra.get("count")
+        require(type(bands) is int and bands in (1, 2, 3) and type(entries) is int and 0 < entries <= 65536,
+                "Invalid higher-order SH description.")
+        numbers(extra, "codebook", 256, "<f4")
+        width = 64 * (0, 3, 8, 15)[bands]
+        rows = (entries + 63) // 64
+        texture(read, names["shN"][0], 3, width * rows, max_texels, width=width)
+        labels, _ = texture(read, names["shN"][1], 3, n, max_texels, shape=shape)
+        # The first n texels hold little-endian 16-bit labels in red and green.
+        # Padding is arbitrary and every possible label fits a full 65536-entry palette.
+        if entries < 65536:
+            for start in range(0, n, 65536):
+                block = labels[start:start + 65536]
+                ids = block[:, 0] | (block[:, 1].astype("u2") << 8)
+                require((ids < entries).all(), "SH label refers to a missing palette entry.")
+        del labels
+        warnings.warn(f"Skipping {bands} higher-order spherical harmonic (SH) bands. "
+                      "Output retains DC color only.", UserWarning, stacklevel=3)
+    upper, _ = texture(read, names["means"][1], 3, n, max_texels, shape=shape)
+    scales, _ = texture(read, names["scales"][0], 3, n, max_texels, shape=shape)
+    sh, _ = texture(read, names["sh0"][0], 4, n, max_texels, shape=shape)
+    rotations, _ = texture(read, names["quats"][0], 4, n, max_texels, shape=shape)
+    return lo, hi, levels, palette, lower, upper, scales, sh, rotations
+
+
+def quaternion(q, start):
+    """Restore WXYZ in PLY order. Alpha 252..255 identifies the missing component."""
+    abc = (q[:, :3].astype("f8") / 255. - .5) * np.sqrt(2.)
+    mode = q[:, 3].astype("i4") - 252
+    magnitude = np.sum(abc**2, axis=1)
+    # Some v2 exporters truncate instead of rounding. Allow one full UNORM8 step
+    # per component in the largest-component check, including a tie after decoding.
+    valid = (mode >= 0) & (mode <= 3) & (magnitude + np.max(abc**2, axis=1) <= 1 + 8 / 255)
+    if not valid.all():
+        raise ValueError(f"Invalid quaternion at splat {start + np.flatnonzero(~valid)[0]}.")
+    result = np.empty((len(q), 4), dtype="<f4")
+    mask = mode[:, None] == np.arange(4)[None, :]
+    result[mask] = np.sqrt(1. - magnitude)
+    result[~mask] = abc.ravel()
+    return result
+
+
+def header(n, credits):
+    lines = ["ply", "format binary_little_endian 1.0"]
+    for credit in credits:
+        require(isinstance(credit, str) and credit.isprintable(), "Credits must be single printable lines.")
+        lines.append("comment " + credit.replace("\u2014", "-"))
+    lines += ["comment SOG v2 to PLY for SplatXR. Original positions, DC colors only.",
+              f"element vertex {n}"]
+    lines += ["property float " + name for name in PROPERTIES]
+    data = "\n".join(lines + ["end_header", ""]).encode("ascii", "backslashreplace")
+    require(len(data) <= 65536, "Credits exceed SplatXR's 64 KiB PLY header limit.")
+    return data
+
+
+def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rotations):
+    for start in range(0, n, 65536):
+        sl = slice(start, min(n, start + 65536))
+        encoded = (upper[sl].astype("u2") << 8) | lower[sl]
+        coord = lo + encoded * (hi - lo) / 65535.
+        rows = np.empty((len(coord), len(PROPERTIES)), dtype="<f4")
+        rows[:, :3] = np.sign(coord) * np.expm1(np.abs(coord))
+        rows[:, 3:6] = palette[sh[sl, :3]]
+        a = sh[sl, 3].astype("f8")
+        # Standard PLY uses logits. Byte endpoints 0 and 255 map to signed infinities.
+        with np.errstate(divide="ignore"):
+            rows[:, 6] = np.log(a) - np.log(255. - a)
+        rows[:, 7:10] = levels[scales[sl]]
+        rows[:, 10:] = quaternion(rotations[sl], start)
+        require(np.isfinite(rows[:, :6]).all() and np.isfinite(rows[:, 7:]).all()
+                and not np.isnan(rows[:, 6]).any(), f"Invalid numeric data in batch starting at {start}.")
+        rows.tofile(output)
+
+
+def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DEFAULT_MAX_TEXELS, credits=()):
+    """Convert one local archive/manifest/directory. Return the number of PLY vertices."""
+    target = Path(destination)
+    require(target.suffix.lower() == ".ply", "Output filename must end in .ply.")
+    basename(target.name)
+    if os.path.lexists(target):
+        raise FileExistsError(f"Refusing to overwrite {target}")
+    require(target.parent.is_dir(), f"Output directory does not exist: {target.parent}")
+    require(type(max_splats) is int and 0 < max_splats <= 2147483647, "Invalid splat limit.")
+    require(type(max_texels) is int and 0 < max_texels <= 16384**2, "Invalid WebP texel limit.")
+    with source_files(source) as (read, manifest):
+        meta = json.loads(read(manifest, 1 << 20).decode("utf-8-sig"), object_pairs_hook=unique_keys)
+        require(isinstance(meta, dict) and type(meta.get("version")) is int and meta["version"] == 2,
+                "Expected a SOG version 2 manifest.")
+        n = meta.get("count")
+        require(type(n) is int and 0 < n <= max_splats, f"Expected 1..{max_splats} splats, got {n!r}.")
+        require(n <= max_texels, f"{n} splats cannot fit the {max_texels} texel limit.")
+        notice = read("ATTRIBUTION.txt", 65536, optional=True)
+        lines = notice.decode("utf-8-sig").splitlines()[:2] if notice else []
+        preamble = header(n, lines + list(credits))
+        arrays = layers(meta, read, n, max_texels)
+
+    # Publish only a complete file. Never replace a target created during conversion.
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as output:
+            temp = Path(output.name)
+            output.write(preamble)
+            write_rows(output, n, *arrays)
+        require(temp.stat().st_size == len(preamble) + 56 * n, "Unexpected PLY output size.")
+        if os.name == "nt":
+            os.rename(temp, target)  # On Windows rename fails if the destination exists.
+        else:
+            os.link(temp, target)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return n
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", help=".sog ZIP, folder with meta.json, or JSON manifest")
+    parser.add_argument("destination", help="new .ply file in an existing directory")
+    parser.add_argument("--max-splats", type=int, default=DEFAULT_MAX_SPLATS, help="input limit (default %(default)s)")
+    parser.add_argument("--max-texels", type=int, default=DEFAULT_MAX_TEXELS,
+                        help="maximum pixels per texture including padding (default %(default)s)")
+    parser.add_argument("--credit", action="append", default=[], help="add one PLY credit comment, repeat as needed")
+    args = parser.parse_args(argv)
+    try:
+        count = convert(args.source, args.destination, max_splats=args.max_splats,
+                        max_texels=args.max_texels, credits=args.credit)
+    except (ValueError, OSError, BadZipFile, ZlibError, EOFError, OverflowError, RecursionError,
+            MemoryError, Image.DecompressionBombError) as exc:
+        print(f"Conversion failed: {exc or type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(f"Wrote {count} splats to {args.destination}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
