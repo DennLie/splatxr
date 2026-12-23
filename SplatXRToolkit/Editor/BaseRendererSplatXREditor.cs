@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questPeripheralPriority", "questDenseProxies", "questTurnMode",
+            "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -356,6 +356,11 @@ namespace SplatXR
                 new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
+            var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");
+            EditorGUILayout.PropertyField(detail, new GUIContent("Prioritize Local Detail",
+                "Use baked color variation, density and opacity to choose which cells to refine first."));
+            if (detail.boolValue && lod.objectReferenceValue is QuestLodAsset asset && !asset.HasDetailPriorities)
+                EditorGUILayout.HelpBox("Bake Quest LoD again to include local detail priorities. This asset uses the original selection.", MessageType.Info);
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questDenseProxies"),
                 new GUIContent("Dense LoD Proxies", "Fill gaps on dense surfaces by making opaque proxies fade more slowly toward the edge. Check fine details and GPU time."));
         }

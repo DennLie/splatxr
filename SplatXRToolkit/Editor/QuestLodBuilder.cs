@@ -6,7 +6,7 @@ namespace SplatXR
 {
     internal static class QuestLodBuilder
     {
-        private const int CellSize = 256;
+        internal const int CellSize = 256;
         private const int LargestGroup = 64;
 
         public static QuestLodTree Build(QuestSplatData[] originals)

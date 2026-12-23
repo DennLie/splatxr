@@ -86,7 +86,7 @@ namespace SplatXR
             var asset = ScriptableObject.CreateInstance<QuestLodAsset>();
             try
             {
-                asset.Initialize(source, tree);
+                asset.Initialize(source, tree, QuestLodDetail.Bake(splats, tree));
                 return asset;
             }
             catch

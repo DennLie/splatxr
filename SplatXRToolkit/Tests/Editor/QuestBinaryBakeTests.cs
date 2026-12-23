@@ -51,6 +51,53 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void DetailPrioritiesSurviveAssetReimportAndInvalidValuesFallBack()
+        {
+            var data = new System.Text.StringBuilder("header\n");
+            for (int i = 0; i < 257; ++i)
+                data.Append(i % 2 == 0 ? "0,0,2,1,1,0,0,1,0,0,1,0,1\n" : "0,0,2,1,0,1,0,1,0,0,1,0,1\n");
+            File.WriteAllText(csvPath, data.ToString());
+            AssetDatabase.ImportAsset(csvPath, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+            var binary = QuestLodBaker.BakeBinary(AssetDatabase.LoadAssetAtPath<TextAsset>(csvPath));
+            var lod = QuestLodBaker.Bake(binary);
+            var priority = lod.Read(binary, 257).Detail;
+            Assert.IsNotNull(priority);
+            Assert.Greater(priority[0], 1);
+            string path = folder + "/Detail.asset";
+            AssetDatabase.CreateAsset(lod, path);
+            AssetDatabase.SaveAssetIfDirty(lod);
+            Resources.UnloadAsset(lod);
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+            var loaded = AssetDatabase.LoadAssetAtPath<QuestLodAsset>(path);
+            Assert.IsTrue(loaded.HasDetailPriorities);
+            var tree = loaded.Read(binary, 257);
+            CollectionAssert.AreEqual(priority, tree.Detail);
+
+            // A malformed optional table must never invalidate a usable hierarchy.
+            tree.Detail[1] = float.NaN;
+            var fallback = loaded.Read(binary, 257);
+            Assert.IsNull(fallback.Detail);
+            CollectionAssert.AreEqual(tree.OriginalIds, fallback.OriginalIds);
+            CollectionAssert.AreEqual(tree.Proxies.ToArray(), fallback.Proxies.ToArray());
+            loaded.Initialize(binary, tree);
+            Assert.IsFalse(loaded.HasDetailPriorities);
+            Assert.IsNull(loaded.Read(binary, 257).Detail);
+        }
+
+        [Test]
+        public void RejectsUnusableDetailTablesBeforeSelection()
+        {
+            var cells = new[] { new QuestLodCell(0, 256, 0), new QuestLodCell(256, 4, 84) };
+            Assert.IsTrue(QuestLodAsset.ValidDetail(cells, new[] { 1f, 2f, 5f, 1f, 1f, 1f }));
+            Assert.IsFalse(QuestLodAsset.ValidDetail(cells, null));
+            Assert.IsFalse(QuestLodAsset.ValidDetail(cells, new float[3]));
+            foreach (var bad in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0f, .25f, 3f })
+                Assert.IsFalse(QuestLodAsset.ValidDetail(cells, new[] { bad, 2f, 4f, 1f, 1f, 1f }));
+            Assert.IsFalse(QuestLodAsset.ValidDetail(cells, new[] { 1f, 2f, 6f, 1f, 1f, 1f }));
+            Assert.IsFalse(QuestLodAsset.ValidDetail(cells, new[] { 1f, 2f, 3f, 1f, 1f, 2f }));
+        }
+
+        [Test]
         public void RebakeResolvesMovedSourceAndLeavesPreviousSnapshotAlone()
         {
             var old = QuestLodBaker.BakeBinary(AssetDatabase.LoadAssetAtPath<TextAsset>(csvPath));

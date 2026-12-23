@@ -22,6 +22,85 @@ namespace SplatXR.Tests
         private const string Outside = "200,0,2,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
 
         [UnityTest]
+        public IEnumerator LocalDetailSwitchUpdatesStationaryViewAndRestoresOriginalChoice()
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                GraphicsSettings.currentRenderPipeline != null)
+                Assert.Ignore("Requires instancing and vertex-stage structured buffers in the built-in pipeline.");
+
+            var camera = new GameObject("Local detail camera").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Local detail");
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var asset = ScriptableObject.CreateInstance<QuestLodAsset>();
+            var input = new TextAsset("Detail test");
+            try
+            {
+                // Both cells occupy the same space. The coarse proxies are transparent.
+                // With a budget of 20 only one cell can switch from 4 to 16 proxies.
+                var ids = new int[512];
+                var positions = new Vector3[512];
+                var colors = new Vector3[512];
+                var alpha = new float[512];
+                var covA = new Vector3[512];
+                var covB = new Vector3[512];
+                for (int i = 0; i < ids.Length; ++i)
+                {
+                    ids[i] = i;
+                    positions[i] = new Vector3(i % 2 == 0 ? -.05f : .05f, 0, 3);
+                    colors[i] = i < 256 ? Vector3.right : Vector3.up;
+                    alpha[i] = 1;
+                    covA[i] = new Vector3(.01f, 0, 0);
+                    covB[i] = new Vector3(.01f, 0, .01f);
+                }
+                var proxies = new QuestSplatData[168];
+                for (int j = 0; j < proxies.Length; ++j)
+                    proxies[j] = new QuestSplatData(Vector3.forward * 3, j < 84 ? Vector3.right : Vector3.up,
+                        j % 84 < 80 ? 1f : 0f, covA[0], covB[0]);
+                var cells = new[] { new QuestLodCell(0, 256, 0), new QuestLodCell(256, 256, 84) };
+                asset.Initialize(input, new QuestLodTree(ids, cells, proxies), new[] { 1f, 1f, 1f, 1f, 2f, 3f });
+
+                using var renderer = new QuestSplatRenderer(source, 512, true, asset.Read(input, 512));
+                Assert.IsTrue(renderer.Prepare(default, positions, colors, alpha, covA, covB, 0));
+                foreach (bool on in new[] { false, true, false })
+                {
+                    bool matched = false;
+                    for (int frame = 0; frame < 60; ++frame)
+                    {
+                        renderer.Render(camera, source, scene.transform, 0, 0, false, default, default, default,
+                            20, 0, prioritizeLocalDetail: on);
+                        camera.Render();
+                        Color c = ReadCenter(target, pixel);
+                        matched = on ? c.g > .95f && c.r < .01f : c.r > .95f && c.g < .01f;
+                        if (matched) break;
+                        yield return null;
+                    }
+                    Assert.IsTrue(matched, $"Local detail enabled={on}");
+                    Assert.AreEqual(20, renderer.SubmittedCount);
+                    Assert.AreEqual(20, renderer.ProxyCount);
+                    Assert.IsFalse(renderer.OverBudget);
+                    yield return null;
+                }
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(scene);
+                Object.Destroy(target);
+                Object.Destroy(pixel);
+                Object.Destroy(source);
+                Object.Destroy(asset);
+                Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator PagedPackedUploadPreservesDepthOrderAndReveal() => CheckPages(true);
 
         [UnityTest]

@@ -57,6 +57,8 @@ namespace SplatXR
         public float questPixelBudget;
         [Range(0.1f, 1f), Tooltip("Relative LoD priority at the edges of a perspective view. 1 keeps the original distribution. Try 0.3 to favor detail near the center of either eye.")]
         public float questPeripheralPriority = 1f;
+        [Tooltip("Prefer detail where merging splats loses local color and coverage. Requires a recent Quest LoD bake. Compare image stability and GPU time at your target budget.")]
+        public bool questPrioritizeLocalDetail;
         [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
         public bool questDenseProxies;
 
@@ -396,7 +398,8 @@ namespace SplatXR
                     questRenderer.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
                         Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
                         Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
-                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right);
+                        questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
+                        questPrioritizeLocalDetail);
                 return true;
             }
             catch (System.Exception exception)

@@ -34,6 +34,7 @@ namespace SplatXR
     {
         public readonly int[] OriginalIds;
         public readonly QuestLodCell[] Cells;
+        internal readonly float[] Detail;
         // Builder output is typed. At runtime borrow the asset's serialized bytes
         // during upload instead of allocating a second copy of all proxy records.
         private readonly QuestSplatData[] built;
@@ -48,11 +49,12 @@ namespace SplatXR
             built = proxies;
         }
 
-        internal QuestLodTree(int[] originalIds, QuestLodCell[] cells, byte[] proxies)
+        internal QuestLodTree(int[] originalIds, QuestLodCell[] cells, byte[] proxies, float[] detail = null)
         {
             OriginalIds = originalIds;
             Cells = cells;
             serialized = proxies;
+            Detail = detail;
         }
 
         public bool IsValid(int originalCount)
@@ -77,8 +79,7 @@ namespace SplatXR
         }
     }
 
-    // Store the permutation and proxy levels only. Keep the splat asset as the source of
-    // full detail and the fallback. Binary storage avoids millions of YAML fields.
+    // Keep originals in the splat source. Binary storage avoids millions of YAML fields.
     [PreferBinarySerialization]
     public sealed class QuestLodAsset : ScriptableObject
     {
@@ -89,7 +90,14 @@ namespace SplatXR
         [SerializeField, HideInInspector] private byte[] cells;
         [SerializeField, HideInInspector] private byte[] proxies;
 
-        internal void Initialize(TextAsset source, QuestLodTree tree)
+        // Optional three floats per cell. Existing v1 assets keep their original layout.
+        [SerializeField, HideInInspector] private float[] detailPriorities;
+
+        // Cheap Inspector hint. Read validates the values before handing them to the worker.
+        internal bool HasDetailPriorities => cells != null && detailPriorities != null &&
+            detailPriorities.Length > 0 && detailPriorities.Length * 4L == cells.Length;
+
+        internal void Initialize(TextAsset source, QuestLodTree tree, float[] detail = null)
         {
             if (!tree.IsValid(tree.OriginalIds.Length))
                 throw new ArgumentException("The generated Quest LoD hierarchy is inconsistent.", nameof(tree));
@@ -98,6 +106,22 @@ namespace SplatXR
             ids = tree.OriginalIds;
             cells = MemoryMarshal.AsBytes(tree.Cells.AsSpan()).ToArray();
             proxies = MemoryMarshal.AsBytes(tree.Proxies).ToArray();
+            detailPriorities = ValidDetail(tree.Cells, detail) ? detail : null;
+        }
+
+        internal static bool ValidDetail(QuestLodCell[] cells, float[] detail)
+        {
+            if (cells == null || detail == null || detail.Length != 3L * cells.Length) return false;
+            for (int i = 0; i < cells.Length; ++i)
+            {
+                float a = detail[3 * i], b = detail[3 * i + 1], c = detail[3 * i + 2];
+                // Nested groups can only increase variance. Positive comparisons
+                // also reject NaN. A shortened cell is deliberately neutral.
+                // The contrast boost is at most 5x, allowing for float rounding.
+                if (!(a >= 0.5f && a <= b && b <= c && c <= 25f && c <= 5.000001f * a)) return false;
+                if (cells[i].Count != 256 && (a != 1f || c != 1f)) return false;
+            }
+            return true;
         }
 
         internal QuestLodTree Read(TextAsset source, int count)
@@ -107,8 +131,9 @@ namespace SplatXR
                 Hash128.Compute(source.GetData<byte>()) != sourceHash)
                 return null;
 
-            var tree = new QuestLodTree(ids,
-                MemoryMarshal.Cast<byte, QuestLodCell>(cells.AsSpan()).ToArray(), proxies);
+            var layout = MemoryMarshal.Cast<byte, QuestLodCell>(cells.AsSpan()).ToArray();
+            float[] detail = ValidDetail(layout, detailPriorities) ? detailPriorities : null;
+            var tree = new QuestLodTree(ids, layout, proxies, detail);
             return tree.IsValid(count) ? tree : null;
         }
     }

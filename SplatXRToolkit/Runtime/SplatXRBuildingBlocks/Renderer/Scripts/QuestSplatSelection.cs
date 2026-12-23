@@ -55,7 +55,7 @@ namespace SplatXR
             keys = Array.Empty<ushort>();
             if (tree != null)
             {
-                planner = new QuestLodPlanner(tree.Cells, originalCount, weights);
+                planner = new QuestLodPlanner(tree.Cells, originalCount, weights, tree.Detail);
                 blocks = new Bounds[tree.Cells.Length];
                 centerBounds = new Bounds[tree.Cells.Length];
                 blockMasks = new BlockMasks[tree.Cells.Length];

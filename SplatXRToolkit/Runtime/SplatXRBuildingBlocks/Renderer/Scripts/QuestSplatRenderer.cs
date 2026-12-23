@@ -351,6 +351,7 @@ namespace SplatXR
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
+                Lod.PrioritizeLocalDetail == other.Lod.PrioritizeLocalDetail &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
         }
@@ -359,7 +360,7 @@ namespace SplatXR
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
-            Camera portalLeft = null, Camera portalRight = null)
+            Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -443,6 +444,7 @@ namespace SplatXR
                 }
                 view.Lod.SplatBudget = splatBudget;
                 view.Lod.PixelBudget = pixelBudget;
+                view.Lod.PrioritizeLocalDetail = prioritizeLocalDetail;
                 if (!camera.orthographic && peripheralPriority >= 0.1f && peripheralPriority < 1f)
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }

@@ -10,6 +10,46 @@ namespace SplatXR.Tests
                 new Vector4(variance, 0, 0, 0), new Vector4(variance, 0, variance, 0));
 
         [Test]
+        public void DetailBakeRespectsSpatialGroupsAndLeavesShortCellNeutral()
+        {
+            var input = new QuestSplatData[257];
+            for (int i = 0; i < input.Length; ++i)
+                input[i] = Splat(Vector3.zero, (i / 16) % 2 == 0 ? Vector3.zero : Vector3.one, 1);
+            var tree = QuestLodBuilder.Build(input);
+            var detail = QuestLodDetail.Bake(input, tree);
+            float density = Mathf.Sqrt(256f / 72f);
+            Assert.AreEqual(6, detail.Length);
+            Assert.AreEqual(density, detail[0], 1e-5f);
+            Assert.AreEqual(density, detail[1], 1e-5f);
+            Assert.AreEqual(5 * density, detail[2], 1e-5f);
+            for (int j = 3; j < 6; ++j) Assert.AreEqual(1f, detail[j]);
+
+            // The same RGB values vary inside groups of four after a permutation.
+            for (int i = 0; i < 256; ++i) tree.OriginalIds[i] = (i % 16) * 16 + i / 16;
+            detail = QuestLodDetail.Bake(input, tree);
+            for (int j = 0; j < 3; ++j) Assert.AreEqual(5 * density, detail[j], 1e-5f);
+        }
+
+        [Test]
+        public void DegenerateOrInvalidSourceCannotGenerateInvalidPriorities()
+        {
+            var input = new QuestSplatData[256];
+            for (int i = 0; i < input.Length; ++i)
+                input[i] = Splat(Vector3.zero, Vector3.one * .25f, 1, 0);
+            var tree = QuestLodBuilder.Build(input);
+            var neutral = new[] { 1f, 1f, 1f };
+            CollectionAssert.AreEqual(neutral, QuestLodDetail.Bake(input, tree));
+            for (int i = 0; i < input.Length; ++i)
+                input[i] = Splat(Vector3.zero, Vector3.one * .25f, .5f);
+            var expected = Mathf.Sqrt(256f / 72f) / .7f;
+            foreach (float f in QuestLodDetail.Bake(input, tree)) Assert.AreEqual(expected, f, 1e-5f);
+            input[7] = Splat(Vector3.zero, Vector3.right * float.NaN, 1);
+            CollectionAssert.AreEqual(neutral, QuestLodDetail.Bake(input, tree));
+            input[7] = Splat(Vector3.zero, Vector3.one, 1, float.PositiveInfinity);
+            CollectionAssert.AreEqual(neutral, QuestLodDetail.Bake(input, tree));
+        }
+
+        [Test]
         public void PartitionsShuffledCentersIntoNestedGroupsWithExactTail()
         {
             var input = new QuestSplatData[513];

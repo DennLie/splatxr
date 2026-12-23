@@ -11,6 +11,37 @@ namespace SplatXR.Tests
         };
 
         [Test]
+        public void DetailToggleReordersEqualCellsWithoutChangingCoverageOrCost()
+        {
+            var cells = new[] { new QuestLodCell(0, 256, 0), new QuestLodCell(256, 256, 84) };
+            var detail = new[] { 1f, 1f, 1f, 1f, 2f, 3f };
+            var planner = new QuestLodPlanner(cells, 512, new Vector4[2], detail);
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var view = new QuestLodView
+            {
+                Near = .05f, Far = 100f, HalfSize = new Vector2(32f, 32f),
+                SplatBudget = 20, PixelBudget = 193, Left = new QuestLodEye(clip, Matrix4x4.identity)
+            };
+            foreach (bool on in new[] { false, true, true, false })
+            {
+                view.PrioritizeLocalDetail = on;
+                planner.Begin(view, Matrix4x4.identity);
+                for (int i = 0; i < cells.Length; ++i)
+                    planner.Consider(i, new Bounds(Vector3.forward * 3, Vector3.one), Matrix4x4.identity, true, false);
+                planner.Refine();
+                Assert.IsTrue(planner.Range(0, out _, out int first, out bool firstProxy));
+                Assert.IsTrue(planner.Range(1, out _, out int second, out bool secondProxy));
+                Assert.AreEqual(on ? 4 : 16, first);
+                Assert.AreEqual(on ? 16 : 4, second);
+                Assert.IsTrue(firstProxy && secondProxy);
+                Assert.AreEqual(20, planner.PlannedCount);
+                Assert.AreEqual(192, planner.EstimatedPixels, .001f);
+                Assert.IsFalse(planner.OverBudget);
+            }
+        }
+
+        [Test]
         public void SelectionStorageFollowsActualPlanAndReusesLargestAllocation()
         {
             // Each cell has 64 originals and 16 + 4 + 1 proxies. Even a budget

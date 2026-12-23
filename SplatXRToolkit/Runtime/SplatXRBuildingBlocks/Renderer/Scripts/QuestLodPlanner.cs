@@ -8,6 +8,7 @@ namespace SplatXR
         public int SplatBudget;
         public float PixelBudget;
         public float PeripheralReduction;
+        public bool PrioritizeLocalDetail;
         public Vector2 HalfSize;
         public float Near, Far;
         public QuestLodEye Left, Right;
@@ -109,6 +110,8 @@ namespace SplatXR
         private readonly QuestLodCell[] cells;
         private readonly int originalCount;
         private readonly Vector4[] weights;
+        private readonly float[] bakedDetail;
+        private float[] detail;
         private readonly Choice[] choices;
         // Keep the comparison key next to its cell ID so each heap level
         // needs only consecutive reads, even when the cells are far apart.
@@ -140,19 +143,29 @@ namespace SplatXR
             return 32f * Mathf.Sqrt(Mathf.Max(0, minors / 3f));
         }
 
-        public QuestLodPlanner(QuestLodCell[] cells, int originalCount, Vector4[] weights)
+        public QuestLodPlanner(QuestLodCell[] cells, int originalCount, Vector4[] weights, float[] detail = null)
         {
             this.cells = cells;
             this.originalCount = originalCount;
             this.weights = weights;
+            bakedDetail = detail;
             choices = new Choice[cells.Length];
             heap = new Step[cells.Length];
-            for (int i = 0; i < cells.Length; ++i) choices[i].Level = -1;
+            ResetLevels();
+        }
+
+        private void ResetLevels()
+        {
+            for (int i = 0; i < choices.Length; ++i) choices[i].Level = -1;
         }
 
         public void Begin(QuestLodView view, Matrix4x4 matrix)
         {
             this.view = view;
+            var nextDetail = view.PrioritizeLocalDetail ? bakedDetail : null;
+            // A live toggle must not inherit the previous mode's 15% retention bonus.
+            if (nextDetail != detail) ResetLevels();
+            detail = nextDetail;
             scaleSquared = (matrix.GetColumn(0).sqrMagnitude + matrix.GetColumn(1).sqrMagnitude +
                 matrix.GetColumn(2).sqrMagnitude) / 3f;
             scale = Mathf.Sqrt(scaleSquared);
@@ -275,7 +288,10 @@ namespace SplatXR
         private float Score(int cell)
         {
             ref Choice c = ref choices[cell];
-            return c.Priority * (c.Previous >= 0 && c.Previous < c.Level ? 1.15f : 1f) / cells[cell].Size(c.Level);
+            // Score is called only for levels 1..3. Preserve pixel cost and coverage.
+            float priority = c.Priority;
+            if (detail != null) priority *= detail[3 * cell + c.Level - 1];
+            return priority * (c.Previous >= 0 && c.Previous < c.Level ? 1.15f : 1f) / cells[cell].Size(c.Level);
         }
 
         private void Heapify()
