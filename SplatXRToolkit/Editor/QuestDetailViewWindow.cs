@@ -19,6 +19,7 @@ namespace SplatXR
         [SerializeField] private float fov = 120f, eyeDistance = .064f, near = .02f, far = 1500f;
         [SerializeField] private float radius = .12f, degrees = 5f, padding = .1f;
         [SerializeField] private float diskMegapixels;
+        [SerializeField] private int temporaryParent;
         [SerializeField] private Transform root;
         [SerializeField] private float scaleFactor = 1f;
         private Vector2 scroll;
@@ -96,6 +97,16 @@ namespace SplatXR
                 if (lowerBudgets.Count != 0)
                     EditorGUILayout.HelpBox("Use decreasing limits for each pose. Every lower list keeps a subset of its parent and scales its estimated fill with the count. The renderer picks the largest list that fits the current splat limit. Check coverage at the lowest level.", MessageType.Info);
                 pool = EditorGUILayout.IntField("Candidate limit", pool);
+                temporaryParent = EditorGUILayout.IntField(new GUIContent("Temporary parent limit",
+                    "Zero disables this option. Prepare a larger list in the editor, then refine the first saved list using visible contrast."), temporaryParent);
+                if (temporaryParent != 0)
+                {
+                    bool valid = temporaryParent > budget && temporaryParent <= pool && lowerBudgets.Count < 31;
+                    EditorGUILayout.HelpBox(valid
+                        ? $"Stereo fill applies to the temporary parent. Only lists of at most {budget:N0} splats are saved. Check the first list for lost detail."
+                        : "Choose a parent above the splat limit and at or below the candidate limit. Use at most 30 lower limits.",
+                        valid ? MessageType.Info : MessageType.Warning);
+                }
                 diskMegapixels = EditorGUILayout.FloatField(new GUIContent("Stereo fill (MP)", "Estimated disk hits in both eyes. Zero estimates a target from the scene. The count limit still applies."), diskMegapixels);
                 width = EditorGUILayout.IntField("Width per eye", width);
                 height = EditorGUILayout.IntField("Height per eye", height);
@@ -151,6 +162,8 @@ namespace SplatXR
                         throw new ArgumentException("Use positive limits in descending order.");
                     previous = limit;
                 }
+                if (temporaryParent != 0 && (temporaryParent <= budget || temporaryParent > pool || limits.Length >= 31))
+                    throw new ArgumentException("Check the temporary parent limit and number of lower levels.");
                 string scene = Path.GetFullPath(input);
                 string dest = Path.ChangeExtension(scene, ".sxrv");
                 bool replace = File.Exists(dest);
@@ -159,7 +172,7 @@ namespace SplatXR
                 var plans = new QuestDetailViewBaker.Plan[poses.Count];
                 for (int i = 0; i < poses.Count; ++i)
                     plans[i] = new QuestDetailViewBaker.Plan(poses[i], fov, width, height, eyeDistance,
-                        near, far, padding, radius, degrees, budget, pool, diskMegapixels * 1000000.0);
+                        near, far, padding, radius, degrees, budget, pool, diskMegapixels * 1000000.0, temporaryParent);
                 status = null;
                 progress = 0;
                 phase = "Reading scene";

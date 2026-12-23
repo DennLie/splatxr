@@ -215,6 +215,86 @@ namespace SplatXR.Tests
             return data;
         }
 
+        private static Plan WithParent(int limit, int temporary = 0, int pool = 1400) =>
+            new Plan(default, 85, 256, 256, .064f, .05f, 500, .1f, .12f, 5,
+                limit, pool, 100000000, temporary);
+
+        [Test]
+        public void TemporaryParentSavesOnlyTheRequestedSubsets()
+        {
+            var original = QuestDetailViewBaker.Export(package, new[] { WithParent(720) }, false,
+                lowerBudgets: new[] { 500, 300 });
+            Assert.AreEqual(3, original.Length);
+            var plan = WithParent(500, 720);
+            var trimmed = QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                lowerBudgets: new[] { 300 });
+            Assert.AreEqual(2, trimmed.Length);
+            Assert.AreEqual(500, plan.Settings.Budget);
+            using var stream = File.OpenRead(output);
+            var file = QuestDetailViews.Read(stream, id, N);
+            Assert.AreEqual(2, file.Items.Length);
+            for (int i = 0; i < trimmed.Length; ++i)
+            {
+                var wanted = original[i + 1];
+                Assert.AreEqual(wanted.RequestedBudget, trimmed[i].RequestedBudget);
+                Assert.AreEqual(wanted.ParentCount, trimmed[i].ParentCount);
+                Assert.AreEqual(wanted.EstimatedScratchBytes, trimmed[i].EstimatedScratchBytes);
+                Assert.AreEqual(wanted.EstimatedQuadPixels, trimmed[i].EstimatedQuadPixels);
+                Assert.AreEqual(wanted.EffectiveDiskBudget, trimmed[i].EffectiveDiskBudget);
+                CollectionAssert.AreEqual(wanted.SpatialIds, trimmed[i].SpatialIds);
+                CollectionAssert.AreEqual(wanted.SpatialIds, file.Items[i].Ids);
+            }
+        }
+
+        [Test]
+        public void TemporaryParentDoesNotDiscardASmallSceneThatAlreadyFits()
+        {
+            var ordinary = QuestDetailViewBaker.Export(package, new[] { WithParent(3000, 0, 3000) },
+                false, lowerBudgets: new[] { 300 });
+            var plans = new[] { WithParent(2500, 3000, 3000) };
+            var reduced = QuestDetailViewBaker.Export(package, plans, true, lowerBudgets: new[] { 300 });
+            Assert.AreEqual(2, reduced.Length);
+            Assert.AreEqual(2500, reduced[0].RequestedBudget);
+            Assert.LessOrEqual(reduced[0].Count, N);
+            Assert.Zero(reduced[0].ParentCount);
+            CollectionAssert.AreEqual(ordinary[0].SpatialIds, reduced[0].SpatialIds);
+            CollectionAssert.AreEqual(ordinary[1].SpatialIds, reduced[1].SpatialIds);
+        }
+
+        [Test]
+        public void TemporaryParentCanRefineASingleListWithoutChangingThePlan()
+        {
+            var original = QuestDetailViewBaker.Export(package, new[] { WithParent(1400) },
+                false, lowerBudgets: new[] { 720 });
+            var plan = WithParent(720, 1400);
+            var list = QuestDetailViewBaker.Export(package, new[] { plan }, true);
+            Assert.AreEqual(1, list.Length);
+            Assert.AreEqual(2, original.Length);
+            Assert.AreEqual(720, list[0].RequestedBudget);
+            CollectionAssert.AreEqual(original[1].SpatialIds, list[0].SpatialIds);
+            var bytes = File.ReadAllBytes(output);
+            QuestDetailViewBaker.Export(package, new[] { plan }, true);
+            CollectionAssert.AreEqual(bytes, File.ReadAllBytes(output));
+            Assert.AreEqual(720, plan.Settings.Budget);
+        }
+
+        [Test]
+        public void InvalidTemporaryParentLeavesTheCompanionUntouched()
+        {
+            QuestDetailViewBaker.Export(package, new[] { Inputs() }, false);
+            var before = File.ReadAllBytes(output);
+            foreach (int candidate in new[] { -1, 200, 720, 1401 })
+                Assert.Throws<ArgumentException>(() => WithParent(720, candidate));
+            var plans = new[] { WithParent(720, 1400) };
+            Assert.Throws<ArgumentException>(() => QuestDetailViewBaker.Export(package, plans, true,
+                lowerBudgets: Enumerable.Range(1, 31).Reverse().ToArray()));
+            Assert.Throws<ArgumentException>(() => QuestDetailViewBaker.Export(package, plans, true,
+                lowerBudgets: new[] { 721 }));
+            Assert.Catch<OperationCanceledException>(() => QuestDetailViewBaker.Export(package, plans, true,
+                token: new CancellationToken(true)));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(output));
+        }
+
         [Test]
         public void AutomaticAreaLimitCanKeepTheOnlyAffordableChild()
         {

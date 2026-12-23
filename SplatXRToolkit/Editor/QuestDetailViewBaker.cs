@@ -24,12 +24,14 @@ namespace SplatXR
             public readonly Pose Camera;
             public readonly Quaternion Rotation;
             public readonly float Padding, Radius, Degrees;
+            public readonly int TemporaryParent;
             public readonly QuestAnchorFit.Settings Settings;
             public readonly QuestLodView View;
             public readonly Plane[] Left = new Plane[6], Right = new Plane[6];
 
             public Plan(Pose camera, float fov, int width, int height, float eyeDistance, float near, float far,
-                float padding, float radius, float degrees, int budget, int pool, double diskPixels = 0)
+                float padding, float radius, float degrees, int budget, int pool, double diskPixels = 0,
+                int temporaryParent = 0)
             {
                 if (!(width >= 64 && width <= 8192 && height >= 64 && height <= 8192 &&
                     fov >= 10f && fov <= 160f && eyeDistance > 0 && eyeDistance <= 1000 &&
@@ -40,6 +42,9 @@ namespace SplatXR
                     Mathf.Abs(camera.Position.x) <= 1e6f && Mathf.Abs(camera.Position.y) <= 1e6f &&
                     Mathf.Abs(camera.Position.z) <= 1e6f && camera.Euler.sqrMagnitude <= 1e12f))
                     throw new ArgumentException("Check the pose, clipping distances, image size and view budgets.");
+                if (temporaryParent != 0 && (temporaryParent <= budget || temporaryParent > pool))
+                    throw new ArgumentException("The temporary parent must exceed the splat limit and fit the candidate limit.");
+                TemporaryParent = temporaryParent;
                 Camera = camera;
                 Rotation = Quaternion.Euler(camera.Euler);
                 Padding = padding;
@@ -99,6 +104,20 @@ namespace SplatXR
             if (plan == null) throw new ArgumentNullException(nameof(plan));
             token.ThrowIfCancellationRequested();
             var options = plan.Settings;
+            int savedLimit = options.Budget;
+            if (plan.TemporaryParent != 0)
+            {
+                if (lowerBudgets.Length >= 31)
+                    throw new ArgumentException("Choose up to 31 saved lists per view when using a temporary parent.");
+                // Preserve both the caller's limits and its scratch settings. Using
+                // the same path as an explicit parent keeps the saved IDs identical.
+                options = options.Snapshot();
+                options.Budget = plan.TemporaryParent;
+                var limits = new int[lowerBudgets.Length + 1];
+                limits[0] = savedLimit;
+                Array.Copy(lowerBudgets, 0, limits, 1, lowerBudgets.Length);
+                lowerBudgets = limits;
+            }
             var picker = scene.Selection;
             var view = plan.View;
             progress?.Invoke("Selecting stereo candidates", 0);
@@ -119,9 +138,21 @@ namespace SplatXR
             progress?.Invoke("Selecting all visible originals", .04f);
             int full = Select();
             if (full < 1) throw new InvalidOperationException("No visible originals in the prepared view.");
-            return QuestAnchorFit.BuildLevels(MemoryMarshal.AsBytes(scene.Records.AsSpan()), scene.OriginalCount,
+            var levels = QuestAnchorFit.BuildLevels(MemoryMarshal.AsBytes(scene.Records.AsSpan()), scene.OriginalCount,
                 pool, picker.Order.AsSpan(0, full), options, lowerBudgets,
                 (step, t) => progress?.Invoke(step, .1f + .9f * t), token);
+            if (plan.TemporaryParent == 0) return levels;
+
+            // When culling or the area cap already made the parent fit,
+            // BuildLevels skipped the requested cut. Keep that first list.
+            if (levels[0].Count <= savedLimit)
+            {
+                levels[0].RequestedBudget = savedLimit;
+                return levels;
+            }
+            var saved = new QuestAnchorFit.Result[levels.Length - 1];
+            Array.Copy(levels, 1, saved, 0, saved.Length);
+            return saved;
         }
 
         internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
