@@ -47,6 +47,12 @@ namespace SplatXR
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
         private static readonly int OriginalCountId = Shader.PropertyToID("_SplatOriginalCount");
+        private static readonly int EffectActiveId = Shader.PropertyToID("_EffectActive");
+        private static readonly int EffectTimeId = Shader.PropertyToID("_EffectTime");
+        // Disintegrate offsets each world axis by at most 0.5 before rotating XZ
+        // and interpolating back to rest. The length never exceeds sqrt(3) / 2.
+        private const float DisintegratePadding = 0.87f;
+        private const string DisintegrateShader = "SplatXR/SplatEffectDisintegrate";
         private static readonly int ScaleId = Shader.PropertyToID("_ScaleFactor");
         private static readonly ProfilerMarker PackMarker = new ProfilerMarker("SplatXR.Quest.PackAndUpload");
         private static readonly ProfilerMarker SelectMarker = new ProfilerMarker("SplatXR.Quest.SelectAndSort");
@@ -71,16 +77,23 @@ namespace SplatXR
         private bool hasView;
         private float workerMs;
 
-        // Supported shaders share the buffer layout, bounds and depth order.
+        private bool disintegrate, orderIncludesMotion;
+
+        // Supported shaders share the buffer layout and sort by the original centers.
         // Change only our private material. Keep both buffers and any pending selection.
         public Shader SplatShader
         {
             get => material.shader;
-            set => material.shader = value;
+            set
+            {
+                material.shader = value;
+                disintegrate = value.name == DisintegrateShader;
+            }
         }
 
         public static bool SupportsShader(Shader shader) => shader != null && shader.isSupported &&
-            (shader == Shader.Find("SplatXR/SplatShader") || shader == Shader.Find("SplatXR/SplatEffectRadialReveal")) &&
+            (shader == Shader.Find("SplatXR/SplatShader") || shader == Shader.Find("SplatXR/SplatEffectRadialReveal") ||
+             shader == Shader.Find(DisintegrateShader) || shader == Shader.Find("SplatXR/SplatEffectGrow")) &&
             shader.keywordSpace.FindKeyword("SPLATXR_BUFFERED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PACKED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PAGED").isValid &&
@@ -142,6 +155,7 @@ namespace SplatXR
                 }
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
+                disintegrate = material.shader.name == DisintegrateShader;
                 quad = new Mesh { name = "SplatXR Quest quad", hideFlags = HideFlags.HideAndDontSave };
                 quad.vertices = new[] { new Vector3(-1, -1), new Vector3(1, -1), new Vector3(-1, 1), new Vector3(1, 1) };
                 quad.triangles = new[] { 0, 2, 1, 2, 3, 1 };
@@ -340,13 +354,14 @@ namespace SplatXR
             public Matrix4x4 Matrix, Left, Right;
             public Vector3 Eye, CropMin, CropMax, Rotation;
             public Quaternion InverseCropRotation;
-            public bool Stereo, Crop, Predicting, PreciseDistance;
+            public bool Stereo, Crop, Predicting, PreciseDistance, IncludeMotion;
             public float Padding;
             public QuestLodView Lod;
 
             public bool Matches(in View other) =>
                 Matrix == other.Matrix && Left == other.Left && Right == other.Right &&
                 Eye == other.Eye && Stereo == other.Stereo && Padding == other.Padding &&
+                IncludeMotion == other.IncludeMotion &&
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
@@ -365,10 +380,12 @@ namespace SplatXR
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
             Matrix4x4 model = transform.localToWorldMatrix;
+            bool moving = disintegrate && (source.GetFloat(EffectActiveId) > 0.5f || source.GetFloat(EffectTimeId) > 0f);
             var view = new View
             {
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
-                Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled, Padding = padding,
+                Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled,
+                IncludeMotion = moving, Padding = Mathf.Max(0, padding) + (moving ? DisintegratePadding : 0f),
                 PreciseDistance = preciseDistance,
                 Crop = crop, CropMin = cropMin, CropMax = cropMax, Rotation = rotation
             };
@@ -451,35 +468,16 @@ namespace SplatXR
 
             if (pending != null && pending.IsCompleted)
             {
-                SubmittedCount = pending.GetAwaiter().GetResult();
-                ProxyCount = selection.ProxyCount;
-                EstimatedPixels = selection.EstimatedPixels;
-                OverBudget = selection.OverBudget;
-                SelectionMs = workerMs;
-                displayedAt = startedAt;
+                int count = pending.GetAwaiter().GetResult();
                 pending = null;
-                if (SubmittedCount > 0)
-                {
-                    using (UploadMarker.Auto())
-                    {
-                        front ^= 1;
-                        // Size the inactive buffer from the completed plan. Keep the
-                        // other buffer intact while the previous draw may still need it.
-                        if (orders[front] == null || orders[front].count < SubmittedCount)
-                        {
-                            var replacement = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
-                                selection.Order.Length, sizeof(uint));
-                            orders[front]?.Dispose();
-                            orders[front] = replacement;
-                        }
-                        orders[front].SetData(selection.Order, 0, 0, SubmittedCount);
-                        properties.SetBuffer(OrderId, orders[front]);
-                    }
-                }
+                // An in-flight stationary selection might omit splats moving into view.
+                if (!moving || lastView.IncludeMotion)
+                    PublishOrder(count);
             }
 
             double now = Time.realtimeSinceStartupAsDouble;
-            if (pending == null && (!hasView || (now - startedAt >= interval && !view.Matches(lastView))))
+            if (pending == null && (!hasView || moving != lastView.IncludeMotion ||
+                (now - startedAt >= interval && !view.Matches(lastView))))
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
                 // The worker never touches a camera, material, mesh or graphics buffer.
@@ -497,6 +495,12 @@ namespace SplatXR
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
                 material.CopyPropertiesFromMaterial(source);
+                // Keep the previous pose at rest until the first motion-aware order arrives.
+                if (moving && !orderIncludesMotion)
+                {
+                    material.SetFloat(EffectActiveId, 0f);
+                    material.SetFloat(EffectTimeId, 0f);
+                }
                 material.enableInstancing = true;
                 material.EnableKeyword("SPLATXR_BUFFERED");
                 if (pages.Length > 1) material.EnableKeyword("SPLATXR_PAGED");
@@ -516,7 +520,7 @@ namespace SplatXR
                 {
                     camera = pair ? portalLeft : camera,
                     layer = transform.gameObject.layer,
-                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, padding),
+                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, view.Padding),
                     matProps = properties,
                     shadowCastingMode = ShadowCastingMode.Off,
                     receiveShadows = false,
@@ -527,6 +531,35 @@ namespace SplatXR
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quad, 0, SubmittedCount);
+                }
+            }
+        }
+
+        private void PublishOrder(int count)
+        {
+            orderIncludesMotion = lastView.IncludeMotion;
+            SubmittedCount = count;
+            ProxyCount = selection.ProxyCount;
+            EstimatedPixels = selection.EstimatedPixels;
+            OverBudget = selection.OverBudget;
+            SelectionMs = workerMs;
+            displayedAt = startedAt;
+            if (SubmittedCount > 0)
+            {
+                using (UploadMarker.Auto())
+                {
+                    front ^= 1;
+                    // Size the inactive buffer from the completed plan. Keep the
+                    // other buffer intact while the previous draw may still need it.
+                    if (orders[front] == null || orders[front].count < SubmittedCount)
+                    {
+                        var replacement = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                            selection.Order.Length, sizeof(uint));
+                        orders[front]?.Dispose();
+                        orders[front] = replacement;
+                    }
+                    orders[front].SetData(selection.Order, 0, 0, SubmittedCount);
+                    properties.SetBuffer(OrderId, orders[front]);
                 }
             }
         }

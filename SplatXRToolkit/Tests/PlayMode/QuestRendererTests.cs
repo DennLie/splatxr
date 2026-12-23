@@ -496,11 +496,11 @@ namespace SplatXR.Tests
                 // An unsupported effect must fall back while selected and recover
                 // without a reload or a manual toggle, including on binary assets.
                 var originalShader = source.shader;
-                var unsupported = Shader.Find("SplatXR/SplatEffectDisintegrate");
+                var unsupported = Shader.Find("SplatXR/SplatEffectGenie");
                 Assert.IsNotNull(unsupported);
                 renderer.questRequireBuffered = true;
                 LogAssert.Expect(LogType.Warning,
-                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Mesh fallback disabled.");
+                    "Quest renderer does not support SplatXR/SplatEffectGenie. Mesh fallback disabled.");
                 source.shader = unsupported;
                 yield return WaitFor(() => !renderer.QuestRendererActive);
                 yield return null;
@@ -513,7 +513,7 @@ namespace SplatXR.Tests
                 // the next Update must not wait for, or upload, a complete fallback mesh.
                 renderer.sortingRate = 60f;
                 LogAssert.Expect(LogType.Warning,
-                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Using mesh renderer.");
+                    "Quest renderer does not support SplatXR/SplatEffectGenie. Using mesh renderer.");
                 source.shader = unsupported;
                 yield return null;
                 Assert.IsFalse(renderer.QuestRendererActive);
@@ -525,7 +525,7 @@ namespace SplatXR.Tests
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
 
                 LogAssert.Expect(LogType.Warning,
-                    "Quest renderer does not support SplatXR/SplatEffectDisintegrate. Using mesh renderer.");
+                    "Quest renderer does not support SplatXR/SplatEffectGenie. Using mesh renderer.");
                 source.shader = unsupported;
                 yield return WaitFor(() => filter.sharedMesh.vertexCount == 8);
                 Assert.IsFalse(renderer.QuestRendererActive);
@@ -718,6 +718,142 @@ namespace SplatXR.Tests
                 source.shader = standard;
                 source.SetFloat("_Transparency", 0.5f);
                 yield return CheckFrame(0.5f, 0.337f);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (originalCamera) originalCamera.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(source);
+                Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator GrowAndDisintegrateKeepBufferedData() => CheckEffects(false);
+
+        [UnityTest]
+        public IEnumerator PackedGrowAndDisintegrateKeepBufferedData() => CheckEffects(true);
+
+        private static IEnumerator CheckEffects(bool packed)
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.supportsInstancing || SystemInfo.graphicsShaderLevel < 45 ||
+                SystemInfo.maxComputeBufferInputsVertex < 2 ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires instanced draws and floating point readback.");
+
+            var grow = Shader.Find("SplatXR/SplatEffectGrow");
+            var disintegrate = Shader.Find("SplatXR/SplatEffectDisintegrate");
+#if !UNITY_EDITOR
+            if (!grow || !disintegrate) Assert.Ignore("Include Grow and Disintegrate in the test player.");
+#endif
+            Assert.IsNotNull(grow);
+            Assert.IsNotNull(disintegrate);
+            var originalCamera = Camera.main;
+            if (originalCamera) originalCamera.enabled = false;
+            var camera = new GameObject("Effect camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixels = new Texture2D(11, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Effect scene");
+            var input = new TextAsset(Header + Red);
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            try
+            {
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = renderer.questRequireBuffered = true;
+                renderer.questPacked = packed;
+                renderer.questTrimEdges = true;
+                renderer.questSortInterval = renderer.questFrustumPadding = 0f;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+
+                IEnumerator CheckRow(int x, int y, float red, float green = 0, bool glow = false)
+                {
+                    for (int i = 0; i < 30; ++i)
+                    {
+                        yield return null;
+                        Assert.IsTrue(renderer.QuestRendererActive);
+                        Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
+                        Assert.AreEqual(1, renderer.QuestSubmittedCount);
+                        if (GraphicsSettings.currentRenderPipeline == null) camera.Render();
+                        var previous = RenderTexture.active;
+                        try
+                        {
+                            RenderTexture.active = target;
+                            pixels.ReadPixels(new Rect(x, y, 11, 1), 0, 0);
+                        }
+                        finally { RenderTexture.active = previous; }
+                        Color sample = pixels.GetPixel(0, 0);
+                        if (Mathf.Abs(sample.r - red) < 0.02f && Mathf.Abs(sample.g - green) < 0.02f &&
+                            sample.b < 0.01f && (!glow || (Mathf.Abs(pixels.GetPixel(8, 0).r - red) < 0.02f &&
+                            pixels.GetPixel(10, 0).r < 0.01f))) yield break;
+                    }
+                    Assert.Fail($"Unexpected effect at ({x}, {y}): {pixels.GetPixel(0, 0)} / " +
+                        $"{pixels.GetPixel(8, 0)} / {pixels.GetPixel(10, 0)}");
+                }
+
+                yield return CheckRow(64, 64, 1);
+                source.shader = grow;
+                source.SetFloat("_GlowIntensity", 1f);
+                source.SetColor("_GlowColor", Color.green);
+                var effect = scene.AddComponent<SplatEffectsBuildingBlock>();
+                effect.effectMaterial = source;
+                effect.timeMultiplier = 0;
+                effect.StartEffect();
+                effect.SetTime(0);
+                yield return CheckRow(64, 64, 0);
+                // At t=.625 the glow adds .356 alpha across a disc of radius 8.82 px.
+                // With zero transparency none of these pixels can come from the Gaussian.
+                source.SetFloat("_Transparency", 0);
+                effect.SetTime(.625f);
+                yield return CheckRow(64, 64, .356f, .253f, true);
+                source.SetFloat("_GrowHeight", 0);
+                yield return CheckRow(64, 64, .356f, .253f, true);
+                source.SetFloat("_GrowHeight", 5);
+                source.SetFloat("_Transparency", 1);
+                effect.SetTime(1);
+                yield return CheckRow(64, 64, 1);
+                effect.StopEffect();
+                effect.SetTime(0);
+                source.shader = disintegrate;
+                yield return CheckRow(64, 64, 1);
+
+                // Rest center at the world origin (the displacement hash is exactly zero).
+                // Rest Y = .331 above the eye. The 1.15x guard reaches .242 plus
+                // a .049 radius, so the center is excluded. At t=.5 it moves to
+                // (-.10, -.25, -.34) and re-enters at (27,94) with half opacity.
+                source.SetFloat("_ScaleFactor", .1f);
+                scene.transform.position = new Vector3(0, 0, -.2f);
+                camera.transform.position = new Vector3(0, -.331f, -2f);
+                camera.fieldOfView = 12;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                renderer.questSortInterval = 30;
+                effect.SetTime(.5f);
+                effect.StartEffect();
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 1);
+                yield return CheckRow(27, 94, .499f);
+                effect.StopEffect();
+                yield return CheckRow(27, 94, .499f);
+                effect.SetLoop(true);
+                effect.SetTime(1);
+                effect.StartEffect();
+                yield return CheckRow(27, 94, 0);
+                Assert.AreEqual(0f, effect.EffectTime);
+                effect.StopEffect();
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+                Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
             }
             finally
             {

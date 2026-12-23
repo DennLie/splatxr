@@ -95,6 +95,9 @@ struct v2f
     float4 vertex : SV_POSITION;
     float4 colorOpacity : TEXCOORD0;
     float2 vpositionScaled : TEXCOORD1;
+#if defined(SPLATXR_GROW)
+    nointerpolation float glow : TEXCOORD3;
+#endif
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_DENSE_PROXIES)
     nointerpolation float coverage : TEXCOORD2;
 #endif
@@ -115,9 +118,15 @@ float3 applyASC_CDL(float3 color, float3 slope, float3 offset, float3 power)
 
 
 float _ScaleFactor;
-#if defined(SPLATXR_RADIAL_REVEAL)
+#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_GROW)
+    #define SPLATXR_EFFECT
 float _EffectActive;
 float _EffectTime;
+#endif
+#if defined(SPLATXR_GROW)
+float _GrowHeight;
+float _GlowIntensity;
+fixed4 _GlowColor;
 #endif
 
 fixed4 _ColorTint;
@@ -132,9 +141,9 @@ float4 _ASC_CDL_Offset;
 float4 _ASC_CDL_Power;
 float _ASC_CDL_Enable;
 
-float3 gradeColor(float3 color)
+float3 gradeColor(float3 color, float3 glow)
 {
-#if defined(SPLATXR_RADIAL_REVEAL)
+#if defined(SPLATXR_EFFECT)
     if (_ASC_CDL_Enable >= 0.5)
 #else
     if (_ASC_CDL_Enable > 0.5)
@@ -145,6 +154,9 @@ float3 gradeColor(float3 color)
     color = GammaToLinearSpace(color);
 
     color *= _ColorTint.rgb;
+#if defined(SPLATXR_GROW)
+    color += glow;
+#endif
 
     float3 temperatureShift = lerp(float3(1.0, 1.0, 1.0),
                                    _Temperature > 0 ? float3(1.0, 0.9, 0.8) : float3(0.8, 0.9, 1.0),
@@ -202,23 +214,50 @@ v2f vert (appdata v)
     float density = splatIndex >= _SplatOriginalCount ? saturate((opacity - 0.70) * 4.0) : 0.0;
     o.coverage = 1.0 + 2.0 * density;
 #endif
+    float3 glowColor = 0.0;
+#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE)
+    float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
+#endif
 #if defined(SPLATXR_RADIAL_REVEAL)
     // The effect only shrinks a splat around its fixed world center. The
     // normal full-size visibility bounds and depth order remain valid.
-    float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
     float2 growth = float2(1.0, 1.0);
     if (_EffectActive > 0.5)
         growth = radialGrow(worldCenter.xyz, _EffectTime, float3(0.0, 0.0, 0.0));
     opacity *= growth.y;
+#elif defined(SPLATXR_DISINTEGRATE)
+    // A nonzero time freezes the displaced pose when the effect is paused.
+    if (_EffectActive > 0.5 || _EffectTime > 0.0)
+    {
+        float4 result = disintegrate(worldCenter.xyz, _EffectTime, 0.5);
+        worldCenter.xyz = result.xyz;
+        opacity *= result.w;
+    }
+#elif defined(SPLATXR_GROW)
+    float growScale = 1.0;
+    if (_EffectActive > 0.5)
+    {
+        float3 height = _GrowHeight.xxx;
+        GrowResult result = growEffect(centerPos * _ScaleFactor, _EffectTime, -height, height,
+                                       _GlowIntensity, _GlowColor.rgb);
+        growScale = result.scaleFactor;
+        opacity *= result.opacity;
+        glowColor = result.glowColor;
+    }
+    o.glow = length(glowColor) * 0.5;
 #endif
     o.colorOpacity = float4(0.0, 0.0, 0.0, opacity * _Transparency);
 
+#if defined(SPLATXR_GROW)
+    if (o.colorOpacity.a < 1.0 / 255.0 && o.glow < 1.0 / 255.0)
+#else
     if (o.colorOpacity.a < 1.0 / 255.0)
+#endif
     {
         return o;
     }
 
-#if !defined(SPLATXR_RADIAL_REVEAL)
+#if !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE)
     float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
 #endif
     float4 viewCenter = mul(UNITY_MATRIX_V, worldCenter);
@@ -270,6 +309,8 @@ v2f vert (appdata v)
     float scale2 = _ScaleFactor * _ScaleFactor;
 #if defined(SPLATXR_RADIAL_REVEAL)
     scale2 = scale2 * growth.x * growth.x;
+#elif defined(SPLATXR_GROW)
+    scale2 = scale2 * growScale * growScale;
 #endif
     float a = dot(T0, VrkT0) * scale2 + 0.3;
     float b = dot(T0, VrkT1) * scale2;
@@ -305,6 +346,11 @@ v2f vert (appdata v)
         // The extra coverage still applies at the trim boundary during fades.
         edgeAlpha *= o.coverage;
     #endif
+    #if defined(SPLATXR_GROW)
+        // The glow adds alpha across the full disc even at zero transparency.
+        // Leave its support intact and avoid log(0) on a glow-only splat.
+        if (o.glow > 0.0) edgeAlpha = 1.0;
+    #endif
     float radiusSquared = 0.25 * log(510.0 * edgeAlpha);
     // Optional dense shell in asset coordinates. Both eyes use the same
     // cutoff, even while the viewer moves. Release the extra crop as
@@ -312,6 +358,9 @@ v2f vert (appdata v)
     float cap = 1.0;
     if (_SplatBackdropStartSq > 0 && dot(centerPos, centerPos) > _SplatBackdropStartSq)
         cap = 1.0 - 0.4 * saturate((o.colorOpacity.a - 0.90) * 12.5);
+    #if defined(SPLATXR_GROW)
+        if (o.glow > 0.0) cap = 1.0;
+    #endif
     corner *= min(cap, sqrt(saturate(radiusSquared + 1e-5)));
     o.vpositionScaled = sqrt8 * corner;
 #endif
@@ -322,7 +371,7 @@ v2f vert (appdata v)
              + projectionT[0] * viewOffset.x
              + projectionT[1] * viewOffset.y;
 
-    o.colorOpacity.rgb = gradeColor(color);
+    o.colorOpacity.rgb = gradeColor(color, glowColor);
 
     return o;
 }
@@ -338,5 +387,8 @@ fixed4 frag (v2f i) : SV_Target
     weight = saturate(weight * i.coverage);
 #endif
     float opacity = weight * i.colorOpacity.a;
+#if defined(SPLATXR_GROW)
+    opacity = saturate(opacity + i.glow);
+#endif
     return fixed4(i.colorOpacity.rgb * opacity, opacity);
 }

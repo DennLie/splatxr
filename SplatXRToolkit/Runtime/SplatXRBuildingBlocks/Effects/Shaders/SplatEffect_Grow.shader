@@ -48,6 +48,52 @@ Shader "SplatXR/SplatEffectGrow"
             #pragma vertex vert
             #pragma fragment frag
 
+            #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_PAGED
+            #pragma multi_compile_local_vertex _ SPLATXR_TRIM
+            #pragma multi_compile_local _ SPLATXR_DENSE_PROXIES
+            #pragma target 4.5 SPLATXR_BUFFERED
+
+            struct GrowResult
+            {
+                float scaleFactor;
+                float opacity;
+                float3 glowColor;
+            };
+
+            GrowResult growEffect(float3 pos, float t, float3 minBounds, float3 maxBounds, float glowIntensity, float3 glowColor)
+            {
+                float normalizedTime = saturate(t);
+
+                // Treat a zero-height reveal as a single plane, centered on the wave.
+                float height = maxBounds.y - minBounds.y;
+                float offset = pos.y - minBounds.y;
+                float relativeHeight = height == 0.0 ? 0.5 + 0.5 * sign(offset) : offset / height;
+                relativeHeight = saturate(relativeHeight);
+
+                float wavePosition = normalizedTime * 1.2 - 0.2;
+                float distanceFromWave = relativeHeight - wavePosition;
+
+                float visibility = 1.0 - smoothstep(-0.1, 0.1, distanceFromWave);
+
+                float scaleProgress = smoothstep(-0.05, 0.15, -distanceFromWave);
+                float scaleFactor = lerp(0.1, 1.0, scaleProgress);
+
+                float glowFactor = 1.0 - smoothstep(0.0, 0.2, abs(distanceFromWave));
+                glowFactor *= visibility;
+
+                GrowResult result;
+                result.scaleFactor = scaleFactor;
+                result.opacity = visibility;
+                result.glowColor = glowColor * glowIntensity * glowFactor;
+                return result;
+            }
+
+            #if defined(SPLATXR_BUFFERED)
+                #define SPLATXR_GROW
+                #include "../../Renderer/Shaders/SplatXRProjection.cginc"
+            #else
             #include "UnityCG.cginc"
 
             struct appdata
@@ -68,38 +114,6 @@ Shader "SplatXR/SplatEffectGrow"
                 float3 vpositionGlow : TEXCOORD1;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
-
-            struct GrowResult
-            {
-                float scaleFactor;
-                float opacity;
-                float3 glowColor;
-            };
-
-            GrowResult growEffect(float3 pos, float t, float3 minBounds, float3 maxBounds, float glowIntensity, float3 glowColor)
-            {
-                float normalizedTime = saturate(t);
-
-                float relativeHeight = (pos.y - minBounds.y) / (maxBounds.y - minBounds.y);
-                relativeHeight = saturate(relativeHeight);
-
-                float wavePosition = normalizedTime * 1.2 - 0.2;
-                float distanceFromWave = relativeHeight - wavePosition;
-
-                float visibility = 1.0 - smoothstep(-0.1, 0.1, distanceFromWave);
-
-                float scaleProgress = smoothstep(-0.05, 0.15, -distanceFromWave);
-                float scaleFactor = lerp(0.1, 1.0, scaleProgress);
-
-                float glowFactor = 1.0 - smoothstep(0.0, 0.2, abs(distanceFromWave));
-                glowFactor *= visibility;
-
-                GrowResult result;
-                result.scaleFactor = scaleFactor;
-                result.opacity = visibility;
-                result.glowColor = glowColor * glowIntensity * glowFactor;
-                return result;
-            }
 
             float _ScaleFactor;
             float _EffectActive;
@@ -247,6 +261,7 @@ Shader "SplatXR/SplatEffectGrow"
                 float opacity = saturate(exp(-0.5 * A) * i.colorOpacity.a + i.vpositionGlow.z);
                 return fixed4(i.colorOpacity.rgb * opacity, opacity);
             }
+            #endif
             ENDCG
         }
     }
