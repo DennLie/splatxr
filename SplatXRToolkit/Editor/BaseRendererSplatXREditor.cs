@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
+            "questAdaptiveBudget", "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -241,6 +241,18 @@ namespace SplatXR
                 if (renderer.QuestLodActive)
                 {
                     EditorGUILayout.LabelField("Quest LoD", "Active");
+                    if (renderer.questAdaptiveBudget)
+                    {
+                        if (renderer.QuestAppGpuMs > 0)
+                            EditorGUILayout.LabelField("XR App GPU / Display", $"{renderer.QuestAppGpuMs:F2} ms / {renderer.QuestDisplayHz:F1} Hz");
+                        else
+                            EditorGUILayout.HelpBox("Waiting for valid XR app GPU time and refresh rate. Limits stay at their last values.", MessageType.Info);
+                        EditorGUILayout.LabelField("Requested Budget Scale", $"{renderer.QuestBudgetScale:P0}");
+                        if (renderer.QuestAppliedSplatBudget > 0)
+                            EditorGUILayout.LabelField("Applied Splat Budget", $"{renderer.QuestAppliedSplatBudget:N0}");
+                        if (renderer.QuestAppliedPixelBudget > 0)
+                            EditorGUILayout.LabelField("Applied Pixel Budget", $"{renderer.QuestAppliedPixelBudget * 1e-6f:F2} MP");
+                    }
                     EditorGUILayout.LabelField("Proxy Splats", $"{renderer.QuestProxyCount:N0}");
                     EditorGUILayout.LabelField(new GUIContent("Estimated Quad Pixels", "Total projected quad area across both eyes, including overlap."),
                         new GUIContent($"{renderer.QuestEstimatedPixels / 1000000f:F2} MP"));
@@ -363,6 +375,7 @@ namespace SplatXR
                 new GUIContent("Splat Budget", "Target number of submitted splats. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPixelBudget"),
                 new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questAdaptiveBudget"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
             var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");

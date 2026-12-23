@@ -55,6 +55,8 @@ namespace SplatXR
         public int questSplatBudget = 300000;
         [Min(0), Tooltip("Estimated quad megapixels across both eyes. Zero disables the limit.")]
         public float questPixelBudget;
+        [Tooltip("With LoD, use XR app GPU time and display refresh rate to adapt positive splat and pixel budgets between 25% and 100%. The display refresh rate is unchanged.")]
+        public bool questAdaptiveBudget;
         [Range(0.1f, 1f), Tooltip("Relative LoD priority at the edges of a perspective view. 1 keeps the original distribution. Try 0.3 to favor detail near the center of either eye.")]
         public float questPeripheralPriority = 1f;
         [Tooltip("Prefer detail where merging splats loses local color and coverage. Requires a recent Quest LoD bake. Compare image stability and GPU time at your target budget.")]
@@ -95,6 +97,11 @@ namespace SplatXR
         public int QuestProxyCount => ActiveRenderer?.ProxyCount ?? 0;
         public float QuestEstimatedPixels => ActiveRenderer?.EstimatedPixels ?? 0;
         public bool QuestOverBudget => ActiveRenderer?.OverBudget ?? false;
+        public float QuestAppGpuMs => ActiveRenderer?.LastAppGpuMs ?? 0;
+        public float QuestDisplayHz => ActiveRenderer?.RefreshHz ?? 0;
+        public float QuestBudgetScale => ActiveRenderer?.BudgetScale ?? 1f;
+        public int QuestAppliedSplatBudget => ActiveRenderer?.AppliedSplatBudget ?? 0;
+        public float QuestAppliedPixelBudget => ActiveRenderer?.AppliedPixelBudget ?? 0;
 
         [HideInInspector]
         public Material material;
@@ -428,7 +435,8 @@ namespace SplatXR
                     Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
                     Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
                     questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
-                    questPrioritizeLocalDetail, submit);
+                    questPrioritizeLocalDetail, submit,
+                    questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default);
         }
 
         private void Update()

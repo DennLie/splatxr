@@ -120,6 +120,13 @@ namespace SplatXR
         public int ProxyCount => hideOrder ? 0 : orderProxyCount;
         public float EstimatedPixels { get; private set; }
         public bool OverBudget { get; private set; }
+        private QuestAdaptiveBudget feedback;
+        private int lastSubmittedFrame;
+        public float LastAppGpuMs => feedback.GpuMs;
+        public float RefreshHz => feedback.RefreshHz;
+        public float BudgetScale => feedback.Scale;
+        public int AppliedSplatBudget { get; private set; }
+        public float AppliedPixelBudget { get; private set; }
         public int SubmittedCount => hideOrder ? 0 : orderCount;
         public float SelectionMs { get; private set; }
         public float OrderAgeMs => displayedAt == 0 ? 0 : (float)((Time.realtimeSinceStartupAsDouble - displayedAt) * 1000);
@@ -518,7 +525,8 @@ namespace SplatXR
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
-            Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true)
+            Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
+            QuestDisplayTiming timing = default)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -603,6 +611,17 @@ namespace SplatXR
                     view.Lod.Near = Mathf.Min(l.zNear, r.zNear);
                     view.Lod.Far = Mathf.Max(l.zFar, r.zFar);
                 }
+                if (timing.Enabled && (splatBudget > 0 || pixelBudget > 0))
+                {
+                    int frame = Time.frameCount;
+                    bool matchingDraw = HasOrder && lastSubmittedFrame == unchecked(frame - 1) &&
+                        AppliedSplatBudget == feedback.Limit(splatBudget) &&
+                        AppliedPixelBudget == feedback.LimitPixels(pixelBudget);
+                    feedback.Sample(frame, timing.GpuSeconds, timing.RefreshHz, matchingDraw);
+                    splatBudget = feedback.Limit(splatBudget);
+                    pixelBudget = feedback.LimitPixels(pixelBudget);
+                }
+                else feedback = default;
                 view.Lod.SplatBudget = splatBudget;
                 view.Lod.PixelBudget = pixelBudget;
                 view.Lod.PrioritizeLocalDetail = prioritizeLocalDetail;
@@ -640,6 +659,7 @@ namespace SplatXR
             hideOrder = motion.Kind == Effect.Rain &&
                 (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
             if (!submit || SubmittedCount == 0) return;
+            lastSubmittedFrame = Time.frameCount;
             using (DrawMarker.Auto())
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
@@ -697,6 +717,8 @@ namespace SplatXR
         {
             orderMotion = lastView.Motion;
             orderCount = count;
+            AppliedSplatBudget = lastView.Lod.SplatBudget;
+            AppliedPixelBudget = lastView.Lod.PixelBudget;
             orderProxyCount = selection.ProxyCount;
             EstimatedPixels = selection.EstimatedPixels;
             OverBudget = selection.OverBudget;
