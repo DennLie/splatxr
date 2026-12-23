@@ -89,12 +89,13 @@ namespace SplatXR
             return MakeView(plan, scene.OriginalCount, result);
         }
 
-        private static QuestDetailView MakeView(Plan plan, int originals, QuestAnchorFit.Result result)
+        private static QuestDetailView MakeView(Plan plan, int originals, QuestAnchorFit.Result result,
+            QuestDetailView parent = null)
         {
             var options = plan.Settings;
             return new QuestDetailView(plan.Camera.Position, plan.Rotation, options.Head.VerticalFovDegrees,
                 options.Width, options.Height, options.IPD, options.Near, options.Far, plan.Radius, plan.Degrees,
-                (float)result.EstimatedQuadPixels, originals, result.SpatialIds);
+                (float)result.EstimatedQuadPixels, originals, result.SpatialIds, parent);
         }
 
         private static QuestAnchorFit.Result[] Prepare(QuestScenePackage scene, Plan plan, int[] lowerBudgets,
@@ -156,7 +157,8 @@ namespace SplatXR
         }
 
         internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
-            Action<string, float> progress = null, CancellationToken token = default, int[] lowerBudgets = null)
+            Action<string, float> progress = null, CancellationToken token = default, int[] lowerBudgets = null,
+            bool compactSubsets = false)
         {
             if (string.IsNullOrEmpty(file) || !file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Select a prepared .sxrq scene.", nameof(file));
@@ -184,12 +186,17 @@ namespace SplatXR
                 var levels = Prepare(scene, plans[i], limits,
                     (phase, t) => progress?.Invoke($"View {index + 1} of {plans.Length} · {phase}",
                         .04f + .91f * (index + t) / plans.Length), token);
+                QuestDetailView previous = null;
                 foreach (var level in levels)
                 {
-                    total += level.Count;
-                    if (total > QuestDetailViews.MaxIds)
-                        throw new InvalidOperationException("The selected views exceed 4,194,304 IDs. Reduce the budget or number of views.");
-                    items.Add(MakeView(plans[i], scene.OriginalCount, level));
+                    var parent = compactSubsets && previous != null && previous.MaskWords < level.Count
+                        ? previous : null;
+                    var item = MakeView(plans[i], scene.OriginalCount, level, parent);
+                    total += item.Storage.Length;
+                    if (total > QuestDetailViews.MaxWords)
+                        throw new InvalidOperationException("The selected views exceed 16 MiB of IDs and masks. Reduce the budget or number of views.");
+                    items.Add(item);
+                    previous = item;
                     results.Add(level);
                 }
             }
@@ -208,7 +215,7 @@ namespace SplatXR
                     stream.Position = 0;
                     var check = QuestDetailViews.Read(stream, scene.ContentId, scene.OriginalCount, token);
                     for (int i = 0; i < items.Count; ++i)
-                        if (!items[i].Ids.AsSpan().SequenceEqual(check.Items[i].Ids))
+                        if (!results[i].SpatialIds.AsSpan().SequenceEqual(check.Items[i].SpatialIds()))
                             throw new InvalidDataException("Detail verification failed.");
                 }
                 token.ThrowIfCancellationRequested();

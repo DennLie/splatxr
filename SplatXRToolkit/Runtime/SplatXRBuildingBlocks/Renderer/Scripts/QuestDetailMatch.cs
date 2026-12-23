@@ -123,7 +123,7 @@ namespace SplatXR
             QuestDetailView result = null;
             foreach (var view in views.Items)
             {
-                if (view.Ids.Length > budget || !(near / scale >= view.Near * .9999f &&
+                if (view.Count > budget || !(near / scale >= view.Near * .9999f &&
                     far / scale <= view.Far * 1.0001f)) continue;
                 if (stereo && !(Mathf.Abs(separation - view.EyeDistance) <= view.EyeDistance * .20f &&
                     Vector3.Dot(r.Origin - l.Origin, l.Right) >= separation * .99f)) continue;
@@ -143,7 +143,7 @@ namespace SplatXR
                     preferredValid = true;
                     score -= .08f;
                 }
-                else if (preferred != null && preferred.Ids.Length > budget && view.SameCapture(preferred))
+                else if (preferred != null && preferred.Count > budget && view.SameCapture(preferred))
                 {
                     // Changing quality preserves pose hysteresis, while the
                     // old list itself stays invalid at the smaller budget.
@@ -157,7 +157,7 @@ namespace SplatXR
             // low-cost list must not block recovery when the limit rises.
             if (result != null)
                 foreach (var level in views.Items)
-                    if (level.Ids.Length > result.Ids.Length && level.Ids.Length <= budget &&
+                    if (level.Count > result.Count && level.Count <= budget &&
                         result.SameCapture(level)) result = level;
             return result;
         }

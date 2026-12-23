@@ -20,6 +20,7 @@ namespace SplatXR
         [SerializeField] private float radius = .12f, degrees = 5f, padding = .1f;
         [SerializeField] private float diskMegapixels;
         [SerializeField] private int temporaryParent;
+        [SerializeField] private bool compactSubsets;
         [SerializeField] private Transform root;
         [SerializeField] private float scaleFactor = 1f;
         private Vector2 scroll;
@@ -96,6 +97,12 @@ namespace SplatXR
                         lowerBudgets.Add(Mathf.Max(1, (int)((long)previous * 3 / 4)));
                 if (lowerBudgets.Count != 0)
                     EditorGUILayout.HelpBox("Use decreasing limits for each pose. Every lower list keeps a subset of its parent and scales its estimated fill with the count. The renderer picks the largest list that fits the current splat limit. Check coverage at the lowest level.", MessageType.Info);
+                if (lowerBudgets.Count != 0)
+                {
+                    compactSubsets = EditorGUILayout.Toggle("Pack lower levels (v2)", compactSubsets);
+                    if (compactSubsets)
+                        EditorGUILayout.HelpBox("Store smaller levels as bit masks in .sxrv version 2. Older players need the standard version 1 file. The .sxrq is unchanged.", MessageType.Info);
+                }
                 pool = EditorGUILayout.IntField("Candidate limit", pool);
                 temporaryParent = EditorGUILayout.IntField(new GUIContent("Temporary parent limit",
                     "Zero disables this option. Prepare a larger list in the editor, then refine the first saved list using visible contrast."), temporaryParent);
@@ -153,6 +160,7 @@ namespace SplatXR
                 if (string.IsNullOrEmpty(input) || !input.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase) || !File.Exists(input))
                     throw new ArgumentException("Choose a local .sxrq file.");
                 var limits = lowerBudgets.ToArray();
+                bool pack = compactSubsets && limits.Length > 0;
                 if (poses.Count * (1 + limits.Length) > 32)
                     throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
                 int previous = budget;
@@ -179,7 +187,7 @@ namespace SplatXR
                 cancellation = new CancellationTokenSource();
                 var token = cancellation.Token;
                 pending = Task.Run(() => QuestDetailViewBaker.Export(scene, plans, replace,
-                    (text, value) => { phase = text; progress = value; }, token, limits), token);
+                    (text, value) => { phase = text; progress = value; }, token, limits, pack), token);
             }
             catch (Exception e)
             {

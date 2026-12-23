@@ -63,11 +63,11 @@ namespace SplatXR.Tests
                 Assert.IsTrue(report.AutoBudgetApplied);
                 Assert.Greater(report.EffectiveDiskBudget, 0);
                 Assert.LessOrEqual(report.EstimatedDiskPixels, report.EffectiveDiskBudget + .001);
-                Assert.LessOrEqual(item.Ids.Length, 720);
-                Assert.Greater(item.Ids.Length, 0);
-                Assert.AreEqual(item.Ids.Length, report.OriginalCount + item.ProxyCount);
+                Assert.LessOrEqual(item.Count, 720);
+                Assert.Greater(item.Count, 0);
+                Assert.AreEqual(item.Count, report.OriginalCount + item.ProxyCount);
                 Assert.AreEqual(report.ProxyCount, item.ProxyCount);
-                CollectionAssert.AreEqual(report.SpatialIds, item.Ids);
+                CollectionAssert.AreEqual(report.SpatialIds, item.SpatialIds());
             }
         }
 
@@ -128,6 +128,30 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void PackingPreservesEveryPreparedSlotAndRestartsAtEachPose()
+        {
+            var plans = new[] { Inputs(), Inputs(.02f) };
+            int[] lower = { 500, 300 };
+            var plain = QuestDetailViewBaker.Export(package, plans, false, lowerBudgets: lower);
+            var legacy = File.ReadAllBytes(output);
+            Assert.AreEqual(1, BitConverter.ToInt32(legacy, 4));
+            var compact = QuestDetailViewBaker.Export(package, plans, true, lowerBudgets: lower, compactSubsets: true);
+            var bytes = File.ReadAllBytes(output);
+            Assert.AreEqual(2, BitConverter.ToInt32(bytes, 4));
+            Assert.Less(bytes.Length, legacy.Length);
+            using var stream = new MemoryStream(bytes);
+            var file = QuestDetailViews.Read(stream, id, N);
+            Assert.AreEqual(6, file.Items.Length);
+            for (int i = 0; i < file.Items.Length; ++i)
+            {
+                Assert.AreEqual(i % 3 == 0, file.Items[i].Parent == null);
+                CollectionAssert.AreEqual(plain[i].SpatialIds, compact[i].SpatialIds);
+                CollectionAssert.AreEqual(plain[i].SpatialIds, file.Items[i].SpatialIds());
+                Assert.AreEqual(plain[i].ProxyCount, file.Items[i].ProxyCount);
+            }
+        }
+
+        [Test]
         public void LowerLevelsReuseTheParentAndStayWithinBothLimits()
         {
             var plan = Inputs();
@@ -151,7 +175,7 @@ namespace SplatXR.Tests
             for (int i = 0; i < file.Items.Length; ++i)
             {
                 var item = results[i];
-                CollectionAssert.AreEqual(item.SpatialIds, file.Items[i].Ids);
+                CollectionAssert.AreEqual(item.SpatialIds, file.Items[i].SpatialIds());
                 Assert.IsTrue(file.Items[0].SameCapture(file.Items[i]));
                 Assert.AreEqual(new[] { 720, 500, 300 }[i], item.RequestedBudget);
                 Assert.LessOrEqual(item.Count, item.RequestedBudget);
@@ -242,7 +266,7 @@ namespace SplatXR.Tests
                 Assert.AreEqual(wanted.EstimatedQuadPixels, trimmed[i].EstimatedQuadPixels);
                 Assert.AreEqual(wanted.EffectiveDiskBudget, trimmed[i].EffectiveDiskBudget);
                 CollectionAssert.AreEqual(wanted.SpatialIds, trimmed[i].SpatialIds);
-                CollectionAssert.AreEqual(wanted.SpatialIds, file.Items[i].Ids);
+                CollectionAssert.AreEqual(wanted.SpatialIds, file.Items[i].SpatialIds());
             }
         }
 

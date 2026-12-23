@@ -13,10 +13,10 @@ namespace SplatXR.Tests
         private static readonly string Id = new string('a', 64);
 
         private static QuestDetailView View(int[] ids, float x = 0f, float radius = .15f,
-            float fov = 90f, int n = Source)
+            float fov = 90f, int n = Source, QuestDetailView parent = null)
         {
             return new QuestDetailView(new Vector3(x, 0f, 0f), Quaternion.identity, fov, 1056, 1056,
-                .064f, .01f, 1500f, radius, 6f, 130000f, n, ids);
+                .064f, .01f, 1500f, radius, 6f, 130000f, n, ids, parent);
         }
 
         private static QuestDetailViews Make() => new QuestDetailViews(Id, Source, new[]
@@ -38,6 +38,123 @@ namespace SplatXR.Tests
             return QuestDetailViews.Read(buffer, id ?? Id, n);
         }
 
+        // Build from plain headers without using the encoder under test.
+        private static byte[] SubsetFixture()
+        {
+            var bytes = Serialize(new QuestDetailViews(Id, Source, new[]
+            {
+                View(new[] { Source, 16, Source + 8, 255, Source + 84 }),
+                View(new[] { 0 }), View(new[] { 0 }),
+            }));
+            BitConverter.GetBytes(2).CopyTo(bytes, 4);
+            BitConverter.GetBytes(-3).CopyTo(bytes, 232);
+            BitConverter.GetBytes(0b10011).CopyTo(bytes, 236);
+            BitConverter.GetBytes(-2).CopyTo(bytes, 304);
+            BitConverter.GetBytes(0b10010).CopyTo(bytes, 308);
+            Sign(bytes);
+            return bytes;
+        }
+
+        private static void Sign(byte[] bytes)
+        {
+            using var sha = SHA256.Create();
+            sha.ComputeHash(bytes, 0, bytes.Length - 32).CopyTo(bytes, bytes.Length - 32);
+        }
+
+        [Test]
+        public void CompactLevelsAreSubsetsInSpatialOrderWithExactProxyCounts()
+        {
+            var bytes = SubsetFixture();
+            var levels = Read(bytes);
+            Assert.AreEqual(5, levels.Capacity);
+            CollectionAssert.AreEqual(new[] { Source, 16, Source + 84 }, levels.Items[1].SpatialIds());
+            CollectionAssert.AreEqual(new[] { 16, Source + 84 }, levels.Items[2].SpatialIds());
+            Assert.AreEqual(2, levels.Items[1].ProxyCount);
+            Assert.AreEqual(1, levels.Items[2].ProxyCount);
+            CollectionAssert.AreEqual(bytes, Serialize(levels));
+        }
+
+        [TestCase(4, 1)]
+        [TestCase(4, 3)]
+        [TestCase(144, -1)]
+        [TestCase(168, 0x3f800000)]
+        [TestCase(232, int.MinValue)]
+        [TestCase(232, -5)]
+        [TestCase(232, 0)]
+        [TestCase(236, 0b111000)]
+        [TestCase(236, 0b10001)]
+        [TestCase(304, -3)]
+        [TestCase(308, 0b10100)]
+        public void RejectsMalformedSubsetsEvenWithValidDigest(int offset, int replacement)
+        {
+            var bytes = SubsetFixture();
+            BitConverter.GetBytes(replacement).CopyTo(bytes, offset);
+            Sign(bytes);
+            Assert.Throws<InvalidDataException>(() => Read(bytes));
+        }
+
+        [TestCase(32)]
+        [TestCase(33)]
+        [TestCase(64)]
+        [TestCase(97)]
+        public void SubsetWorkerResetsTieOrderAcrossWordBoundaries(int n)
+        {
+            var ids = new int[n];
+            for (int i = 0; i < n; ++i) ids[i] = i;
+            var root = View(ids);
+            var expected = new[] { 0, 3, 30, 31, n - 1 };
+            if (n == 32) Array.Resize(ref expected, 4);
+            var child = View(expected, parent: root);
+            var bytes = Serialize(new QuestDetailViews(Id, Source, new[] { root, child }));
+            var levels = Read(bytes);
+            Assert.AreEqual((n + 31) / 32, levels.Items[1].Storage.Length);
+            var order = new QuestAnchorOrder(n);
+            var centers = new Vector3[Source];
+            foreach (int i in new[] { 0, 1, 0, 1 })
+            {
+                var wanted = i == 0 ? ids : expected;
+                levels.Items[i].SetSource(order, centers);
+                Assert.AreEqual(wanted.Length, order.Sort(Matrix4x4.identity, Vector3.up));
+                Assert.IsFalse(order.Reused);
+                Assert.IsTrue(order.Order.AsSpan(0, wanted.Length).SequenceEqual(wanted));
+                order.Sort(Matrix4x4.identity, Vector3.up);
+                Assert.IsTrue(order.Reused);
+            }
+        }
+
+        [Test]
+        public void EncoderRejectsNonNestedOrRelocatedLevels()
+        {
+            var root = View(new[] { 2, 4, 9, 12, 16 });
+            var mid = View(new[] { 2, 9, 16 }, parent: root);
+            var child = View(new[] { 2, 16 }, parent: mid);
+            Assert.Throws<InvalidDataException>(() => View(new[] { 2, 4 }, parent: mid));
+            Assert.Throws<InvalidDataException>(() => View(new[] { 9, 2 }, parent: mid));
+            Assert.Throws<InvalidDataException>(() => View(new[] { 4, 13 }, parent: root));
+            Assert.Throws<InvalidDataException>(() => View(new[] { 2, 16 }, x: .01f, parent: mid));
+            Assert.Throws<InvalidDataException>(() => new QuestDetailViews(Id, Source, new[] { root, child }));
+            Assert.Throws<InvalidDataException>(() => new QuestDetailViews(Id, Source, new[] { mid }));
+        }
+
+        [Test]
+        public void PackedWordsBoundTheFileEvenWithMoreThanFourMillionLogicalEntries()
+        {
+            const int n = 170000;
+            var ids = new int[n];
+            for (int i = 0; i < n; ++i) ids[i] = i;
+            var levels = new QuestDetailView[32];
+            var root = View(ids, n: n);
+            Array.Fill(levels, root);
+            Assert.Throws<InvalidDataException>(() => new QuestDetailViews(Id, n, levels));
+            for (int i = 1; i < levels.Length; ++i)
+                levels[i] = View(ids.AsSpan(0, n - i).ToArray(), n: n, parent: levels[i - 1]);
+            var bytes = Serialize(new QuestDetailViews(Id, n, levels));
+            Assert.Less(bytes.Length, 2 * 1024 * 1024);
+            var file = Read(bytes, n: n);
+            Assert.AreEqual(n - 31, file.Items[31].Count);
+            Assert.IsTrue(file.Items[31].SpatialIds().AsSpan().SequenceEqual(ids.AsSpan(0, n - 31)));
+        }
+
         [Test]
         public void CompanionRoundTripsMultipleViewsAndPartialCells()
         {
@@ -50,7 +167,7 @@ namespace SplatXR.Tests
             Assert.AreEqual(3, result.Items[0].ProxyCount);
             Assert.AreEqual(1, result.Items[1].ProxyCount);
             Assert.AreEqual(.2f, result.Items[1].Position.x);
-            foreach (var i in new[] { 0, 1 }) CollectionAssert.AreEqual(original.Items[i].Ids, result.Items[i].Ids);
+            foreach (var i in new[] { 0, 1 }) CollectionAssert.AreEqual(original.Items[i].SpatialIds(), result.Items[i].SpatialIds());
             CollectionAssert.AreEqual(bytes, Serialize(result));
         }
 

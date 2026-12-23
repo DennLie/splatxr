@@ -150,7 +150,7 @@ namespace SplatXR.Tests
             scene.SetActive(true);
         }
 
-        private QuestSplatRenderer RendererWithLevels(int n, int high, int low)
+        private QuestSplatRenderer RendererWithLevels(int n, int high, int low, bool pack = false)
         {
             var point = new QuestSplatData(new Vector3(0, 0, 2), Vector3.right, 1f,
                 new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
@@ -164,16 +164,44 @@ namespace SplatXR.Tests
             QuestScenePackage.Write(bytes, points, tree, new[] { 1f, 1f, 1f });
             bytes.Position = 0;
             var data = QuestScenePackage.Read(bytes);
-            QuestDetailView Level(int size)
+            QuestDetailView Level(int size, QuestDetailView parent = null)
             {
                 var slots = new int[size];
                 System.Array.Copy(ids, slots, size);
                 return new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129, .064f, .01f,
-                    1500, .12f, 5, size * 100, n, slots);
+                    1500, .12f, 5, size * 100, n, slots, parent);
             }
-            var detail = new QuestDetailViews(data.ContentId, n, new[] { Level(high), Level(low) });
+            var root = Level(high);
+            var detail = new QuestDetailViews(data.ContentId, n, new[] { root, Level(low, pack ? root : null) });
+            if (pack)
+            {
+                using var levels = new MemoryStream();
+                detail.Write(levels);
+                levels.Position = 0;
+                detail = QuestDetailViews.Read(levels, data.ContentId, n);
+                Assert.IsNotNull(detail.Items[1].Parent);
+            }
             return new QuestSplatRenderer(material, n, true, null, prepared: data, detailViews: detail)
                 { AllowDetailViews = true };
+        }
+
+        [UnityTest]
+        public IEnumerator PackedLevelsCanSwitchInBothDirectionsWithMotion()
+        {
+            using var gpu = RendererWithLevels(129, 83, 37, true);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            foreach (int limit in new[] { 83, 37, 83, 37 })
+            {
+                camera.transform.position = limit == 37 ? .06f * Vector3.right : Vector3.zero;
+                yield return WaitFor(() =>
+                {
+                    gpu.Render(camera, material, scene.transform, 0, 0, false,
+                        default, default, default, limit, 0, trimEdges: true, denseProxies: true,
+                        preciseDistance: true);
+                    return gpu.UsingDetailView && gpu.SubmittedCount == limit;
+                });
+                Assert.AreEqual(limit * 100, gpu.EstimatedPixels);
+            }
         }
 
         [UnityTest]

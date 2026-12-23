@@ -810,7 +810,7 @@ namespace SplatXR
             // Keep the published buffer while the worker sorts a cheaper list
             // for the same pose. Feedback pauses until that order is drawn.
             bool changingLevel = displayedDetail != null && !displayedValid &&
-                displayedDetail.Ids.Length <= applicationCap && displayedDetail.SameCapture(view.Detail);
+                displayedDetail.Count <= applicationCap && displayedDetail.SameCapture(view.Detail);
             if (displayedDetail != null && !displayedValid && !changingLevel) ReturnToLive();
 
             if (pending != null && pending.IsCompleted)
@@ -1080,7 +1080,7 @@ namespace SplatXR
                             int n = detailViews.OriginalCount;
                             int capacity = detailViews.Capacity;
                             foreach (var item in detailViews.Items)
-                                capacity = Math.Min(capacity, item.Ids.Length);
+                                capacity = Math.Min(capacity, item.Count);
                             int step = QuestAnchorBlocks.CoarseStride(n, capacity);
                             var fallback = new QuestAnchorOrder((n + step - 1) / step);
                             QuestAnchorBlocks.Coarse(n, step, fallback.Order);
@@ -1088,8 +1088,7 @@ namespace SplatXR
                             coarseOrder = fallback;
                         }
                         detailOrder ??= new QuestAnchorOrder(detailViews.Capacity);
-                        var ids = lastView.Detail.Ids;
-                        detailOrder.SetSource(ids, detailCenters, ids.Length);
+                        lastView.Detail.SetSource(detailOrder, detailCenters);
                         workerDetail = lastView.Detail;
                     }
                     count = detailOrder.Sort(lastView.Matrix, lastView.Eye);
