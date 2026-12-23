@@ -172,13 +172,13 @@ namespace SplatXR
             return (near, effect);
         }
 
-        internal static void WriteNear(Stream output, QuestSplatData[] near, Action<string, float> progress)
+        internal static string WriteNear(Stream output, QuestSplatData[] near, Action<string, float> progress)
         {
             progress?.Invoke("Building detail levels", 0);
             var tree = QuestLodBuilder.Build(near);
             progress?.Invoke("Measuring local detail", .5f);
             var detail = QuestLodDetail.Bake(near, tree);
-            QuestScenePackage.Write(output, near, tree, detail,
+            return QuestScenePackage.Write(output, near, tree, detail,
                 (step, t) => progress?.Invoke(step, .5f + .5f * t));
         }
 
@@ -191,24 +191,24 @@ namespace SplatXR
         // Every path recorded here was created exclusively by this invocation.
         // On failure remove only those files, including any already published sibling.
         internal static void Publish(string nearPath, QuestSplatData[] near, string effectPath,
-            QuestSplatData[] effect, Action bakeBackdrop, Action<string, float> progress)
+            QuestSplatData[] effect, Action<string, string> bakeBackdrop, Action<string, float> progress)
         {
             var pending = new List<(string temp, string final)>();
             int moved = 0;
-            void Stage(string path, QuestSplatData[] records, float from, float range)
+            string Stage(string path, QuestSplatData[] records, float from, float range)
             {
-                if (records.Length == 0) return;
+                if (records.Length == 0) return null;
                 string part = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".part");
                 using var stream = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 pending.Add((part, path));
-                WriteNear(stream, records, (step, t) => progress?.Invoke(step, from + range * t));
+                return WriteNear(stream, records, (step, t) => progress?.Invoke(step, from + range * t));
             }
 
             try
             {
-                Stage(nearPath, near, .33f, effect.Length == 0 ? .27f : .135f);
-                Stage(effectPath, effect, .465f, .135f);
-                bakeBackdrop();
+                string nearId = Stage(nearPath, near, .33f, effect.Length == 0 ? .27f : .135f);
+                string effectId = Stage(effectPath, effect, .465f, .135f);
+                bakeBackdrop(nearId, effectId);
                 foreach (var item in pending)
                 {
                     File.Move(item.temp, item.final);
@@ -258,11 +258,12 @@ namespace SplatXR
                 bool baked = false;
                 try
                 {
-                    Publish(nearPath, near, effectPath, effect, () =>
+                    Publish(nearPath, near, effectPath, effect, (nearId, effectId) =>
                     {
                         Progress("Preparing stereo backdrop", .6f);
                         QuestDepthBackdropBaker.Bake(source, asset, start, planes, detailView ? outerFov : verticalFov,
-                            resolution, eyeSeparation, (step, t) => Progress(step, .6f + .4f * t), box, detailView ? detailFov : 0f);
+                            resolution, eyeSeparation, (step, t) => Progress(step, .6f + .4f * t), box,
+                            detailView ? detailFov : 0f, nearId, effectId);
                         baked = true;
                     }, Progress);
                 }

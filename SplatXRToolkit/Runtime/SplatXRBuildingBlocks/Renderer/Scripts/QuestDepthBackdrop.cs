@@ -23,7 +23,7 @@ namespace SplatXR
         private int monoEye;
 
         [Header("Optional scene pairing")]
-        [SerializeField, Tooltip("Assign the library and the exact near file name to draw only while that scene is current.")]
+        [SerializeField, Tooltip("Assign the library and exact near file name. New backdrops also check the loaded package content.")]
         private QuestSceneLibrary library;
         [SerializeField, Tooltip("Include .sxrq. Leave both pairing fields empty for a standalone backdrop.")]
         private string nearFile;
@@ -54,6 +54,17 @@ namespace SplatXR
         private MaterialPropertyBlock properties;
         private bool warnedScale;
 
+        internal bool MatchesScene()
+        {
+            bool hasName = !string.IsNullOrEmpty(nearFile);
+            if (library == null) return !hasName;
+            if (!hasName || !library.isActiveAndEnabled || library.CurrentFile != nearFile) return false;
+            // Keep name-only pairing for already published assets. A filename
+            // can be reused for a different scan after a package replacement.
+            var expected = asset != null ? asset.NearContentId : null;
+            return string.IsNullOrEmpty(expected) || expected == library.CurrentContentId;
+        }
+
         private void LateUpdate()
         {
             Camera view = targetCamera;
@@ -61,12 +72,7 @@ namespace SplatXR
                 (view.cullingMask & (1 << gameObject.layer)) == 0 || asset == null || asset.Material == null)
                 return;
 
-            if (library != null || !string.IsNullOrEmpty(nearFile))
-            {
-                if (library == null || !library.isActiveAndEnabled || string.IsNullOrEmpty(nearFile) ||
-                    library.CurrentFile != nearFile)
-                    return;
-            }
+            if (!MatchesScene()) return;
 
             var anchor = transform;
             var pose = anchor.localToWorldMatrix;

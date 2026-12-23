@@ -21,10 +21,13 @@ namespace SplatXR
         internal readonly int[] SourceIds;
         internal readonly QuestSplatSelection Selection;
         internal int OriginalCount => SourceIds.Length;
+        // SHA-256 of the existing v1 payload, excluding the trailer itself.
+        internal string ContentId { get; }
 
         private QuestScenePackage(QuestPackedSplatData[] records, int[] ids, Vector3[] centers,
-            QuestSplatSelection selection)
+            QuestSplatSelection selection, string contentId)
         {
+            ContentId = contentId;
             Records = records;
             Centers = centers;
             SourceIds = ids;
@@ -95,7 +98,7 @@ namespace SplatXR
                         throw new InvalidDataException($"Invalid raster weight in cell {i}.");
         }
 
-        internal static void Write(Stream destination, QuestSplatData[] originals, QuestLodTree tree,
+        internal static string Write(Stream destination, QuestSplatData[] originals, QuestLodTree tree,
             float[] detail, Action<string, float> progress = null)
         {
             if (!destination.CanWrite || !destination.CanSeek || destination.Position != 0 || destination.Length != 0)
@@ -131,8 +134,9 @@ namespace SplatXR
             CheckWeights(weights.Values);
             io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
             io.Move(MemoryMarshal.AsBytes(weights.Values.AsSpan()));
-            io.Finish();
+            var contentId = io.Finish();
             if (destination.Position != ByteLength(n)) throw new IOException("Incomplete Quest scene.");
+            return contentId;
         }
 
         // This method may run on a worker. It never uses a material, camera or GPU handle.
@@ -176,7 +180,7 @@ namespace SplatXR
             io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
             var weights = new Vector4[cells.Length];
             io.Move(MemoryMarshal.AsBytes(weights.AsSpan()));
-            io.Finish();
+            var contentId = io.Finish();
             CheckWeights(weights);
             var centers = new Vector3[total];
             for (int i = 0; i < total; ++i)
@@ -188,7 +192,7 @@ namespace SplatXR
             var selection = new QuestSplatSelection(centers, radii, n, cells, weights, detail, true);
             while (!selection.BuildBounds(32)) token.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
-            return new QuestScenePackage(records, ids, centers, selection);
+            return new QuestScenePackage(records, ids, centers, selection, contentId);
         }
 
         // A bounded scratch buffer keeps both the digest and the stream independent
@@ -241,16 +245,18 @@ namespace SplatXR
                 }
             }
 
-            public void Finish()
+            public string Finish()
             {
                 hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                if (writing) stream.Write(hash.Hash, 0, HashSize);
+                var digest = hash.Hash;
+                if (writing) stream.Write(digest, 0, HashSize);
                 else
                 {
                     Fill(HashSize);
-                    if (!scratch.AsSpan(0, HashSize).SequenceEqual(hash.Hash) || stream.Position != stream.Length)
+                    if (!scratch.AsSpan(0, HashSize).SequenceEqual(digest) || stream.Position != stream.Length)
                         throw new InvalidDataException("Quest scene integrity check failed. Copy or export it again.");
                 }
+                return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
             }
 
             public void Dispose() => hash.Dispose();

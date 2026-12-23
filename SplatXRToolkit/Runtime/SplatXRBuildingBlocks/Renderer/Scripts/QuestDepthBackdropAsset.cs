@@ -10,6 +10,7 @@ namespace SplatXR
         [SerializeField] private Material material;
         [SerializeField] private int sourceCount, farCount, resolution;
         [SerializeField] private float startDistance, verticalFov;
+        [SerializeField, HideInInspector] private string nearContentId, effectContentId;
 
         public Material Material => material;
         public int SourceCount => sourceCount;
@@ -17,9 +18,12 @@ namespace SplatXR
         public float StartDistance => startDistance;
         public float VerticalFov => verticalFov;
         public int Resolution => resolution;
+        // IDs can be empty in older assets or if no such package was exported.
+        public string NearContentId => nearContentId;
+        public string EffectContentId => effectContentId;
 
         internal void Initialize(Material material, int sourceCount, int farCount, float start,
-            float verticalFov, int resolution)
+            float verticalFov, int resolution, string nearContentId = null, string effectContentId = null)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
             if (sourceCount <= 0) throw new ArgumentOutOfRangeException(nameof(sourceCount));
@@ -33,6 +37,8 @@ namespace SplatXR
             startDistance = start;
             this.verticalFov = verticalFov;
             this.resolution = resolution;
+            this.nearContentId = nearContentId;
+            this.effectContentId = effectContentId;
         }
     }
 }

@@ -15,7 +15,8 @@ namespace SplatXR
 
         internal static void Bake(QuestSplatData[] source, string assetPath, float start,
             Vector3 planes, float verticalFov, int resolution, float eyeSeparation,
-            Action<string, float> progress, Bounds? effectBox = null, float detailFov = 0f)
+            Action<string, float> progress, Bounds? effectBox = null, float detailFov = 0f,
+            string nearContentId = null, string effectContentId = null)
         {
             if (source == null || source.Length == 0) throw new ArgumentException("Expected a non-empty source.");
             if (effectBox.HasValue && !QuestDepthBackdropWindow.ValidBox(effectBox.Value))
@@ -85,7 +86,8 @@ namespace SplatXR
                 material.SetVector("_Planes", new Vector4(planes.z, planes.y, planes.x, eyeSeparation));
                 material.SetFloat("_DepthScale", depthScale);
                 asset = ScriptableObject.CreateInstance<QuestDepthBackdropAsset>();
-                asset.Initialize(material, source.Length, count, start, verticalFov, resolution);
+                asset.Initialize(material, source.Length, count, start, verticalFov, resolution,
+                    nearContentId, effectContentId);
                 RequireFreePath();
                 AssetDatabase.CreateAsset(asset, assetPath);
                 if (AssetDatabase.GetAssetPath(asset) != assetPath) throw new IOException("Could not create backdrop asset.");

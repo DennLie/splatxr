@@ -77,7 +77,13 @@ namespace SplatXR.Tests
             var effect = new[] { Original(8), Original(9) };
             try
             {
-                void Publish(Action bake) => QuestDepthBackdropWindow.Publish(a, near, b, effect, bake, null);
+                string nearId = null, effectId = null;
+                void Publish(Action bake) => QuestDepthBackdropWindow.Publish(a, near, b, effect, (n, e) =>
+                {
+                    nearId = n;
+                    effectId = e;
+                    bake();
+                }, null);
                 Assert.Throws<OperationCanceledException>(() => Publish(() => throw new OperationCanceledException()));
                 Assert.IsEmpty(Directory.GetFiles(dir));
                 File.WriteAllText(b, "existing");
@@ -92,8 +98,14 @@ namespace SplatXR.Tests
                 });
                 using var liveStream = File.OpenRead(a);
                 using var fxStream = File.OpenRead(b);
-                Assert.AreEqual(1, QuestScenePackage.Read(liveStream).OriginalCount);
+                var live = QuestScenePackage.Read(liveStream);
+                Assert.AreEqual(1, live.OriginalCount);
+                StringAssert.IsMatch("^[0-9a-f]{64}$", nearId);
+                StringAssert.IsMatch("^[0-9a-f]{64}$", effectId);
+                Assert.AreNotEqual(nearId, effectId);
+                Assert.AreEqual(nearId, live.ContentId);
                 var package = QuestScenePackage.Read(fxStream);
+                Assert.AreEqual(effectId, package.ContentId);
                 Assert.AreEqual(2, package.OriginalCount);
                 for (int i = 0; i < package.OriginalCount; i++)
                     Assert.AreEqual(new QuestPackedSplatData(effect[package.SourceIds[i]]), package.Records[i]);

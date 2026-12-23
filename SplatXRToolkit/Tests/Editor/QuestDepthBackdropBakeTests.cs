@@ -96,13 +96,15 @@ namespace SplatXR.Tests
             {
                 Assert.That(progress, Is.InRange(previous, 1f));
                 previous = progress;
-            }, box, 53.130102f);
+            }, box, 53.130102f, new string('a', 64), new string('b', 64));
             AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
             var asset = AssetDatabase.LoadAssetAtPath<QuestDepthBackdropAsset>(path);
             Assert.AreEqual(4, AssetDatabase.LoadAllAssetsAtPath(path).Length);
             Assert.AreEqual(5, asset.SourceCount);
             Assert.AreEqual(3, asset.FarCount);
             Assert.AreEqual(90f, asset.VerticalFov);
+            Assert.AreEqual(new string('a', 64), asset.NearContentId);
+            Assert.AreEqual(new string('b', 64), asset.EffectContentId);
             var mat = asset.Material;
             Assert.True(mat.IsKeywordEnabled("SPLATXR_DETAIL_VIEW"));
             Assert.Less((mat.GetVector("_Focal") - new Vector4(.5f, .5f, 0, 0)).magnitude, .00001f);

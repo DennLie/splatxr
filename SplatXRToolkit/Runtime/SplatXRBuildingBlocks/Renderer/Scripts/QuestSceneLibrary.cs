@@ -24,6 +24,9 @@ namespace SplatXR
         public string FolderPath => Path.Combine(Application.persistentDataPath, "SplatXR");
         public IReadOnlyList<string> Files => files;
         public string CurrentFile { get; private set; }
+        // Only publish the verified payload ID when the new draw is ready.
+        // Consumers can keep the old colliders or backdrop during an upload.
+        public string CurrentContentId { get; private set; }
         public string PendingFile { get; private set; }
         public string LastError { get; private set; }
         public bool IsLoading => PendingFile != null;
@@ -39,6 +42,7 @@ namespace SplatXR
         private QuestSplatRenderer candidate;
         private Vector3[] nextCenters;
         private int[] nextIds, sourceIds;
+        private string nextContentId;
 
         internal bool HasContent => IsLoading || Current != null;
         internal QuestSplatRenderer Current { get; private set; }
@@ -170,6 +174,7 @@ namespace SplatXR
             data = null;
             nextIds = null;
             nextCenters = null;
+            nextContentId = null;
         }
 
         public void ClearScene()
@@ -185,6 +190,7 @@ namespace SplatXR
             Centers = null;
             sourceIds = null;
             CurrentFile = null;
+            CurrentContentId = null;
         }
 
         private static QuestScenePackage Read(string folder, string name, int limit, CancellationToken token)
@@ -257,6 +263,7 @@ namespace SplatXR
                             maxPageBytes: 128L * 1024 * 1024, prepared: data);
                         nextCenters = data.Centers;
                         nextIds = data.SourceIds;
+                        nextContentId = data.ContentId;
                         data = null;
                     }
                     if (candidate.PreparePackage(Mathf.Max(.05f, uploadBudgetMs)))
@@ -277,6 +284,8 @@ namespace SplatXR
                     nextCenters = null;
                     nextIds = null;
                     CurrentFile = PendingFile;
+                    CurrentContentId = nextContentId;
+                    nextContentId = null;
                     PendingFile = null;
                     try { sceneChanged.Invoke(CurrentFile); }
                     catch (Exception error) { Debug.LogException(error, this); }

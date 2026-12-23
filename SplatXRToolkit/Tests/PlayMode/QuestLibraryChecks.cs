@@ -123,6 +123,72 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator BackdropFollowsVerifiedContentWhenTheSameFilenameIsReused()
+        {
+            string Id(string path)
+            {
+                var bytes = File.ReadAllBytes(Path.Combine(library.FolderPath, path));
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                return System.BitConverter.ToString(sha.ComputeHash(bytes, 0, bytes.Length - 32))
+                    .Replace("-", "").ToLowerInvariant();
+            }
+
+            var backdrop = scene.AddComponent<QuestDepthBackdrop>();
+            var asset = ScriptableObject.CreateInstance<QuestDepthBackdropAsset>();
+            try
+            {
+                var redId = Id(red);
+                var greenId = Id(green);
+                Assert.AreNotEqual(redId, greenId);
+                asset.Initialize(material, 3, 1, 2, 75, 256, redId);
+                backdrop.Asset = asset;
+                Assert.IsTrue(backdrop.MatchesScene(), "Standalone backdrop");
+                backdrop.Library = library;
+                Assert.IsFalse(backdrop.MatchesScene());
+                backdrop.NearFile = red;
+                var ids = new List<string>();
+                library.sceneChanged.AddListener(_ => ids.Add(library.CurrentContentId));
+                library.initialFile = red;
+                scene.SetActive(true);
+                Assert.IsNull(library.CurrentContentId);
+                Assert.IsFalse(backdrop.MatchesScene());
+                yield return WaitFor(() => library.CurrentFile == red);
+                Assert.AreEqual(redId, library.CurrentContentId);
+                Assert.IsTrue(backdrop.MatchesScene());
+
+                library.LoadScene(green);
+                library.CancelLoad();
+                library.LoadScene(broken);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.IsNotEmpty(library.LastError);
+                Assert.IsTrue(backdrop.MatchesScene());
+                Assert.AreEqual(redId, library.CurrentContentId);
+
+                File.Copy(Path.Combine(library.FolderPath, green), Path.Combine(library.FolderPath, red), true);
+                library.LoadScene(red);
+                Assert.IsTrue(backdrop.MatchesScene(), "The displayed package still belongs to this backdrop.");
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.IsNull(library.LastError);
+                Assert.AreEqual(red, library.CurrentFile);
+                Assert.AreEqual(greenId, library.CurrentContentId);
+                CollectionAssert.AreEqual(new[] { redId, greenId }, ids);
+                Assert.IsFalse(backdrop.MatchesScene(), "A reused name cannot pair an unrelated scan.");
+                asset.Initialize(material, 3, 1, 2, 75, 256);
+                Assert.IsTrue(backdrop.MatchesScene(), "Legacy file-only pairing");
+                backdrop.NearFile = green;
+                Assert.IsFalse(backdrop.MatchesScene());
+                backdrop.NearFile = red;
+                library.ClearScene();
+                Assert.IsNull(library.CurrentContentId);
+                Assert.IsFalse(backdrop.MatchesScene());
+            }
+            finally
+            {
+                Object.Destroy(asset);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator ReplacingAndRejectingPackagesKeepsThePreviousSceneUntilReady()
         {
             library.initialFile = red;
