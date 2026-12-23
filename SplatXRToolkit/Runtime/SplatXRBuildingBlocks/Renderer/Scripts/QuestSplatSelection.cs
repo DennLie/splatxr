@@ -263,6 +263,12 @@ namespace SplatXR
                     if (proxy) ProxyCount += size;
                     continue;
                 }
+                if (diagonal && !crop && preciseDistance)
+                {
+                    count = AddCrossingRange(start, end, count, localToWorld, leftMask > 0, rightMask > 0);
+                    if (proxy) ProxyCount += count - before;
+                    continue;
+                }
                 for (int i = start; i < end; ++i)
                 {
                     Vector3 center = centers[i];
@@ -298,6 +304,55 @@ namespace SplatXR
             return count;
         }
 
+        // Preserve the eye union, key rounding and original candidate order
+        // for partially clipped ranges with a diagonal transform and no crop.
+        private int AddCrossingRange(int start, int end, int pos, in Matrix4x4 matrix, bool left, bool right)
+        {
+            var input = centers;
+            var support = radii;
+            var histogram = buckets;
+            var distances = keys;
+            var ids = candidates;
+            var l = leftEye;
+            var r = rightEye;
+            float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
+            float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
+            if (left && right && l.Single && r.Single)
+            {
+                LocalPlane a = l.First, b = r.First;
+                for (int i = start; i < end; ++i)
+                {
+                    ref readonly Vector3 center = ref input[i];
+                    float radius = support[i];
+                    if (a.At(center) < -radius * a.RadiusScale &&
+                        b.At(center) < -radius * b.RadiusScale) continue;
+                    float x = sx * center.x + tx;
+                    float y = sy * center.y + ty;
+                    float z = sz * center.z + tz;
+                    ushort key = OffsetKey(x, y, z);
+                    ++histogram[key];
+                    distances[pos] = key;
+                    ids[pos++] = i;
+                }
+                return pos;
+            }
+            for (int i = start; i < end; ++i)
+            {
+                ref readonly Vector3 center = ref input[i];
+                float radius = support[i];
+                if (!(left && l.Intersects(center, radius)) &&
+                    !(right && r.Intersects(center, radius))) continue;
+                float x = sx * center.x + tx;
+                float y = sy * center.y + ty;
+                float z = sz * center.z + tz;
+                ushort key = OffsetKey(x, y, z);
+                ++histogram[key];
+                distances[pos] = key;
+                ids[pos++] = i;
+            }
+            return pos;
+        }
+
         // The entire range survives clipping. Hoist array and transform
         // loads out of the per-splat loop, preserving the input order.
         private void AddDenseRange(int start, int end, int pos, in Matrix4x4 matrix)
@@ -308,6 +363,18 @@ namespace SplatXR
             var ids = candidates;
             float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
             float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
+            if (sx == 1f && sy == 1f && sz == 1f)
+            {
+                for (int i = start; i < end; ++i)
+                {
+                    ref readonly Vector3 center = ref input[i];
+                    ushort key = OffsetKey(center.x + tx, center.y + ty, center.z + tz);
+                    ++histogram[key];
+                    distances[pos] = key;
+                    ids[pos++] = i;
+                }
+                return;
+            }
             for (int i = start; i < end; ++i)
             {
                 ref readonly Vector3 center = ref input[i];
@@ -416,6 +483,9 @@ namespace SplatXR
                 }
                 return mask;
             }
+
+            public bool Single => crossingCount == 1;
+            public LocalPlane First => crossing[0];
 
             // A large radius can push the block through a plane even when
             // every center, including all proxies, is on the visible side.

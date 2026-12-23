@@ -20,6 +20,50 @@ namespace SplatXR.Tests
                 Assert.That(selection.Order[i], Is.EqualTo(expected[i]), $"Draw slot {i}");
         }
 
+        [TestCase(1f, 1f, 1f)]
+        [TestCase(-1.5f, .5f, 2f)]
+        [TestCase(.75f, 1.25f, -.5f)]
+        public void PreciseStereoCrossingsMatchIndividualTestsWhenMasksChange(float sx, float sy, float sz)
+        {
+            // Two clipped ranges separated by full blocks. The tail has no
+            // preceding draw slot to reserve when both frusta reject it.
+            var points = new Vector3[1024 + 7];
+            var radii = new float[points.Length];
+            for (int i = 0; i < points.Length; ++i)
+            {
+                float x = i / 256 == 1 ? -5f : i / 256 == 2 ? 5f : (i % 17 - 8) * .125f;
+                points[i] = new Vector3(x, (i % 7 - 3) * .25f, (i % 13 + 1) * .125f);
+                radii[i] = (i % 4) * .0625f;
+            }
+            var selector = new QuestSplatSelection(points, radii);
+            var matrix = Matrix4x4.TRS(new Vector3(.125f, 0, -.25f), Quaternion.identity, new Vector3(sx, sy, sz));
+            var l = new Plane(Vector3.left, -.375f);
+            var r = new Plane(Vector3.right, -.375f);
+            var up = new Plane(Vector3.up, 0);
+            var down = new Plane(Vector3.down, 0);
+            var rejected = new[] { new Plane(Vector3.up, -10f) };
+            int Tests(Plane[] left, Plane[] right, bool crop, float padding, float support)
+                => selector.Select(matrix, new Vector3(.125f, .25f, -.5f), left, right, padding, crop,
+                    Vector3.one * -12, Vector3.one * 12, Quaternion.identity, preciseDistance: true, radiusScale: support);
+
+            void Compare(Plane[] left, Plane[] right, float padding = 0, float support = 1)
+            {
+                int count = Tests(left, right, true, padding, support);
+                Assert.Greater(count, 0);
+                Assert.Less(count, points.Length);
+                var expected = new int[count];
+                Array.Copy(selector.Order, expected, count);
+                AssertOrder(selector, Tests(left, right, false, padding, support), expected);
+            }
+
+            Compare(new[] { l }, new[] { r });
+            Compare(new[] { l, up }, new[] { r, down });
+            Compare(rejected, new[] { r }, .03125f, 2f);
+            Compare(new[] { l }, rejected);
+            Compare(new[] { r }, new[] { l }, .0625f, .5f);
+            Compare(new[] { l }, null);
+        }
+
         [TestCase(1f)]
         [TestCase(2f)]
         public void PreciseRangesMatchIndividualSelectionAfterRejectedAndClippedBlocks(float radiusScale)
