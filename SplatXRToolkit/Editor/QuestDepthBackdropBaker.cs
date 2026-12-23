@@ -15,9 +15,11 @@ namespace SplatXR
 
         internal static void Bake(QuestSplatData[] source, string assetPath, float start,
             Vector3 planes, float verticalFov, int resolution, float eyeSeparation,
-            Action<string, float> progress)
+            Action<string, float> progress, Bounds? effectBox = null)
         {
             if (source == null || source.Length == 0) throw new ArgumentException("Expected a non-empty source.");
+            if (effectBox.HasValue && !QuestDepthBackdropWindow.ValidBox(effectBox.Value))
+                throw new ArgumentOutOfRangeException(nameof(effectBox));
             if (!QuestDepthBackdropWindow.ValidSettings(start, planes, verticalFov, resolution, eyeSeparation))
                 throw new ArgumentOutOfRangeException(nameof(planes));
             if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.Ordinal) ||
@@ -45,7 +47,7 @@ namespace SplatXR
 
             RequireFreePath();
             progress?.Invoke("Ordering static background", 0);
-            long[] sorted = Order(source, start, out int count);
+            long[] sorted = Order(source, start, effectBox, out int count);
             if (count == 0) throw new InvalidDataException("No splats reach the start depth.");
             float depthScale = Mathf.Min(2f, start);
             float focal = .5f / Mathf.Tan(verticalFov * (Mathf.Deg2Rad * .5f));
@@ -103,17 +105,17 @@ namespace SplatXR
             if (value && !EditorUtility.IsPersistent(value)) Object.DestroyImmediate(value);
         }
 
-        private static long[] Order(QuestSplatData[] source, float start, out int count)
+        private static long[] Order(QuestSplatData[] source, float start, Bounds? effectBox, out int count)
         {
             count = 0;
             for (int i = 0; i < source.Length; i++)
-                if (source[i].CenterOpacity.z >= start) ++count;
+                if (QuestDepthBackdropWindow.IsStatic(source[i].CenterOpacity, start, effectBox)) ++count;
             var order = new long[count];
             int next = 0;
             for (int i = 0; i < source.Length; i++)
             {
                 float z = source[i].CenterOpacity.z;
-                if (!(z >= start)) continue;
+                if (!QuestDepthBackdropWindow.IsStatic(source[i].CenterOpacity, start, effectBox)) continue;
                 // Positive Z has monotonic float bits. Order back-to-front, with the
                 // source index as a deterministic tie breaker shared by both eyes.
                 long key = int.MaxValue - BitConverter.SingleToInt32Bits(z);

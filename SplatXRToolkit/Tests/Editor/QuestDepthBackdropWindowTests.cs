@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using NUnit.Framework;
 using UnityEngine;
@@ -34,6 +35,76 @@ namespace SplatXR.Tests
             var source = new[] { Original(6), Original(12) };
             Assert.IsEmpty(QuestDepthBackdropWindow.NearOnly(source, 6));
             Assert.Throws<InvalidDataException>(() => QuestDepthBackdropWindow.NearOnly(source, 13));
+        }
+
+        [Test]
+        public void EffectBoxWinsOverDepthIncludingBothFacesAndLeavesOriginalsUnchanged()
+        {
+            var source = new[] { Original(8), Original(6), Original(4), Original(3.9f), Original(8.1f), Original(0) };
+            var copy = (QuestSplatData[])source.Clone();
+            // The source constructor reflects X before the box is evaluated.
+            Assert.AreEqual(-1f, source[0].CenterOpacity.x);
+            var box = new Bounds(new Vector3(-1, 2, 6), new Vector3(2, 2, 4));
+            var (near, effect) = QuestDepthBackdropWindow.SplitLive(source, 6, box);
+            CollectionAssert.AreEqual(new[] { copy[3], copy[5] }, near);
+            CollectionAssert.AreEqual(new[] { copy[0], copy[1], copy[2] }, effect);
+            for (int i = 0; i < source.Length; i++)
+                Assert.AreEqual(i == 4, QuestDepthBackdropWindow.IsStatic(source[i].CenterOpacity, 6, box));
+            CollectionAssert.AreEqual(copy, source);
+        }
+
+        [Test]
+        public void InvalidEmptyAndAllLiveRegionsAreRejected()
+        {
+            var source = new[] { Original(8), Original(4) };
+            var box = new Bounds(new Vector3(-1, 2, 8), Vector3.one);
+            Assert.Throws<InvalidDataException>(() => QuestDepthBackdropWindow.SplitLive(source, 6, box));
+            Assert.Throws<InvalidDataException>(() =>
+                QuestDepthBackdropWindow.SplitLive(source, 6, new Bounds(Vector3.zero, Vector3.one)));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                QuestDepthBackdropWindow.SplitLive(source, 6, new Bounds(Vector3.zero, Vector3.zero)));
+            Assert.IsFalse(QuestDepthBackdropWindow.ValidBox(new Bounds(Vector3.one, new Vector3(1, 1, -2))));
+            Assert.IsFalse(QuestDepthBackdropWindow.ValidBox(new Bounds(new Vector3(float.NaN, 0, 0), Vector3.one)));
+        }
+
+        [Test]
+        public void EffectAndNearPackagesPublishTogetherWithoutOverwritingExistingFiles()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "SplatXR-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string a = Path.Combine(dir, "near.sxrq"), b = Path.Combine(dir, "effect.sxrq");
+            var near = new[] { Original(1) };
+            var effect = new[] { Original(8), Original(9) };
+            try
+            {
+                void Publish(Action bake) => QuestDepthBackdropWindow.Publish(a, near, b, effect, bake, null);
+                Assert.Throws<OperationCanceledException>(() => Publish(() => throw new OperationCanceledException()));
+                Assert.IsEmpty(Directory.GetFiles(dir));
+                File.WriteAllText(b, "existing");
+                Assert.Throws<IOException>(() => Publish(() => { }));
+                CollectionAssert.AreEqual(new[] { b }, Directory.GetFiles(dir));
+                Assert.AreEqual("existing", File.ReadAllText(b));
+                File.Delete(b);
+                Publish(() =>
+                {
+                    Assert.IsFalse(File.Exists(a));
+                    Assert.IsFalse(File.Exists(b));
+                });
+                using var liveStream = File.OpenRead(a);
+                using var fxStream = File.OpenRead(b);
+                Assert.AreEqual(1, QuestScenePackage.Read(liveStream).OriginalCount);
+                var package = QuestScenePackage.Read(fxStream);
+                Assert.AreEqual(2, package.OriginalCount);
+                for (int i = 0; i < package.OriginalCount; i++)
+                    Assert.AreEqual(new QuestPackedSplatData(effect[package.SourceIds[i]]), package.Records[i]);
+                Assert.IsEmpty(Directory.GetFiles(dir, "*.part"));
+            }
+            finally
+            {
+                File.Delete(a);
+                File.Delete(b);
+                Directory.Delete(dir);
+            }
         }
 
         [TestCase(0, 0, 1, 0)]

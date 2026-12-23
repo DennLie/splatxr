@@ -15,6 +15,8 @@ namespace SplatXR
         [SerializeField] private Vector3 offset, cameraEuler;
         [SerializeField] private float scale = 1f, start = 6f, verticalFov = 75f, eyeSeparation = .064f;
         [SerializeField] private Vector3 planes = new Vector3(8, 16, 32);
+        [SerializeField] private bool separateEffect;
+        [SerializeField] private Bounds effectBox = new Bounds(new Vector3(0, 0, 8), new Vector3(2, 3, 2));
         private Vector2 scroll;
         private string message;
         private MessageType status;
@@ -22,6 +24,21 @@ namespace SplatXR
         [MenuItem("SplatXR/Prepare Depth Backdrop (Experimental)")]
         private static void Open() =>
             GetWindow<QuestDepthBackdropWindow>(Title).minSize = new Vector2(430, 485);
+
+        private void OnEnable() => SceneView.duringSceneGui += DrawEffectBox;
+
+        private void OnDisable()
+        {
+            SceneView.duringSceneGui -= DrawEffectBox;
+            SceneView.RepaintAll();
+        }
+
+        private void DrawEffectBox(SceneView view)
+        {
+            if (!separateEffect || !ValidBox(effectBox)) return;
+            using (new Handles.DrawingScope(Color.cyan, Matrix4x4.identity))
+                Handles.DrawWireCube(effectBox.center, effectBox.size);
+        }
 
         private void OnGUI()
         {
@@ -38,7 +55,7 @@ namespace SplatXR
             scale = EditorGUILayout.FloatField("Scale", scale);
             offset = EditorGUILayout.Vector3Field("Offset before X reflection", offset);
             cameraEuler = EditorGUILayout.Vector3Field("Camera Euler angles (degrees)", cameraEuler);
-            EditorGUILayout.LabelField("Camera at the origin. Zero angles look along +Z. Both outputs use the aligned camera space.", EditorStyles.wordWrappedLabel);
+            EditorGUILayout.LabelField("Camera at the origin. Zero angles look along +Z. All outputs use the aligned camera space.", EditorStyles.wordWrappedLabel);
 
             EditorGUILayout.Space();
             start = EditorGUILayout.FloatField("Backdrop starts at Z", start);
@@ -48,11 +65,21 @@ namespace SplatXR
             eyeSeparation = EditorGUILayout.FloatField("Eye separation (m)", eyeSeparation);
 
             EditorGUILayout.Space();
-            EditorGUILayout.LabelField("A new backdrop asset goes in Assets. If any centers are closer than the start depth, choose a folder outside Assets and Packages for their .sxrq file.", EditorStyles.wordWrappedLabel);
+            EditorGUI.BeginChangeCheck();
+            separateEffect = EditorGUILayout.ToggleLeft("Save an effect region as a separate 3D package", separateEffect);
+            if (separateEffect)
+            {
+                effectBox = EditorGUILayout.BoundsField("Effect region", effectBox);
+                EditorGUILayout.HelpBox("The cyan box uses aligned coordinates at the origin. Every center inside goes to the effect package, even beyond the depth split. Check the edges of your object. The box can also capture unrelated points.", MessageType.Info);
+                if (!ValidBox(effectBox))
+                    EditorGUILayout.HelpBox("Choose a finite box with positive size on all axes.", MessageType.Warning);
+            }
+            if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
+            EditorGUILayout.LabelField("The backdrop goes in Assets. Save live .sxrq packages outside Assets and Packages.", EditorStyles.wordWrappedLabel);
             bool valid = ValidSettings(start, planes, verticalFov, resolution, eyeSeparation);
             if (!valid)
                 EditorGUILayout.HelpBox("Use 0 < start ≤ near < middle < far and an eye separation above 0 and up to 0.2 m.", MessageType.Warning);
-            using (new EditorGUI.DisabledScope(!valid || string.IsNullOrEmpty(input) || EditorApplication.isPlayingOrWillChangePlaymode))
+            using (new EditorGUI.DisabledScope(!valid || (separateEffect && !ValidBox(effectBox)) || string.IsNullOrEmpty(input) || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 if (GUILayout.Button("Prepare Depth Backdrop", GUILayout.Height(28))) Prepare();
             }
@@ -77,29 +104,56 @@ namespace SplatXR
             return (view * upright, view * shift);
         }
 
-        internal static QuestSplatData[] NearOnly(QuestSplatData[] source, float start)
+        internal static bool ValidBox(Bounds box)
         {
-            int count = 0;
+            var size = box.size;
+            return size.x > 0 && size.y > 0 && size.z > 0 &&
+                float.IsFinite(box.min.sqrMagnitude) && float.IsFinite(box.max.sqrMagnitude);
+        }
+
+        internal static bool IsStatic(Vector4 center, float start, Bounds? box) =>
+            center.z >= start && !(box.HasValue && box.Value.Contains((Vector3)center));
+
+        internal static QuestSplatData[] NearOnly(QuestSplatData[] source, float start) =>
+            SplitLive(source, start, null).near;
+
+        internal static (QuestSplatData[] near, QuestSplatData[] effect) SplitLive(
+            QuestSplatData[] source, float start, Bounds? box)
+        {
+            if (box.HasValue && !ValidBox(box.Value)) throw new ArgumentOutOfRangeException(nameof(box));
+            int nearCount = 0, effectCount = 0;
             for (int i = 0; i < source.Length; ++i)
-                if (source[i].CenterOpacity.z < start) ++count;
-            if (count == source.Length)
-                throw new InvalidDataException("No centers reach the backdrop. Lower the start depth or check the camera orientation.");
-            if (count == 0) return Array.Empty<QuestSplatData>();
-            var near = new QuestSplatData[count];
-            int next = 0;
+            {
+                Vector4 center = source[i].CenterOpacity;
+                if (box.HasValue && box.Value.Contains((Vector3)center)) ++effectCount;
+                else if (center.z < start) ++nearCount;
+            }
+            if (box.HasValue && effectCount == 0)
+                throw new InvalidDataException("No splat centers in the effect region. Check the box and camera alignment.");
+            if (nearCount + effectCount == source.Length)
+                throw new InvalidDataException("No centers left for the backdrop. Lower the start depth or reduce the effect region.");
+            if (nearCount + effectCount == 0)
+                return (Array.Empty<QuestSplatData>(), Array.Empty<QuestSplatData>());
+            var near = new QuestSplatData[nearCount];
+            var effect = new QuestSplatData[effectCount];
+            int a = 0, b = 0;
             for (int i = 0; i < source.Length; ++i)
-                if (source[i].CenterOpacity.z < start) near[next++] = source[i];
-            return near;
+            {
+                Vector4 center = source[i].CenterOpacity;
+                if (box.HasValue && box.Value.Contains((Vector3)center)) effect[b++] = source[i];
+                else if (center.z < start) near[a++] = source[i];
+            }
+            return (near, effect);
         }
 
         internal static void WriteNear(Stream output, QuestSplatData[] near, Action<string, float> progress)
         {
-            progress?.Invoke("Building near detail levels", .33f);
+            progress?.Invoke("Building detail levels", 0);
             var tree = QuestLodBuilder.Build(near);
-            progress?.Invoke("Measuring near detail", .47f);
+            progress?.Invoke("Measuring local detail", .5f);
             var detail = QuestLodDetail.Bake(near, tree);
             QuestScenePackage.Write(output, near, tree, detail,
-                (step, t) => progress?.Invoke(step, .47f + .13f * t));
+                (step, t) => progress?.Invoke(step, .5f + .5f * t));
         }
 
         private static void Progress(string step, float fraction)
@@ -108,53 +162,92 @@ namespace SplatXR
                 throw new OperationCanceledException();
         }
 
+        // Every path recorded here was created exclusively by this invocation.
+        // On failure remove only those files, including any already published sibling.
+        internal static void Publish(string nearPath, QuestSplatData[] near, string effectPath,
+            QuestSplatData[] effect, Action bakeBackdrop, Action<string, float> progress)
+        {
+            var pending = new List<(string temp, string final)>();
+            int moved = 0;
+            void Stage(string path, QuestSplatData[] records, float from, float range)
+            {
+                if (records.Length == 0) return;
+                string part = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".part");
+                using var stream = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                pending.Add((part, path));
+                WriteNear(stream, records, (step, t) => progress?.Invoke(step, from + range * t));
+            }
+
+            try
+            {
+                Stage(nearPath, near, .33f, effect.Length == 0 ? .27f : .135f);
+                Stage(effectPath, effect, .465f, .135f);
+                bakeBackdrop();
+                foreach (var item in pending)
+                {
+                    File.Move(item.temp, item.final);
+                    ++moved;
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    string owned = i < moved ? pending[i].final : pending[i].temp;
+                    try { File.Delete(owned); }
+                    catch (Exception ex) { Debug.LogError($"Could not roll back {owned}. {ex.Message}"); }
+                }
+                throw;
+            }
+        }
+
         private void Prepare()
         {
-            string temp = null, nearPath = null;
             var warnings = new List<string>();
             try
             {
                 var alignment = Alignment(up, offset, cameraEuler);
                 Progress("Reading source", 0);
                 var source = QuestSceneBaker.Decode(input, alignment.rotation, scale, alignment.translation, warnings.Add, Progress);
-                Progress("Splitting by camera depth", .32f);
-                var near = NearOnly(source, start);
-                int nearCount = near.Length;
+                Progress("Splitting live and static splats", .32f);
+                Bounds? box = separateEffect ? effectBox : (Bounds?)null;
+                var (near, effect) = SplitLive(source, start, box);
                 string stem = Path.GetFileNameWithoutExtension(input);
                 string asset = AssetDatabase.GenerateUniqueAssetPath($"Assets/{stem}_Backdrop.asset");
                 if (string.IsNullOrEmpty(asset) || File.Exists(asset) || Directory.Exists(asset) || File.Exists(asset + ".meta"))
                     throw new IOException("Cannot create a new backdrop asset. Check the source name and the Assets folder.");
-                if (nearCount > 0)
+                string nearPath = null, effectPath = null;
+                if (near.Length + effect.Length > 0)
                 {
                     EditorUtility.ClearProgressBar();
-                    string folder = EditorUtility.OpenFolderPanel("Save near .sxrq outside Assets and Packages", nearFolder, "");
+                    string folder = EditorUtility.OpenFolderPanel("Save live packages outside Assets and Packages", nearFolder, "");
                     if (string.IsNullOrEmpty(folder)) throw new OperationCanceledException();
                     if (!QuestSceneBakerWindow.OutputAllowed(folder, Path.GetDirectoryName(Application.dataPath)))
-                        throw new IOException("Choose a near output folder outside Assets and Packages.");
+                        throw new IOException("Choose an output folder outside Assets and Packages.");
                     nearFolder = folder;
-                    nearPath = QuestSceneBakerWindow.AvailablePath(folder, stem + "_Near.sxrq");
-                    string part = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".part");
-                    using var stream = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                    temp = part;
-                    WriteNear(stream, near, Progress);
-                    near = null; // Release the temporary near copy before allocating backdrop textures.
+                    if (near.Length > 0) nearPath = QuestSceneBakerWindow.AvailablePath(folder, stem + "_Near.sxrq");
+                    if (effect.Length > 0) effectPath = QuestSceneBakerWindow.AvailablePath(folder, stem + "_Effect.sxrq");
                 }
 
-                Progress("Preparing stereo backdrop", .6f);
-                QuestDepthBackdropBaker.Bake(source, asset, start, planes, verticalFov, resolution, eyeSeparation,
-                    (step, t) => Progress(step, .6f + .4f * t));
-                if (temp != null)
+                bool baked = false;
+                try
                 {
-                    try { File.Move(temp, nearPath); temp = null; }
-                    catch
+                    Publish(nearPath, near, effectPath, effect, () =>
                     {
-                        // Only the asset successfully created by this invocation is ours.
-                        if (!AssetDatabase.DeleteAsset(asset)) Debug.LogError($"Could not roll back {asset}.");
-                        throw;
-                    }
+                        Progress("Preparing stereo backdrop", .6f);
+                        QuestDepthBackdropBaker.Bake(source, asset, start, planes, verticalFov, resolution, eyeSeparation,
+                            (step, t) => Progress(step, .6f + .4f * t), box);
+                        baked = true;
+                    }, Progress);
+                }
+                catch
+                {
+                    if (baked && !AssetDatabase.DeleteAsset(asset)) Debug.LogError($"Could not roll back {asset}.");
+                    throw;
                 }
                 message = $"Backdrop saved to {asset}" + (nearPath == null ? "\nNo near splats." :
-                    $"\n{nearCount:N0} near splats saved to {nearPath}");
+                    $"\n{near.Length:N0} near splats saved to {nearPath}");
+                if (effectPath != null) message += $"\n{effect.Length:N0} effect splats saved to {effectPath}. Load on a second renderer.";
                 status = warnings.Count > 0 ? MessageType.Warning : MessageType.Info;
             }
             catch (OperationCanceledException) { message = "Preparation canceled."; status = MessageType.Info; }
@@ -163,11 +256,6 @@ namespace SplatXR
             {
                 EditorUtility.ClearProgressBar();
                 if (warnings.Count > 0) message += "\n" + string.Join("\n", warnings);
-                if (temp != null)
-                {
-                    try { File.Delete(temp); }
-                    catch (Exception ex) { message += $"\nCould not remove {temp}. {ex.Message}"; status = MessageType.Error; }
-                }
             }
         }
     }

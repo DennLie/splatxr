@@ -83,6 +83,29 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void ReservedSplatsLeaveNoStaticColorOrDepthInEitherEye()
+        {
+            var source = new[] { Splat(0, 1, 4, Vector3.forward), Splat(-4, -2, 16, Vector3.right),
+                Splat(0, 0, 1, Vector3.one), Splat(1.5f, -1.5f, 8, Vector3.up) };
+            var box = new Bounds(new Vector3(0, 1, 4), Vector3.one);
+            var (near, effect) = QuestDepthBackdropWindow.SplitLive(source, 2, box);
+            QuestDepthBackdropBaker.Bake(source, path, 2, Depths, 90, 256, .125f, null, box);
+            var asset = AssetDatabase.LoadAssetAtPath<QuestDepthBackdropAsset>(path);
+            Assert.AreEqual(source.Length, asset.FarCount + near.Length + effect.Length);
+            CollectionAssert.AreEqual(new[] { source[0] }, effect);
+            var layers = (Texture2DArray)asset.Material.GetTexture("_Layers");
+            var depth = (Texture2DArray)asset.Material.GetTexture("_InverseZ");
+            for (int eye = 0; eye < 2; eye++)
+            {
+                int x = eye == 0 ? 130 : 126;
+                Assert.AreEqual(0, Pixel(layers, 4 + eye, x, 160).a);
+                Assert.AreEqual(0, Pixel(depth, eye, x, 160).b);
+            }
+            Assert.Greater(Pixel(layers, 2, 153, 104).g, 200);
+            Assert.Greater(Pixel(layers, 0, 96, 112).r, 200);
+        }
+
+        [Test]
         public void CancellationAndEmptyViewDoNotPublishAsset()
         {
             var source = new[] { Splat(0, 0, 4, Vector3.one) };
