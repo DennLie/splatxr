@@ -270,6 +270,109 @@ namespace SplatXR.Tests
             }
         }
 
+        [TestCase(0, 128, 128)]
+        [TestCase(1, 129, 127)]
+        public void LowerLevelPrefersAVisibleContrastToAHighOpacityDarkPatch(int bright, int width, int height)
+        {
+            // At identical depth the two footprints have little overlap.
+            // Against a dark background, the smaller alpha can still be
+            // responsible for most of the visible difference.
+            var data = new byte[32 * 5];
+            for (int i = 0; i < 5; ++i)
+            {
+                var record = data.AsSpan(i * 32, 32);
+                var center = MemoryMarshal.Cast<byte, float>(record);
+                var bits = MemoryMarshal.Cast<byte, ushort>(record);
+                center[0] = i == 0 ? -.7f : .7f;
+                center[2] = 3;
+                bits[6] = bits[7] = bits[8] = Mathf.FloatToHalf(i == bright ? 1f : .01f);
+                bits[9] = Mathf.FloatToHalf(i == bright ? .65f : .95f);
+                bits[10] = bits[12] = Mathf.FloatToHalf(.085f);
+                bits[14] = Mathf.FloatToHalf(-.001f);
+            }
+            var settings = new QuestAnchorFit.Settings
+            {
+                Width = width, Height = height, Budget = 2,
+                AutoDiskBudget = false, ProtectCoverage = false
+            };
+            var order = new[] { 0, 1 };
+            var levels = QuestAnchorFit.BuildLevels(data, 2, order, order, settings, new[] { 1 });
+            CollectionAssert.AreEqual(order, levels[0].SpatialIds, "parent changed");
+            CollectionAssert.AreEqual(new[] { bright }, levels[1].SpatialIds, "contrast was discarded");
+            Assert.Zero(levels[1].EffectiveDiskBudget);
+        }
+
+        static byte[] ThreeContributors((float x, float radius, float intensity, float alpha) first,
+            (float x, float radius, float intensity, float alpha) second,
+            (float x, float radius, float intensity, float alpha) third)
+        {
+            var data = new byte[32 * 6];
+            void Set(int i, float x, float radius, float intensity, float alpha)
+            {
+                var record = data.AsSpan(i * 32, 32);
+                var center = MemoryMarshal.Cast<byte, float>(record);
+                var bits = MemoryMarshal.Cast<byte, ushort>(record);
+                center[0] = x;
+                center[2] = 3;
+                bits[6] = bits[7] = bits[8] = Mathf.FloatToHalf(intensity);
+                bits[9] = Mathf.FloatToHalf(alpha);
+                bits[10] = bits[12] = Mathf.FloatToHalf(radius);
+                bits[14] = Mathf.FloatToHalf(-.001f);
+            }
+
+            Set(0, first.x, first.radius, first.intensity, first.alpha);
+            Set(1, second.x, second.radius, second.intensity, second.alpha);
+            Set(2, third.x, third.radius, third.intensity, third.alpha);
+            for (int i = 3; i < 6; ++i) Set(i, 0, .1f, .1f, .1f);
+            return data;
+        }
+
+        [Test]
+        public void WideFootprintTailDoesNotMaskTheOnlyLocalDetailInASmallerLevel()
+        {
+            // The broad white splat eventually fades out near the right
+            // border. Its tail alone should not stand in for the local spot.
+            byte[] data = ThreeContributors((0, 1.3f, 1, .95f), (0, .02f, .1f, .95f), (2, .055f, .5f, .55f));
+            var order = new[] { 2, 0, 1 };
+            var settings = new QuestAnchorFit.Settings { Width = 96, Height = 96, Budget = 3,
+                AutoDiskBudget = false, ProtectCoverage = true };
+            var levels = QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2 });
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, levels[0].SpatialIds, "parent changed");
+            CollectionAssert.AreEqual(new[] { 0, 2 }, levels[1].SpatialIds, "local spot discarded");
+        }
+
+        [Test]
+        public void DimCoverageDoesNotReplaceABrightLocalContributorAtOddResolution()
+        {
+            // The broad grey patch prevents black pixels but cannot replace
+            // the bright, overlapping spot. Only two entries can survive.
+            byte[] data = ThreeContributors((1.9f, .45f, .4f, .95f), (0, .13f, .3f, .95f),
+                (1.9f, .24f, 1, .95f));
+            var settings = new QuestAnchorFit.Settings { Width = 191, Height = 193, Budget = 3,
+                AutoDiskBudget = false, ProtectCoverage = true };
+            var order = new[] { 0, 2, 1 };
+            var levels = QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2 });
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, levels[0].SpatialIds, "parent changed");
+            CollectionAssert.AreEqual(new[] { 0, 2 }, levels[1].SpatialIds, "bright spot discarded");
+        }
+
+        [Test]
+        public void ChildRankingIsCancelableAndDoesNotMutateTheInput()
+        {
+            byte[] data = TwoContributors();
+            var before = (byte[])data.Clone();
+            var settings = new QuestAnchorFit.Settings { Width = 128, Height = 128, Budget = 2,
+                AutoDiskBudget = false };
+            var order = new[] { 0, 1 };
+            using var stop = new CancellationTokenSource();
+            Assert.Catch<OperationCanceledException>(() =>
+                QuestAnchorFit.BuildLevels(data, 2, order, order, settings, new[] { 1 },
+                    (label, value) => { if (label.Contains("lower level contrast")) stop.Cancel(); }, stop.Token));
+            CollectionAssert.AreEqual(before, data);
+            CollectionAssert.AreEqual(new[] { 0, 1 }, order);
+            Assert.AreEqual(2, settings.Budget);
+        }
+
         [Test]
         public void InvalidLevelRequestsDoNotWriteAnOutput()
         {

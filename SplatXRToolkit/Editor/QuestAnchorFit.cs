@@ -9,7 +9,7 @@ namespace SplatXR
 {
     internal static class QuestAnchorFit
     {
-        public const string ProfileId = "spatial-blocks-v3";
+        public const string ProfileId = "spatial-blocks-v4";
         const int MaxRecords = 3 * 4194304;
         const int Step = 2;
         const double Expansion = 1.95;
@@ -312,7 +312,9 @@ namespace SplatXR
         // eyes charge area. The other views defend against newly exposed silhouettes.
         static double SampleView(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order,
             Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
-            CancellationToken token, Candidate[] pool = null, bool[] chosen = null, CoveragePixel[] coverage = null)
+            CancellationToken token, Candidate[] pool = null, bool[] chosen = null, CoveragePixel[] coverage = null,
+            ChildPixel[] child = null, bool score = false, bool protectChild = false,
+            Span<CoveragePixel> local = default)
         {
             bool inspect = coverage != null;
             int grid = inspect ? 1 : Step;
@@ -330,7 +332,7 @@ namespace SplatXR
             for (int i = (inspect ? pool.Length : order.Length) - 1; i >= 0; --i)
             {
                 if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
-                int id = inspect ? pool[i].Id : order[i];
+                int id = inspect ? pool[i].Id : child != null ? pool[order[i]].Id : order[i];
                 ref readonly Record a = ref records[id];
                 Vector3 v = a.Center - view.Position;
                 float z = Vector3.Dot(v, view.Forward), alpha = Half[a.A];
@@ -365,6 +367,12 @@ namespace SplatXR
                 int y1 = Math.Min(height, (int)MathF.Floor((y + dy - shift) / grid) + 1);
                 if (x0 >= x1 || y0 >= y1) continue;
                 if ((x1 - x0) * (y1 - y0) > 4096) token.ThrowIfCancellationRequested();
+                // Large projected ellipses can cover a ray with their outer
+                // tails at both sample eyes and miss it after a small tilt.
+                // For child coverage only, trust the inner half of an ellipse
+                // wider than a focal length in radius. Leave actual costs and
+                // rendering unchanged.
+                float maxRho = protectChild && big > focal ? .25f : 1f;
                 float energy = 0;
                 if (inspect)
                 {
@@ -372,6 +380,8 @@ namespace SplatXR
                     energy = color * (color * (color * .305306011f + .682171111f) + .012522878f);
                     if (!chosen[i] && energy * alpha < .006f) continue;
                 }
+                Vector3 linear = child == null ? default : new Vector3(
+                    Linear(Half[a.R]), Linear(Half[a.G]), Linear(Half[a.B]));
                 int quad = 0, disk = 0;
                 float visible = 0, peak = 0, mass = 0;
                 // Intersect long rows with the narrow side of the trimmed quad.
@@ -388,6 +398,8 @@ namespace SplatXR
                 for (int row = y0; row < y1; ++row)
                 {
                     float py = row * grid + shift - y;
+                    int probe = !local.IsEmpty && (row & 7) == 4 && row < (height & ~7)
+                        ? (row >> 3) * (width >> 3) : -1;
                     int start = x0, end = x1;
                     if (clip)
                     {
@@ -398,19 +410,31 @@ namespace SplatXR
                     for (int col = start; col < end; ++col)
                     {
                         int p = row * width + col;
-                        if (inspect && coverage[p].KeptLight >= .004f) continue;
+                        bool sampleHere = probe >= 0 && (col & 7) == 4 && col < (width & ~7);
+                        if (inspect && !sampleHere && coverage[p].KeptLight >= .004f) continue;
                         float px = col * grid + shift - x;
                         float l = (px * c + py * s) / big, m = (py * c - px * s) / small;
                         if (MathF.Abs(l) > trim || MathF.Abs(m) > trim) continue;
                         ++quad;
                         float rho = l * l + m * m;
-                        if (rho > 1) continue;
+                        if (rho > maxRho) continue;
                         ++disk;
                         float opacity = alpha * MathF.Min(1, boost * MathF.Exp(-4 * rho));
                         if (inspect)
                         {
                             ref CoveragePixel pixel = ref coverage[p];
                             float light = energy * opacity;
+                            if (sampleHere)
+                            {
+                                ref CoveragePixel hit = ref local[probe + (col >> 3)];
+                                if (chosen[i]) hit.KeptLight += light;
+                                else if (light > hit.BestLight)
+                                {
+                                    hit.Best = i;
+                                    hit.BestLight = light;
+                                }
+                                if (pixel.KeptLight >= .004f) continue;
+                            }
                             // Keep the best existing source separate from the sum of
                             // the remaining selected contributions. A second trim can
                             // otherwise displace the pixel's sole strong contributor.
@@ -432,6 +456,13 @@ namespace SplatXR
                             }
                             continue;
                         }
+                        if (child != null)
+                        {
+                            float value = child[p].Sample(linear, opacity, ref trans[p], score);
+                            visible += value;
+                            peak = MathF.Max(peak, value);
+                            continue;
+                        }
                         float wgt = trans[p] * opacity;
                         trans[p] -= wgt;
                         visible += wgt;
@@ -440,6 +471,11 @@ namespace SplatXR
                     }
                 }
                 if (inspect) continue;
+                if (child != null)
+                {
+                    if (score) pool[order[i]].Value += visible * scaleWeight + (2f / views) * peak;
+                    continue;
+                }
                 ref Sample sample = ref sums[i];
                 if (viewIndex < 2)
                 {
@@ -450,32 +486,147 @@ namespace SplatXR
                 sample.Peak = MathF.Max(sample.Peak, peak);
                 sample.Mass += mass * scaleWeight;
             }
-            if (inspect) return 0;
+            if (inspect || child != null) return 0;
             double sum = 0;
             for (int i = 0; i < count; ++i) sum += 1 - trans[i];
             return sum / count;
+        }
+
+        static float Linear(float v)
+        {
+            v = Clamp(v);
+            return v * (v * (v * .305306011f + .682171111f) + .012522878f);
+        }
+
+        // Estimate the cost of dropping a splat in the presence of the other
+        // selected layers. 72% retention models independent thinning and avoids
+        // treating nearly opaque stacks as if all their back layers were free.
+        struct ChildPixel
+        {
+            public Vector3 Remaining;
+            public float Empty, Weight;
+
+            public float Sample(Vector3 color, float alpha, ref float transmittance, bool score)
+            {
+                const float retention = .72f;
+                float front = transmittance;
+                float contribution = front * alpha * retention;
+                transmittance -= contribution;
+                if (!score)
+                {
+                    Remaining += color * contribution;
+                    return 0;
+                }
+                // Remaining includes this layer. Subtract its expected emission
+                // to recover the effect of replacing the colour behind it.
+                float scale = alpha / (1 - retention * alpha);
+                Vector3 change = Vector3.Abs(color * front - Remaining);
+                Remaining -= color * contribution;
+                return scale * (Weight * (change.X + change.Y + change.Z) + .08f * Empty)
+                    + .12f * contribution;
+            }
+        }
+
+        // Re-evaluate the highest tier once. Its members have a different
+        // neighbourhood from the original full pass or the coarse input.
+        static void RankChildren(ReadOnlySpan<Record> records, int n, Candidate[] pool,
+            int[] spatialIds, int[] lookup, Settings cfg, View[] views, float[] trans,
+            Action<string, float> progress, float start, float span, CancellationToken token)
+        {
+            int Key(int id, ReadOnlySpan<Record> data)
+            {
+                Vector3 p = data[id].Center - cfg.Head.Position;
+                return DistanceKey((float)((double)p.X * p.X + (double)p.Y * p.Y + (double)p.Z * p.Z));
+            }
+
+            // Stable depth order for compositing. Keep pool indices and the
+            // split between retained and inserted members unchanged.
+            var counts = new int[65536];
+            var order = new int[pool.Length];
+            for (int i = 0; i < pool.Length; ++i)
+            {
+                if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                int id = pool[i].Id;
+                ++counts[Key(id, records)];
+                lookup[GroupStart(n, id, out _)] = i;
+                pool[i].Value = .001 * Half[records[id].A];
+            }
+            int next = 0;
+            for (int i = counts.Length - 1; i >= 0; --i)
+            {
+                int count = counts[i];
+                counts[i] = next;
+                next += count;
+            }
+            for (int i = 0; i < spatialIds.Length; ++i)
+            {
+                if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                int id = spatialIds[i];
+                order[counts[Key(id, records)]++] = lookup[GroupStart(n, id, out _)];
+            }
+
+            var pixels = new ChildPixel[trans.Length];
+            for (int view = 0; view < views.Length; ++view)
+            {
+                Report(progress, token, "Estimating lower level contrast", start + span * view / views.Length);
+                Array.Clear(pixels, 0, pixels.Length);
+                SampleView(records, n, order, cfg, views[view], view, views.Length, trans, null, token,
+                    pool, child: pixels);
+                for (int p = 0; p < pixels.Length; ++p)
+                {
+                    if ((p & 16383) == 0) token.ThrowIfCancellationRequested();
+                    ref ChildPixel point = ref pixels[p];
+                    point.Empty = trans[p];
+                    Vector3 c = point.Remaining;
+                    point.Weight = (1f / 6f) / MathF.Sqrt(.01f + (c.X + c.Y + c.Z) / 3);
+                }
+                SampleView(records, n, order, cfg, views[view], view, views.Length, trans, null, token,
+                    pool, child: pixels, score: true);
+            }
+            for (int i = 0; i < pool.Length; ++i)
+                pool[i].Value *= CenterWeight(records[pool[i].Id].Center, cfg.Head, 9f);
         }
 
         // Reserve the strongest selected contributor if the others alone leave
         // the pixel dim. Otherwise, when the entire selected sum is too low,
         // promote one discarded candidate. Rebalance under the original limits.
         static int Protect(ReadOnlySpan<Record> records, int n, Candidate[] pool, bool[] keep,
-            Settings cfg, View[] views, CancellationToken token)
+            Settings cfg, View[] views, CancellationToken token, bool child, float[] trans, int[] lookup)
         {
             var pixels = new CoveragePixel[cfg.Width * cfg.Height];
             int bumped = 0;
+            void Promote(int index)
+            {
+                ref Candidate candidate = ref pool[index];
+                double floor = 32 + .32 * candidate.Disk;
+                if (candidate.Value >= floor) return;
+                candidate.Value = floor;
+                ++bumped;
+            }
+
+            // Both buffers are idle here. Collect rebuilds lookup afterwards.
+            // One 12-byte record per full 8x8 block fits in the Step=2 float grid.
+            int samples = child ? (cfg.Width >> 3) * (cfg.Height >> 3) : 0;
+            var sparse = MemoryMarshal.Cast<float, CoveragePixel>(trans.AsSpan()).Slice(0, samples);
+            if (samples != 0) Array.Clear(lookup, 0, pool.Length);
             for (int eye = 0; eye < views.Length; ++eye)
             {
-                SampleView(records, n, default, cfg, views[eye], eye, views.Length, null, null, token, pool, keep, pixels);
+                var local = eye < 2 ? sparse : default;
+                local.Clear();
+                SampleView(records, n, default, cfg, views[eye], eye, views.Length, null, null, token,
+                    pool, keep, pixels, protectChild: child, local: local);
+                // A bright source can vanish even when many dim tails prevent
+                // black pixels. Count hits from both eyes together.
+                foreach (ref readonly var hit in local)
+                {
+                    if (hit.BestLight >= .25f && 3f * hit.KeptLight < hit.BestLight &&
+                        ++lookup[hit.Best] == 8) Promote(hit.Best);
+                }
                 for (int j = 0; j < pixels.Length; ++j)
                 {
                     ref CoveragePixel pixel = ref pixels[j];
                     if (pixel.KeptLight >= .004f || pixel.BestLight < .006f) continue;
-                    ref Candidate candidate = ref pool[pixel.Best];
-                    double floor = 32 + .32 * candidate.Disk;
-                    if (candidate.Value >= floor) continue;
-                    candidate.Value = floor;
-                    ++bumped;
+                    Promote(pixel.Best);
                 }
             }
             return bumped;
@@ -661,7 +812,7 @@ namespace SplatXR
         static double Weight(in Candidate c, float scale) => c.Value / (1f + scale * c.Disk);
 
         static double Select(Candidate[] pool, int requested, float scale, bool[] selected,
-            double[] scratch, CancellationToken token)
+            double[] scratch, CancellationToken token, double quadScale)
         {
             token.ThrowIfCancellationRequested();
             int count = pool.Length;
@@ -673,23 +824,27 @@ namespace SplatXR
                 cut = Threshold(scratch, requested - 1, out int greater, token);
                 ties = requested - greater;
             }
-            double total = 0;
+            double total = 0, quads = 0;
             for (int i = 0; i < count; ++i)
             {
                 double v = Weight(pool[i], scale);
                 bool take = v > cut || (v == cut && ties-- > 0);
                 selected[i] = take;
-                if (take) total += pool[i].Disk;
+                if (take)
+                {
+                    total += pool[i].Disk;
+                    quads += pool[i].Quad;
+                }
             }
-            return total;
+            return Math.Max(total, quads * quadScale);
         }
 
-        static bool[] Trim(Candidate[] pool, Settings cfg, double limit, CancellationToken token)
+        static bool[] Trim(Candidate[] pool, Settings cfg, double limit, CancellationToken token, double quadScale = 0)
         {
             int count = Math.Min(cfg.Budget, pool.Length);
             var selected = new bool[pool.Length];
             var scores = new double[pool.Length];
-            double total = Select(pool, count, 0f, selected, scores, token);
+            double total = Select(pool, count, 0f, selected, scores, token, quadScale);
             if (limit == 0 || total <= limit) return selected;
 
             if (count < pool.Length)
@@ -698,11 +853,19 @@ namespace SplatXR
                 for (int pass = 0; pass < 21; ++pass)
                 {
                     float mid = (left + right) * .5f;
-                    double area = Select(pool, count, mid, selected, scores, token);
+                    double area = Select(pool, count, mid, selected, scores, token, quadScale);
                     if (area <= limit) right = mid;
                     else left = mid;
                 }
-                total = Select(pool, count, right, selected, scores, token);
+                total = Select(pool, count, right, selected, scores, token, quadScale);
+                if (total <= limit) return selected;
+            }
+
+            // At very small budgets both proportional targets may be
+            // incompatible. Only the disk budget is a hard constraint.
+            if (quadScale > 0)
+            {
+                total = Select(pool, count, 16, selected, scores, token, 0);
                 if (total <= limit) return selected;
             }
 
@@ -820,6 +983,9 @@ namespace SplatXR
                     throw new ArgumentException("Additional splat limits must be positive and strictly decreasing.");
                 previous = limit;
                 if (parent <= limit) continue; // even the largest possible list already fits
+                if (bytes == 0)
+                    bytes += 262144L + 4L * parent +
+                        20L * ((cfg.Width + Step - 1) / Step) * ((cfg.Height + Step - 1) / Step);
                 // Each subset copies at most one candidate per previous entry.
                 // Count both trims, coverage, spatial output and managed headers.
                 bytes += 4096L + 33L * parent + 20L * limit;
@@ -896,12 +1062,20 @@ namespace SplatXR
             for (int level = 0; level <= limits.Length; ++level)
             {
                 cancellation.ThrowIfCancellationRequested();
+                float span = .18f / (limits.Length + 1);
+                float start = .82f + level * span;
+                double quadScale = 0;
                 if (level != 0)
                 {
                     int limit = limits[level - 1];
                     // A very small input or strict fill limit may already fit.
                     if (result.Count <= limit) continue;
                     candidates = Subset(candidates, keep, result.Count, ref insertedStart, cancellation);
+                    if (result.ParentCount == 0)
+                        RankChildren(records, originalCount, candidates, result.SpatialIds, lookup, cfg,
+                            views, trans, progress, start, span * .15f, cancellation);
+                    if (result.EstimatedQuadPixels > 0 && result.EffectiveDiskBudget > 0)
+                        quadScale = result.EstimatedDiskPixels / result.EstimatedQuadPixels;
                     cfg.Budget = limit;
                     result = new Result
                     {
@@ -915,16 +1089,15 @@ namespace SplatXR
                     };
                 }
 
-                float span = .18f / (limits.Length + 1);
-                float start = .82f + level * span;
-                Report(progress, cancellation, $"Balancing up to {cfg.Budget} splats", start);
-                keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+                Report(progress, cancellation, $"Balancing up to {cfg.Budget} splats", start + .15f * span);
+                keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation, quadScale);
                 if (cfg.ProtectCoverage)
                 {
                     Report(progress, cancellation, "Checking isolated coverage across views", start + .20f * span);
-                    result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views, cancellation);
+                    result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views,
+                        cancellation, result.ParentCount != 0, trans, lookup);
                     if (result.CoverageCandidates != 0)
-                        keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+                        keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation, quadScale);
                 }
                 Report(progress, cancellation, "Ordering spatial slots", start + .88f * span);
                 Collect(records, originalCount, lookup, candidates, keep, insertedStart, cfg, result, cancellation);
