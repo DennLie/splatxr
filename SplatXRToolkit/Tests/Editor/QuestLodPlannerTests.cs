@@ -74,6 +74,78 @@ namespace SplatXR.Tests
             }
         }
 
+        [TestCase(511, 1, 0)]
+        [TestCase(512, 256, 0)]
+        [TestCase(521, 1, 0)]
+        [TestCase(768, 2, 0)]
+        [TestCase(768, 19, 0)]
+        [TestCase(768, 65, 33)]
+        [TestCase(1025, 253, 5)]
+        public void DeferredCostsMatchEagerHeapWhenCameraAndLimitsChange(int count, int tail, int extra)
+        {
+            // Use one complete list of centers per pass, just like QuestSplatSelection.
+            var cells = new QuestLodCell[count];
+            var weights = new Vector4[count];
+            var bounds = new Bounds[count];
+            int originals = 0, proxies = 0, coarse = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                int n = i == count - 1 ? tail : i == 7 && extra != 0 ? extra : 256;
+                var cell = cells[i] = new QuestLodCell(originals, n, proxies);
+                originals += n;
+                proxies += cell.Size(1) + cell.Size(2) + cell.Size(3);
+                coarse += cell.Size(3);
+                weights[i] = new Vector4(.019f, .001f, .012f, .04f) * (1 + i % 17);
+                bounds[i] = new Bounds(new Vector3((i % 23 - 11) * .15f, (i % 7 - 3) * .05f,
+                    .04f + .2f * (i % 31)), Vector3.one * (.02f + .015f * (i % 19)));
+            }
+            var actual = new QuestLodPlanner(cells, originals, weights);
+            var expected = new QuestLodPlanner(cells, originals, weights);
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            int frame = 0;
+            foreach (int limit in new[] { coarse, coarse + 11, coarse + 12, 31 * count, coarse + 1,
+                originals - 1, coarse - 1, 20 * count, 35 * count, 0, coarse, 0, originals })
+            {
+                Vector3 shift = new Vector3(frame * .03f, -.02f, .01f);
+                var model = Matrix4x4.TRS(shift, Quaternion.Euler(0, frame * 3f, 0),
+                    new Vector3(.9f, .7f, 1.2f));
+                var view = new QuestLodView
+                {
+                    Near = .05f, Far = 100f, HalfSize = new Vector2(510, 528),
+                    SplatBudget = limit, PixelBudget = frame == 8 || frame == 9 ? 9500000f : 0f,
+                    PeripheralReduction = .7f, Left = new QuestLodEye(clip, Matrix4x4.identity),
+                    Right = new QuestLodEye(clip * Matrix4x4.Translate(Vector3.left * .064f), Matrix4x4.identity)
+                };
+                actual.Begin(view, model, bounds);
+                // Force the reference down the general heap path. The limit never binds.
+                if (view.PixelBudget == 0 && limit > 0 && limit < originals)
+                    view.PixelBudget = float.MaxValue;
+                expected.Begin(view, model);
+                for (int i = 0; i < count; ++i)
+                {
+                    bool hidden = frame == 5 && i % 4 == 0;
+                    bool left = !hidden && (i + frame) % 3 != 0;
+                    bool right = !hidden && (i + frame) % 3 != 1;
+                    actual.Consider(i, bounds[i], model, left, right);
+                    expected.Consider(i, bounds[i], model, left, right);
+                }
+                actual.Refine();
+                expected.Refine();
+                Assert.AreEqual(expected.PlannedCount, actual.PlannedCount, $"count on frame {frame}");
+                Assert.AreEqual(expected.OverBudget, actual.OverBudget, $"overflow on frame {frame}");
+                Assert.AreEqual(expected.EstimatedPixels, actual.EstimatedPixels, $"pixels on frame {frame}");
+                for (int i = 0; i < count; ++i)
+                {
+                    bool a = actual.Range(i, out int aStart, out int aCount, out bool aProxy);
+                    bool e = expected.Range(i, out int eStart, out int eCount, out bool eProxy);
+                    if (a != e || aStart != eStart || aCount != eCount || aProxy != eProxy)
+                        Assert.Fail($"Range differs on frame {frame}, cell {i}");
+                }
+                ++frame;
+            }
+        }
+
         [Test]
         public void DetailToggleReordersEqualCellsWithoutChangingCoverageOrCost()
         {

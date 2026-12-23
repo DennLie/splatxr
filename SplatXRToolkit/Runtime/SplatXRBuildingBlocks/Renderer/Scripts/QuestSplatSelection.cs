@@ -187,7 +187,7 @@ namespace SplatXR
             ProxyCount = 0;
             if (planner != null)
             {
-                planner.Begin(lodView, localToWorld);
+                planner.Begin(lodView, localToWorld, centerBounds);
                 for (int i = 0; i < blocks.Length; ++i)
                 {
                     Bounds block = blocks[i];

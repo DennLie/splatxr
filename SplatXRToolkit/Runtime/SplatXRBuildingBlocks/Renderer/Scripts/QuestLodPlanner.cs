@@ -104,7 +104,9 @@ namespace SplatXR
         {
             // Levels are -1..3. Pack both to reuse the existing storage
             // for a pending-cell link during count-only refinement.
-            public short Level, Previous;
+            public short Level;
+            public sbyte Previous;
+            public byte PendingEyes;
             public int Next;
             public float Priority;
             public Vector4 Pixels;
@@ -126,9 +128,14 @@ namespace SplatXR
 
         private readonly Step[] heap;
         private int heapCount, total, fullCount;
+        // All ordinary 256-splat cells cost at least 12 to refine.
+        // -1: uniform. -2: multiple exceptions, keep the general algorithm.
+        private readonly int exceptionalCell = -1;
         private double pixels;
         private float scaleSquared, scale;
         private QuestLodView view;
+        private Bounds[] centerBounds;
+        private Matrix4x4 toWorld;
 
         // Includes all planned ranges before individual frustum and crop tests.
         // May exceed the requested budget when even the coarsest level is too large.
@@ -152,6 +159,12 @@ namespace SplatXR
             this.originalCount = originalCount;
             this.weights = weights;
             bakedDetail = detail;
+            for (int i = 0; i < cells.Length; ++i)
+            {
+                if (cells[i].Count == 256) continue;
+                if (exceptionalCell != -1) { exceptionalCell = -2; break; }
+                exceptionalCell = i;
+            }
             choices = new Choice[cells.Length];
             heap = new Step[cells.Length];
             ResetLevels();
@@ -162,8 +175,12 @@ namespace SplatXR
             for (int i = 0; i < choices.Length; ++i) choices[i].Level = -1;
         }
 
-        public void Begin(QuestLodView view, Matrix4x4 matrix)
+        public void Begin(QuestLodView view, Matrix4x4 matrix, Bounds[] centers = null)
         {
+            // Only the selector supplies these immutable bounds. Standalone
+            // callers that pass individual bounds retain eager evaluation.
+            centerBounds = centers;
+            toWorld = matrix;
             this.view = view;
             var nextDetail = view.PrioritizeLocalDetail ? bakedDetail : null;
             // A live toggle must not inherit the previous mode's 15% retention bonus.
@@ -179,7 +196,8 @@ namespace SplatXR
         public void Consider(int i, Bounds bounds, Matrix4x4 matrix, bool left, bool right)
         {
             ref Choice choice = ref choices[i];
-            choice.Previous = choice.Level;
+            choice.Previous = (sbyte)choice.Level;
+            choice.PendingEyes = 0;
             choice.Level = -1;
             if (!left && !right) return;
             Vector3 center = matrix.MultiplyPoint3x4(bounds.center);
@@ -190,7 +208,12 @@ namespace SplatXR
             choice.Priority = Math.Max(l.AngularScale, r.AngularScale) * extent * extent;
             bool unlimited = (view.SplatBudget <= 0 || view.SplatBudget >= originalCount) && view.PixelBudget <= 0;
             choice.Level = (short)(unlimited ? 0 : 3);
-            for (int k = 0; k <= choice.Level; ++k)
+            // A count-only decision never consults pixel costs. Guess how
+            // far to evaluate from the previous level, never the chosen level.
+            int first = choice.Level == 3 && choice.Previous > 0 && view.PixelBudget <= 0f &&
+                centerBounds != null ? choice.Previous : 0;
+            if (first > 0) choice.PendingEyes = (byte)((left ? 1 : 0) | (right ? 2 : 0));
+            for (int k = first; k <= choice.Level; ++k)
             {
                 int n = cell.Size(k);
                 float weight = weights[i][k] * scaleSquared;
@@ -205,6 +228,25 @@ namespace SplatXR
             }
         }
 
+        // Recreate the projections only if this cell actually becomes finer
+        // than predicted. Use the same eye masks, rounding and summation order.
+        private void CompletePixels(int i, ref Choice choice)
+        {
+            Bounds bounds = centerBounds[i];
+            Vector3 center = toWorld.MultiplyPoint3x4(bounds.center);
+            float extent = bounds.extents.magnitude * scale;
+            var l = (choice.PendingEyes & 1) != 0 ? view.Left.Project(center, extent, view) : default;
+            var r = (choice.PendingEyes & 2) != 0 ? view.Right.Project(center, extent, view) : default;
+            var cell = cells[i];
+            for (int k = 0; k < choice.Previous; ++k)
+            {
+                int n = cell.Size(k);
+                float weight = weights[i][k] * scaleSquared;
+                choice.Pixels[k] = l.VisibleArea(weight, n, view.HalfSize) + r.VisibleArea(weight, n, view.HalfSize);
+            }
+            choice.PendingEyes = 0;
+        }
+
         public void Refine()
         {
             if (heapCount == 0) return;
@@ -216,6 +258,7 @@ namespace SplatXR
                 for (int j = 0; j < heapCount; ++j)
                 {
                     ref Choice c = ref choices[heap[j].Cell];
+                    if (c.PendingEyes != 0) CompletePixels(heap[j].Cell, ref c);
                     c.Level = 0;
                     pixels += c.Pixels[0];
                 }
@@ -260,6 +303,7 @@ namespace SplatXR
                 {
                     int next = total + cell.Size(finer) - cell.Size(level);
                     if (view.SplatBudget > 0 && next > view.SplatBudget) break;
+                    if (choice.PendingEyes != 0 && finer < choice.Previous) CompletePixels(i, ref choice);
                     double cost = pixels + choice.Pixels[finer] - choice.Pixels[level];
                     // Merged ellipses can be larger than their children. Allow
                     // skipping an expensive intermediate level or reducing an overrun.
@@ -320,6 +364,19 @@ namespace SplatXR
             for (int band = first.Length - 1; band >= 0; --band)
             {
                 if (first[band] == 0) continue;
+                if (budget - total < 12 && exceptionalCell != -2)
+                {
+                    // Counts never decrease. Only this cell could still gain
+                    // levels, including free upgrades. Keep normal arithmetic.
+                    int id = exceptionalCell;
+                    if (id >= 0 && choices[id].Level > 0)
+                    {
+                        heap[0] = new Step { Cell = id, Score = Score(id) };
+                        heapCount = 1;
+                        RefineHeap(default, -1);
+                    }
+                    break;
+                }
                 // Even when a full upgrade no longer fits, a partial cell
                 // may still be affordable, including a zero-cost refinement.
                 for (int link = first[band]; link != 0; link = choices[link - 1].Next)
