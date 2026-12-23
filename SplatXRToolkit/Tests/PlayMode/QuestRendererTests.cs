@@ -101,6 +101,91 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator PackedBatchesPreserveOrderAndPartialTails() => CheckBatches(true);
+
+        [UnityTest]
+        public IEnumerator FullBatchesPreserveOrderAndPartialTails() => CheckBatches(false);
+
+        private static IEnumerator CheckBatches(bool packed)
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.maxComputeBufferInputsVertex < 4 ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || GraphicsSettings.currentRenderPipeline != null)
+                Assert.Ignore("Requires four vertex buffer inputs and the built-in pipeline.");
+
+            var camera = new GameObject("Batch camera").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Batch splats");
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            try
+            {
+                const int count = 257;
+                var positions = new Vector3[count];
+                var colors = new Vector3[count];
+                var alpha = new float[count];
+                var a = new Vector3[count];
+                var b = new Vector3[count];
+                for (int i = 0; i < count; ++i)
+                {
+                    positions[i] = Vector3.forward * (2f + .02f * i);
+                    a[i] = new Vector3(.01f, 0, 0);
+                    b[i] = new Vector3(.01f, 0, .01f);
+                }
+
+                // Five probes in descending order at slots 0, 127, 128, 255 and 256.
+                // Page boundaries intentionally differ from the 128-quad mesh boundaries.
+                colors[256] = colors[128] = Vector3.up;
+                colors[129] = colors[1] = Vector3.forward;
+                colors[0] = Vector3.right;
+                alpha[256] = alpha[129] = alpha[128] = alpha[1] = alpha[0] = .5f;
+
+                foreach (int capacity in new[] { 97, count })
+                {
+                    int stride = packed ? QuestPackedSplatData.Stride : 64;
+                    using var renderer = new QuestSplatRenderer(source, count, packed, null, capacity * stride);
+                    Assert.IsTrue(renderer.Prepare(default, positions, colors, alpha, a, b, 0));
+
+                    IEnumerator CheckCount(int n, float red, float green, float blue)
+                    {
+                        Color c = default;
+                        var min = new Vector3(-1, -1, 1.99f + (count - n) * .02f);
+                        for (int f = 0; f < 60; ++f)
+                        {
+                            renderer.Render(camera, source, scene.transform, 0, 0, true,
+                                min, new Vector3(1, 1, 10), default, 0, 0, trimEdges: true);
+                            camera.Render();
+                            c = ReadCenter(target, pixel);
+                            if (renderer.SubmittedCount == n && Mathf.Abs(c.r - red) < .01f &&
+                                Mathf.Abs(c.g - green) < .01f && Mathf.Abs(c.b - blue) < .01f) yield break;
+                            yield return null;
+                        }
+                        Assert.Fail($"Unexpected blend at capacity {capacity}, requested {n}, " +
+                            $"submitted {renderer.SubmittedCount}, color {c}");
+                    }
+
+                    yield return CheckCount(257, .5f, .15625f, .3125f);
+                    yield return CheckCount(256, 0, .3125f, .625f);
+                    yield return CheckCount(255, 0, .625f, .25f);
+                    yield return CheckCount(257, .5f, .15625f, .3125f);
+                    yield return null;
+                }
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(scene);
+                Object.Destroy(target);
+                Object.Destroy(pixel);
+                Object.Destroy(source);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator PagedPackedUploadPreservesDepthOrderAndReveal() => CheckPages(true);
 
         [UnityTest]

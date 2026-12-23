@@ -151,6 +151,8 @@ With baked LoD, the CPU sort arrays grow to fit the selected cells before indivi
 
 For example, when both buffers hold 524,288 entries, the two GPU index lists use 4.19 MB combined and the three CPU sorting arrays use 5.24 MB combined. The GPU still stores all attributes and the CPU keeps all centers and radii. Without a hierarchy the order arrays retain full capacity.
 
+The buffered renderer uses up to 128 consecutive quads per mesh instance. Both eyes use the same sorted IDs. Slots beyond the last submitted ID are skipped before reading the order buffer. The SplatXR counter and budget still count individual splats. A graphics debugger counts the smaller number of mesh instances.
+
 The renderer checks [Unity's per-buffer byte limit](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/SystemInfo-maxGraphicsBufferSize.html) against all records, including baked proxies. If they exceed one buffer, it automatically uses two or three data buffers and keeps one global draw order. This preserves back-to-front blending across buffers, including during Radial Reveal. The multi-buffer shader needs four vertex-stage storage inputs. Smaller scenes keep the single data buffer and require two inputs including the order.
 
 For example, a 128 MiB limit allows 4,194,304 packed records or 2,097,152 full-precision records per buffer. A scene with 3,224,604 originals and 1,058,074 proxies needs two packed buffers or three full-precision buffers. Splitting storage keeps all data resident. Reducing the visible budget only changes selection and order capacity. If the source exceeds three buffers or device memory, enable **Packed GPU Data** or reduce the source before reloading. Check the fallback policy above before using large assets.

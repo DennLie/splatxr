@@ -43,6 +43,9 @@ namespace SplatXR
         private static readonly int Page1Id = Shader.PropertyToID("_SplatPage1");
         private static readonly int Page2Id = Shader.PropertyToID("_SplatPage2");
         private static readonly int PageSizeId = Shader.PropertyToID("_SplatPageSize");
+        private const int MaxBatchSize = 128;
+        private static readonly int OrderCountId = Shader.PropertyToID("_SplatOrderCount");
+        private static readonly int BatchSizeId = Shader.PropertyToID("_SplatBatchSize");
         private static readonly int OrderId = Shader.PropertyToID("_SplatOrder");
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
@@ -67,7 +70,8 @@ namespace SplatXR
         public bool Ready => selection != null;
         private readonly GraphicsBuffer[] pages;
         private Material material;
-        private Mesh quad;
+        private readonly int batchSize;
+        private Mesh quads;
         private int front;
         private Task<int> pending;
         private View lastView;
@@ -156,16 +160,41 @@ namespace SplatXR
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
                 disintegrate = material.shader.name == DisintegrateShader;
-                quad = new Mesh { name = "SplatXR Quest quad", hideFlags = HideFlags.HideAndDontSave };
-                quad.vertices = new[] { new Vector3(-1, -1), new Vector3(1, -1), new Vector3(-1, 1), new Vector3(1, 1) };
-                quad.triangles = new[] { 0, 2, 1, 2, 3, 1 };
-                quad.UploadMeshData(true);
+                batchSize = Math.Min(MaxBatchSize, originalCount);
+                properties.SetInteger(BatchSizeId, batchSize);
+                quads = new Mesh { name = "SplatXR Quest quads", hideFlags = HideFlags.HideAndDontSave };
+                BuildQuads(quads, batchSize);
             }
             catch
             {
                 Dispose();
                 throw;
             }
+        }
+
+        // Fewer instances, in exactly the same transparent primitive order.
+        // Store each slot in local Z. The shader uses XY only for the corners.
+        private static void BuildQuads(Mesh mesh, int count)
+        {
+            var vertices = new Vector3[count * 4];
+            var triangles = new int[count * 6];
+            for (int i = 0; i < count; ++i)
+            {
+                int v = 4 * i, t = 6 * i;
+                vertices[v] = new Vector3(-1, -1, i);
+                vertices[v + 1] = new Vector3(1, -1, i);
+                vertices[v + 2] = new Vector3(-1, 1, i);
+                vertices[v + 3] = new Vector3(1, 1, i);
+                triangles[t] = v;
+                triangles[t + 1] = v + 2;
+                triangles[t + 2] = v + 1;
+                triangles[t + 3] = v + 2;
+                triangles[t + 4] = v + 3;
+                triangles[t + 5] = v + 1;
+            }
+            mesh.vertices = vertices;
+            mesh.triangles = triangles;
+            mesh.UploadMeshData(true);
         }
 
         // A partial upload owns the same pages as the final draw. No camera
@@ -526,11 +555,12 @@ namespace SplatXR
                     receiveShadows = false,
                     lightProbeUsage = LightProbeUsage.Off
                 };
-                Graphics.RenderMeshPrimitives(renderParams, quad, 0, SubmittedCount);
+                int instances = 1 + (SubmittedCount - 1) / batchSize;
+                Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
-                    Graphics.RenderMeshPrimitives(renderParams, quad, 0, SubmittedCount);
+                    Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
                 }
             }
         }
@@ -559,6 +589,7 @@ namespace SplatXR
                         orders[front] = replacement;
                     }
                     orders[front].SetData(selection.Order, 0, 0, SubmittedCount);
+                    properties.SetInteger(OrderCountId, SubmittedCount);
                     properties.SetBuffer(OrderId, orders[front]);
                 }
             }
@@ -601,7 +632,7 @@ namespace SplatXR
             boundsJob = null;
             foreach (var page in pages) page?.Dispose();
             foreach (var order in orders) order?.Dispose();
-            DestroyOwned(quad);
+            DestroyOwned(quads);
             DestroyOwned(material);
         }
 

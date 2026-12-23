@@ -140,6 +140,10 @@ float4 _ASC_CDL_Slope;
 float4 _ASC_CDL_Offset;
 float4 _ASC_CDL_Power;
 float _ASC_CDL_Enable;
+#if defined(SPLATXR_BUFFERED)
+uint _SplatOrderCount;
+uint _SplatBatchSize;
+#endif
 
 float3 gradeColor(float3 color, float3 glow)
 {
@@ -180,6 +184,16 @@ v2f vert (appdata v)
     #else
         uint orderIndex = v.instanceID;
     #endif
+    // A mesh instance contains a contiguous span of the global order. The
+    // last instance can be partial. Do not fetch an ID for an unused slot.
+    orderIndex = orderIndex * _SplatBatchSize + (uint)v.vertex.z;
+    UNITY_BRANCH if (orderIndex >= _SplatOrderCount)
+    {
+        v2f skip = (v2f)0;
+        UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(skip);
+        skip.vertex = float4(0.0, 0.0, 2.0, 1.0);
+        return skip;
+    }
     uint splatIndex = _SplatOrder[orderIndex];
     SplatData splat = loadSplat(splatIndex);
     #if defined(SPLATXR_PACKED)
