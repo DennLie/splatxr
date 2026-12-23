@@ -74,14 +74,18 @@ namespace SplatXR.Tests
             }
         }
 
-        [TestCase(511, 1, 0)]
-        [TestCase(512, 256, 0)]
-        [TestCase(521, 1, 0)]
-        [TestCase(768, 2, 0)]
-        [TestCase(768, 19, 0)]
-        [TestCase(768, 65, 33)]
-        [TestCase(1025, 253, 5)]
-        public void DeferredCostsMatchEagerHeapWhenCameraAndLimitsChange(int count, int tail, int extra)
+        [TestCase(511, 1, 0, false)]
+        [TestCase(512, 256, 0, false)]
+        [TestCase(521, 1, 0, false)]
+        [TestCase(768, 2, 0, false)]
+        [TestCase(768, 19, 0, false)]
+        [TestCase(768, 65, 33, false)]
+        [TestCase(1025, 253, 5, false)]
+        [TestCase(511, 19, 0, true)]
+        [TestCase(512, 256, 0, true)]
+        [TestCase(768, 65, 33, true)]
+        [TestCase(1025, 253, 5, true)]
+        public void DeferredCostsMatchEagerHeapWhenCameraAndLimitsChange(int count, int tail, int extra, bool skip)
         {
             // Use one complete list of centers per pass, just like QuestSplatSelection.
             var cells = new QuestLodCell[count];
@@ -117,7 +121,12 @@ namespace SplatXR.Tests
                     PeripheralReduction = .7f, Left = new QuestLodEye(clip, Matrix4x4.identity),
                     Right = new QuestLodEye(clip * Matrix4x4.Translate(Vector3.left * .064f), Matrix4x4.identity)
                 };
+                // Exercise both changes of the switch on the same planner.
+                // Keep it requested when the pixel budget starts to bind.
+                view.SkipPixelEstimate = skip && frame != 1 && frame != 11;
+                bool skipped = view.SkipPixelEstimate && view.PixelBudget == 0;
                 actual.Begin(view, model, bounds);
+                view.SkipPixelEstimate = false;
                 // Force the reference down the general heap path. The limit never binds.
                 if (view.PixelBudget == 0 && limit > 0 && limit < originals)
                     view.PixelBudget = float.MaxValue;
@@ -134,7 +143,7 @@ namespace SplatXR.Tests
                 expected.Refine();
                 Assert.AreEqual(expected.PlannedCount, actual.PlannedCount, $"count on frame {frame}");
                 Assert.AreEqual(expected.OverBudget, actual.OverBudget, $"overflow on frame {frame}");
-                Assert.AreEqual(expected.EstimatedPixels, actual.EstimatedPixels, $"pixels on frame {frame}");
+                Assert.AreEqual(skipped ? 0f : expected.EstimatedPixels, actual.EstimatedPixels, $"pixels on frame {frame}");
                 for (int i = 0; i < count; ++i)
                 {
                     bool a = actual.Range(i, out int aStart, out int aCount, out bool aProxy);

@@ -57,6 +57,8 @@ namespace SplatXR
         public float questPixelBudget;
         [Tooltip("With LoD, use XR app GPU time and display refresh rate to adapt positive splat and pixel budgets between 25% and 100%. The display refresh rate is unchanged.")]
         public bool questAdaptiveBudget;
+        [Tooltip("Skip the live quad pixel estimate to reduce CPU work when Pixel Budget is zero. A positive Pixel Budget always enables the estimate. Prepared views keep their baked estimates.")]
+        public bool questSkipPixelEstimate;
         [Range(0.1f, 1f), Tooltip("Relative LoD priority at the edges of a perspective view. 1 keeps the original distribution. Try 0.3 to favor detail near the center of either eye.")]
         public float questPeripheralPriority = 1f;
         [Tooltip("Prefer detail where merging splats loses local color and coverage. Requires a recent Quest LoD bake. Compare image stability and GPU time at your target budget.")]
@@ -99,6 +101,7 @@ namespace SplatXR
         // independent of the current render scale, gaze and screen resolution.
         public bool QuestUsesPreparedDetail => ActiveRenderer?.UsingDetailView ?? false;
         public bool QuestUsesTemporaryCoverage => ActiveRenderer?.TemporaryCoverage ?? false;
+        public bool QuestPixelEstimateSkipped => ActiveRenderer?.PixelEstimateSkipped ?? false;
         public float QuestEstimatedPixels => ActiveRenderer?.EstimatedPixels ?? 0;
         public bool QuestOverBudget => ActiveRenderer?.OverBudget ?? false;
         public float QuestAppGpuMs => ActiveRenderer?.LastAppGpuMs ?? 0;
@@ -440,7 +443,8 @@ namespace SplatXR
                     Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
                     questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
                     questPrioritizeLocalDetail, submit,
-                    questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default);
+                    questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
+                    questSkipPixelEstimate);
         }
 
         private void Update()

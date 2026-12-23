@@ -9,6 +9,7 @@ namespace SplatXR
         public float PixelBudget;
         public float PeripheralReduction;
         public bool PrioritizeLocalDetail;
+        public bool SkipPixelEstimate;
         public Vector2 HalfSize;
         public float Near, Far;
         public QuestLodEye Left, Right;
@@ -55,7 +56,8 @@ namespace SplatXR
             {
                 AngularScale = priority * focal * focal / Math.Max(0.000001f, distance2)
             };
-            if (point.w + extent < view.Near || point.w - extent > view.Far) return result;
+            if (view.SkipPixelEstimate || point.w + extent < view.Near || point.w - extent > view.Far)
+                return result;
 
             // Avoid a singularity when the camera moves through a cell. Model
             // the centers as distributed across its footprint for edge clipping.
@@ -182,6 +184,9 @@ namespace SplatXR
             centerBounds = centers;
             toWorld = matrix;
             this.view = view;
+            // A pixel limit must always see the full stereo cost, including
+            // when the limit is enabled between successive sorts.
+            this.view.SkipPixelEstimate &= view.PixelBudget <= 0f;
             var nextDetail = view.PrioritizeLocalDetail ? bakedDetail : null;
             // A live toggle must not inherit the previous mode's 15% retention bonus.
             if (nextDetail != detail) ResetLevels();
@@ -208,16 +213,25 @@ namespace SplatXR
             choice.Priority = Math.Max(l.AngularScale, r.AngularScale) * extent * extent;
             bool unlimited = (view.SplatBudget <= 0 || view.SplatBudget >= originalCount) && view.PixelBudget <= 0;
             choice.Level = (short)(unlimited ? 0 : 3);
-            // A count-only decision never consults pixel costs. Guess how
-            // far to evaluate from the previous level, never the chosen level.
-            int first = choice.Level == 3 && choice.Previous > 0 && view.PixelBudget <= 0f &&
-                centerBounds != null ? choice.Previous : 0;
-            if (first > 0) choice.PendingEyes = (byte)((left ? 1 : 0) | (right ? 2 : 0));
-            for (int k = first; k <= choice.Level; ++k)
+            if (view.SkipPixelEstimate)
             {
-                int n = cell.Size(k);
-                float weight = weights[i][k] * scaleSquared;
-                choice.Pixels[k] = l.VisibleArea(weight, n, view.HalfSize) + r.VisibleArea(weight, n, view.HalfSize);
+                // Refine can reuse this cell after a pass with costs enabled.
+                // Keep all four levels at zero, even on an unlimited view.
+                choice.Pixels = default;
+            }
+            else
+            {
+                // A count-only decision never consults pixel costs. Guess how
+                // far to evaluate from the previous level, never the chosen level.
+                int first = choice.Level == 3 && choice.Previous > 0 && view.PixelBudget <= 0f &&
+                    centerBounds != null ? choice.Previous : 0;
+                if (first > 0) choice.PendingEyes = (byte)((left ? 1 : 0) | (right ? 2 : 0));
+                for (int k = first; k <= choice.Level; ++k)
+                {
+                    int n = cell.Size(k);
+                    float weight = weights[i][k] * scaleSquared;
+                    choice.Pixels[k] = l.VisibleArea(weight, n, view.HalfSize) + r.VisibleArea(weight, n, view.HalfSize);
+                }
             }
             total += cell.Size(choice.Level);
             pixels += choice.Pixels[choice.Level];

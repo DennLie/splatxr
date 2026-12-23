@@ -9,7 +9,12 @@ namespace SplatXR.Tests
     public sealed class QuestAdaptiveChecks
     {
         [UnityTest]
-        public IEnumerator FeedbackChangesStationaryLodAndDisablingRestoresBothLimits()
+        public IEnumerator FeedbackChangesStationaryLodAndDisablingRestoresBothLimits() => CheckLimits(false);
+
+        [UnityTest]
+        public IEnumerator StationaryEstimateFollowsTheSwitchAndPixelLimit() => CheckLimits(true);
+
+        private static IEnumerator CheckLimits(bool checkEstimate)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline != null ||
                 SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
@@ -47,6 +52,32 @@ namespace SplatXR.Tests
                 var tree = new QuestLodTree(ids, cells, proxies);
                 using var gpu = new QuestSplatRenderer(source, cap, true, tree);
                 Assert.IsTrue(gpu.Prepare(default, centers, colors, alpha, a, b, 0));
+
+                if (checkEstimate)
+                {
+                    // Toggle without changing pose or splat membership. A positive
+                    // pixel limit overrides the switch, including on the first frame.
+                    foreach (var step in new[] { (false, 0f), (true, 0f), (false, 0f), (true, pixels), (true, 0f) })
+                    {
+                        bool skipped = step.Item1 && step.Item2 == 0;
+                        for (int i = 0; i < 80; ++i)
+                        {
+                            gpu.Render(camera, source, scene.transform, 0, 0, false, default, default, default,
+                                cap, step.Item2, skipPixelEstimate: step.Item1);
+                            camera.Render();
+                            if (gpu.SubmittedCount == cap && gpu.PixelEstimateSkipped == skipped &&
+                                gpu.AppliedPixelBudget == step.Item2) break;
+                            yield return null;
+                        }
+                        Assert.AreEqual(cap, gpu.SubmittedCount);
+                        Assert.AreEqual(step.Item2, gpu.AppliedPixelBudget);
+                        Assert.AreEqual(skipped, gpu.PixelEstimateSkipped);
+                        if (skipped) Assert.AreEqual(0f, gpu.EstimatedPixels);
+                        else Assert.Greater(gpu.EstimatedPixels, 0f);
+                        yield return null;
+                    }
+                    yield break;
+                }
 
                 // Real selection, upload and submission. Only timing is synthetic.
                 bool sawAll = false;

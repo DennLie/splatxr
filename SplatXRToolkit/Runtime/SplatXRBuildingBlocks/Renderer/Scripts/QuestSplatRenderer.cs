@@ -173,6 +173,7 @@ namespace SplatXR
         private bool hideOrder;
         public int ProxyCount => hideOrder ? 0 : orderProxyCount;
         public float EstimatedPixels { get; private set; }
+        public bool PixelEstimateSkipped { get; private set; }
         public bool OverBudget { get; private set; }
         private QuestAdaptiveBudget feedback;
         private int lastSubmittedFrame;
@@ -649,6 +650,7 @@ namespace SplatXR
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
                 Lod.PrioritizeLocalDetail == other.Lod.PrioritizeLocalDetail &&
+                Lod.SkipPixelEstimate == other.Lod.SkipPixelEstimate &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
         }
@@ -658,7 +660,7 @@ namespace SplatXR
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
-            QuestDisplayTiming timing = default)
+            QuestDisplayTiming timing = default, bool skipPixelEstimate = false)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -758,6 +760,7 @@ namespace SplatXR
                 else feedback = default;
                 view.Lod.SplatBudget = splatBudget;
                 view.Lod.PixelBudget = pixelBudget;
+                view.Lod.SkipPixelEstimate = skipPixelEstimate && pixelBudget <= 0f;
                 view.Lod.PrioritizeLocalDetail = prioritizeLocalDetail;
                 if (!camera.orthographic && peripheralPriority >= 0.1f && peripheralPriority < 1f)
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
@@ -1041,6 +1044,7 @@ namespace SplatXR
             TemporaryCoverage = false;
             orderCount = orderProxyCount = 0;
             EstimatedPixels = SelectionMs = 0;
+            PixelEstimateSkipped = false;
             OverBudget = false;
             displayedAt = 0;
             HasOrder = false;
@@ -1055,6 +1059,7 @@ namespace SplatXR
             AppliedSplatBudget = finished.Lod.SplatBudget;
             AppliedPixelBudget = finished.Lod.PixelBudget;
             displayedDetail = finished.Detail;
+            PixelEstimateSkipped = !TemporaryCoverage && displayedDetail == null && finished.Lod.SkipPixelEstimate;
             var order = transition ?? coarse ?? saved.Ids ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
             if (saved.Ids != null)
             {

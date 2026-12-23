@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questAdaptiveBudget", "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
+            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -259,6 +259,8 @@ namespace SplatXR
                         : new GUIContent("Estimated Quad Pixels", "Total projected quad area across both eyes, including overlap.");
                     if (renderer.QuestUsesTemporaryCoverage)
                         EditorGUILayout.LabelField("Temporary coarse view", "Waiting for live LoD");
+                    else if (renderer.QuestPixelEstimateSkipped)
+                        EditorGUILayout.LabelField(projection, new GUIContent("Skipped"));
                     else EditorGUILayout.LabelField(projection,
                         new GUIContent($"{renderer.QuestEstimatedPixels / 1000000f:F2} MP"));
                     if (renderer.QuestOverBudget)
@@ -381,6 +383,8 @@ namespace SplatXR
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPixelBudget"),
                 new GUIContent("Pixel Budget (MP)", "Estimated projected quad pixels across both eyes, in millions. Set to 0 for no limit."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questAdaptiveBudget"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questSkipPixelEstimate"),
+                new GUIContent("Skip Pixel Estimate", "Save CPU time on live LoD when Pixel Budget is zero. Prepared views retain their baked estimate."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
             var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");
