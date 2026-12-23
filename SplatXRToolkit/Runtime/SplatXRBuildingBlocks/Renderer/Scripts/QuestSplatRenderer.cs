@@ -50,6 +50,11 @@ namespace SplatXR
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
         private static readonly int OriginalCountId = Shader.PropertyToID("_SplatOriginalCount");
+        private const string RainShader = "SplatXR/SplatEffectDigitalRain";
+        private static readonly int RainDirectionId = Shader.PropertyToID("_RainDirection");
+        private static readonly int RainHeightId = Shader.PropertyToID("_RainHeight");
+        private static readonly int RainScaleId = Shader.PropertyToID("_RainScale");
+        private static readonly int StreakLengthId = Shader.PropertyToID("_StreakLength");
         private static readonly int EffectActiveId = Shader.PropertyToID("_EffectActive");
         private static readonly int EffectTimeId = Shader.PropertyToID("_EffectTime");
         // Disintegrate offsets each world axis by at most 0.5 before rotating XZ
@@ -81,7 +86,8 @@ namespace SplatXR
         private bool hasView;
         private float workerMs;
 
-        private bool disintegrate, orderIncludesMotion;
+        private Effect shaderEffect;
+        private Motion orderMotion;
 
         // Supported shaders share the buffer layout and sort by the original centers.
         // Change only our private material. Keep both buffers and any pending selection.
@@ -91,13 +97,14 @@ namespace SplatXR
             set
             {
                 material.shader = value;
-                disintegrate = value.name == DisintegrateShader;
+                shaderEffect = ShaderEffect(value);
             }
         }
 
         public static bool SupportsShader(Shader shader) => shader != null && shader.isSupported &&
             (shader == Shader.Find("SplatXR/SplatShader") || shader == Shader.Find("SplatXR/SplatEffectRadialReveal") ||
-             shader == Shader.Find(DisintegrateShader) || shader == Shader.Find("SplatXR/SplatEffectGrow")) &&
+             shader == Shader.Find(DisintegrateShader) || shader == Shader.Find("SplatXR/SplatEffectGrow") ||
+             shader == Shader.Find(RainShader)) &&
             shader.keywordSpace.FindKeyword("SPLATXR_BUFFERED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PACKED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PAGED").isValid &&
@@ -105,10 +112,12 @@ namespace SplatXR
 
         public bool Packed { get; }
         public bool LodActive { get; }
-        public int ProxyCount { get; private set; }
+        private int orderCount, orderProxyCount;
+        private bool hideOrder;
+        public int ProxyCount => hideOrder ? 0 : orderProxyCount;
         public float EstimatedPixels { get; private set; }
         public bool OverBudget { get; private set; }
-        public int SubmittedCount { get; private set; }
+        public int SubmittedCount => hideOrder ? 0 : orderCount;
         public float SelectionMs { get; private set; }
         public float OrderAgeMs => displayedAt == 0 ? 0 : (float)((Time.realtimeSinceStartupAsDouble - displayedAt) * 1000);
 
@@ -159,7 +168,7 @@ namespace SplatXR
                 }
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
-                disintegrate = material.shader.name == DisintegrateShader;
+                shaderEffect = ShaderEffect(material.shader);
                 batchSize = Math.Min(MaxBatchSize, originalCount);
                 properties.SetInteger(BatchSizeId, batchSize);
                 quads = new Mesh { name = "SplatXR Quest quads", hideFlags = HideFlags.HideAndDontSave };
@@ -378,19 +387,92 @@ namespace SplatXR
             }
         }
 
+        internal enum Effect { Static, Disintegrate, Rain }
+
+        private static Effect ShaderEffect(Shader shader)
+        {
+            switch (shader.name)
+            {
+                case DisintegrateShader: return Effect.Disintegrate;
+                case RainShader: return Effect.Rain;
+                default: return Effect.Static;
+            }
+        }
+
+        // Snapshot the full path, independent of effect time, stagger and loop phase.
+        // Clipping and sorting run on a worker that must never read a material.
+        internal readonly struct Motion
+        {
+            public readonly Effect Kind;
+            private readonly Vector3 direction;
+            private readonly float height, scale, streak;
+            internal readonly Vector3 Offset, Extension;
+            public float RadiusScale => Mathf.Max(1f, Mathf.Abs(scale));
+
+            internal Motion(Effect kind, Vector3 rainDirection = default, float rainHeight = 0f,
+                float rainScale = 1f, float streakLength = 0f)
+            {
+                Kind = kind;
+                direction = rainDirection;
+                height = rainHeight;
+                scale = rainScale;
+                streak = streakLength;
+                Vector3 unit = direction.sqrMagnitude > 1e-8f ? direction.normalized : Vector3.down;
+                Offset = -height * unit;
+                Extension = Mathf.Sqrt(8f) * streak * unit;
+            }
+
+            public static Motion Capture(Effect shader, Material source)
+            {
+                if (shader == Effect.Disintegrate &&
+                    (source.GetFloat(EffectActiveId) > 0.5f || source.GetFloat(EffectTimeId) > 0f))
+                    return new Motion(Effect.Disintegrate);
+                if (shader == Effect.Rain && source.GetFloat(EffectActiveId) > 0.5f &&
+                    source.GetFloat(EffectTimeId) < 1f)
+                    return new Motion(Effect.Rain, source.GetVector(RainDirectionId), source.GetFloat(RainHeightId),
+                        source.GetFloat(RainScaleId), source.GetFloat(StreakLengthId));
+                return default;
+            }
+
+            public bool Matches(in Motion other) => Kind == other.Kind && (Kind != Effect.Rain ||
+                (direction.Equals(other.direction) && height == other.height && scale == other.scale && streak == other.streak));
+
+            public void Expand(Plane[] planes)
+            {
+                if (Kind != Effect.Rain) return;
+                // The center travels from Offset to zero and the streak can
+                // extend on either side. Each world plane needs its own pad.
+                for (int i = 0; i < planes.Length; ++i)
+                {
+                    Vector3 n = planes[i].normal;
+                    planes[i].distance += Mathf.Max(0f, Vector3.Dot(n, Offset)) +
+                        Mathf.Abs(Vector3.Dot(n, Extension));
+                }
+            }
+
+            public void ApplyRain(Material target)
+            {
+                target.SetVector(RainDirectionId, direction);
+                target.SetFloat(RainHeightId, height);
+                target.SetFloat(RainScaleId, scale);
+                target.SetFloat(StreakLengthId, streak);
+            }
+        }
+
         private struct View
         {
             public Matrix4x4 Matrix, Left, Right;
             public Vector3 Eye, CropMin, CropMax, Rotation;
             public Quaternion InverseCropRotation;
-            public bool Stereo, Crop, Predicting, PreciseDistance, IncludeMotion;
+            public bool Stereo, Crop, Predicting, PreciseDistance;
+            public Motion Motion;
             public float Padding;
             public QuestLodView Lod;
 
             public bool Matches(in View other) =>
                 Matrix == other.Matrix && Left == other.Left && Right == other.Right &&
                 Eye == other.Eye && Stereo == other.Stereo && Padding == other.Padding &&
-                IncludeMotion == other.IncludeMotion &&
+                Motion.Matches(other.Motion) &&
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
@@ -409,12 +491,13 @@ namespace SplatXR
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
             Matrix4x4 model = transform.localToWorldMatrix;
-            bool moving = disintegrate && (source.GetFloat(EffectActiveId) > 0.5f || source.GetFloat(EffectTimeId) > 0f);
+            var motion = Motion.Capture(shaderEffect, source);
             var view = new View
             {
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
                 Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled,
-                IncludeMotion = moving, Padding = Mathf.Max(0, padding) + (moving ? DisintegratePadding : 0f),
+                Motion = motion,
+                Padding = Mathf.Max(0, padding) + (motion.Kind == Effect.Disintegrate ? DisintegratePadding : 0f),
                 PreciseDistance = preciseDistance,
                 Crop = crop, CropMin = cropMin, CropMax = cropMax, Rotation = rotation
             };
@@ -428,9 +511,9 @@ namespace SplatXR
             sampledStereo = view.Stereo;
             if (turnMode != QuestTurnMode.Standard && LodActive && !camera.orthographic)
             {
-                var motion = turnTracker.Sample(camera, Time.realtimeSinceStartupAsDouble, camera.transform.rotation);
-                interval = motion.Interval(interval);
-                hint = motion.DetailHint(turnMode);
+                var turn = turnTracker.Sample(camera, Time.realtimeSinceStartupAsDouble, camera.transform.rotation);
+                interval = turn.Interval(interval);
+                hint = turn.DetailHint(turnMode);
                 view.Predicting = hint.Predicting;
             }
             else turnTracker = default;
@@ -500,18 +583,18 @@ namespace SplatXR
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
                 // An in-flight stationary selection might omit splats moving into view.
-                if (!moving || lastView.IncludeMotion)
+                if (motion.Kind == Effect.Static || lastView.Motion.Kind == motion.Kind)
                     PublishOrder(count);
             }
 
             double now = Time.realtimeSinceStartupAsDouble;
-            if (pending == null && (!hasView || moving != lastView.IncludeMotion ||
+            if (pending == null && (!hasView || !motion.Matches(lastView.Motion) ||
                 (now - startedAt >= interval && !view.Matches(lastView))))
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
                 // The worker never touches a camera, material, mesh or graphics buffer.
-                ExtractPlanes(view.Left, left, hint.Limits(lp, false));
-                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false));
+                ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
+                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
                 startedAt = now;
                 view.InverseCropRotation = crop ? Quaternion.Inverse(Quaternion.Euler(rotation)) : Quaternion.identity;
                 lastView = view;
@@ -519,16 +602,29 @@ namespace SplatXR
                 pending = Task.Run(Select);
             }
 
+            // Rain starts fully transparent. Never show the completed model
+            // while waiting for the first order that covers the fall path.
+            // Keep the order for the next visible frame, even when paused at zero.
+            hideOrder = motion.Kind == Effect.Rain &&
+                (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
             if (SubmittedCount == 0) return;
             using (DrawMarker.Auto())
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
                 material.CopyPropertiesFromMaterial(source);
-                // Keep the previous pose at rest until the first motion-aware order arrives.
-                if (moving && !orderIncludesMotion)
+                // Keep the last complete order. Time and color remain live. If the
+                // rain path changes every frame, draw the path covered by that order
+                // until the worker publishes the next one, without starving updates.
+                if (motion.Kind == Effect.Disintegrate && motion.Kind != orderMotion.Kind)
                 {
                     material.SetFloat(EffectActiveId, 0f);
                     material.SetFloat(EffectTimeId, 0f);
+                    motion = default;
+                }
+                else if (motion.Kind == Effect.Rain && !motion.Matches(orderMotion))
+                {
+                    motion = orderMotion;
+                    motion.ApplyRain(material);
                 }
                 material.enableInstancing = true;
                 material.EnableKeyword("SPLATXR_BUFFERED");
@@ -549,7 +645,7 @@ namespace SplatXR
                 {
                     camera = pair ? portalLeft : camera,
                     layer = transform.gameObject.layer,
-                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, view.Padding),
+                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, view.Padding, motion),
                     matProps = properties,
                     shadowCastingMode = ShadowCastingMode.Off,
                     receiveShadows = false,
@@ -567,47 +663,63 @@ namespace SplatXR
 
         private void PublishOrder(int count)
         {
-            orderIncludesMotion = lastView.IncludeMotion;
-            SubmittedCount = count;
-            ProxyCount = selection.ProxyCount;
+            orderMotion = lastView.Motion;
+            orderCount = count;
+            orderProxyCount = selection.ProxyCount;
             EstimatedPixels = selection.EstimatedPixels;
             OverBudget = selection.OverBudget;
             SelectionMs = workerMs;
             displayedAt = startedAt;
-            if (SubmittedCount > 0)
+            if (count > 0)
             {
                 using (UploadMarker.Auto())
                 {
                     front ^= 1;
                     // Size the inactive buffer from the completed plan. Keep the
                     // other buffer intact while the previous draw may still need it.
-                    if (orders[front] == null || orders[front].count < SubmittedCount)
+                    if (orders[front] == null || orders[front].count < count)
                     {
                         var replacement = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
                             selection.Order.Length, sizeof(uint));
                         orders[front]?.Dispose();
                         orders[front] = replacement;
                     }
-                    orders[front].SetData(selection.Order, 0, 0, SubmittedCount);
-                    properties.SetInteger(OrderCountId, SubmittedCount);
+                    orders[front].SetData(selection.Order, 0, 0, count);
+                    properties.SetInteger(OrderCountId, count);
                     properties.SetBuffer(OrderId, orders[front]);
                 }
             }
         }
 
-        private static void ExtractPlanes(Matrix4x4 clip, Plane[] planes, Vector4 limits)
+        private static void ExtractPlanes(Matrix4x4 clip, Plane[] planes, Vector4 limits, in Motion motion)
         {
+            if (motion.Kind == Effect.Rain)
+            {
+                // Preserve the original effect's 1.2 NDC guard and any extra turn lead.
+                limits.x = Mathf.Min(limits.x, -1.2f);
+                limits.y = Mathf.Max(limits.y, 1.2f);
+                limits.z = Mathf.Min(limits.z, -1.2f);
+                limits.w = Mathf.Max(limits.w, 1.2f);
+            }
             GeometryUtility.CalculateFrustumPlanes(QuestTurn.Expand(clip, limits), planes);
+            motion.Expand(planes);
         }
 
-        internal static Bounds WorldBounds(Bounds bounds, Matrix4x4 matrix, float padding)
+        internal static Bounds WorldBounds(Bounds bounds, Matrix4x4 matrix, float padding, Motion motion = default)
         {
-            Vector3 e = bounds.extents;
+            Vector3 e = bounds.extents * motion.RadiusScale;
             Vector3 width = Vector3.zero;
             for (int axis = 0; axis < 3; ++axis)
                 width[axis] = Mathf.Abs(matrix[axis, 0]) * e.x + Mathf.Abs(matrix[axis, 1]) * e.y +
                     Mathf.Abs(matrix[axis, 2]) * e.z + Mathf.Max(0f, padding);
-            return new Bounds(matrix.MultiplyPoint3x4(bounds.center), width * 2);
+            Vector3 center = matrix.MultiplyPoint3x4(bounds.center);
+            if (motion.Kind == Effect.Rain)
+            {
+                center += motion.Offset * 0.5f;
+                for (int axis = 0; axis < 3; ++axis)
+                    width[axis] += Mathf.Abs(motion.Offset[axis]) * 0.5f + Mathf.Abs(motion.Extension[axis]);
+            }
+            return new Bounds(center, width * 2);
         }
 
         private int Select()
@@ -617,7 +729,7 @@ namespace SplatXR
                 var start = System.Diagnostics.Stopwatch.GetTimestamp();
                 int count = selection.Select(lastView.Matrix, lastView.Eye, left, lastView.Stereo ? right : null,
                     lastView.Padding, lastView.Crop, lastView.CropMin, lastView.CropMax,
-                    lastView.InverseCropRotation, lastView.Lod, lastView.PreciseDistance);
+                    lastView.InverseCropRotation, lastView.Lod, lastView.PreciseDistance, lastView.Motion.RadiusScale);
                 workerMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - start) *
                     1000.0 / System.Diagnostics.Stopwatch.Frequency);
                 return count;

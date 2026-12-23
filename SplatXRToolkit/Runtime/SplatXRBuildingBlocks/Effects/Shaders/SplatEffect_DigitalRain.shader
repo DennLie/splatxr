@@ -59,6 +59,104 @@ Shader "SplatXR/SplatEffectDigitalRain"
             #pragma vertex vert
             #pragma fragment frag
 
+            #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_PAGED
+            #pragma multi_compile_local_vertex _ SPLATXR_TRIM
+            #pragma multi_compile_local _ SPLATXR_DENSE_PROXIES
+            #pragma target 4.5 SPLATXR_BUFFERED
+
+            float hash21(float2 p)
+            {
+                p = frac(p * float2(123.34, 456.21));
+                p += dot(p, p + 45.32);
+                return frac(p.x * p.y);
+            }
+
+            float hash31(float3 p)
+            {
+                p = frac(p * float3(443.897, 441.423, 437.195));
+                p += dot(p, p.yzx + 19.19);
+                return frac((p.x + p.y) * p.z);
+            }
+
+            float _RainHeight;
+            float4 _RainDirection;
+            float _RainStagger;
+            float _ColumnWidth;
+            float _ColumnJitter;
+            float _ConstructionDuration;
+            float _RainScale;
+            float _StreakLength;
+            fixed4 _GreenColor;
+            fixed4 _HeadColor;
+            float _HeadGlow;
+            float _FlickerSpeed;
+
+            struct RainResult
+            {
+                float3 position;
+                float scale;
+                float opacity;
+                float fall;
+                float construct;
+                float seed;
+            };
+
+            float3 rainDirection()
+            {
+                float3 dir = _RainDirection.xyz;
+                return dot(dir, dir) > 1e-8 ? normalize(dir) : float3(0.0, -1.0, 0.0);
+            }
+
+            RainResult splatRain(float3 pos, float t, float3 dir)
+            {
+                float3 helper = abs(dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+                float3 axisU = normalize(cross(dir, helper));
+                float3 axisV = cross(dir, axisU);
+                float columnWidth = max(_ColumnWidth, 0.0001);
+                float columnRand = hash21(floor(float2(dot(pos, axisU), dot(pos, axisV)) / columnWidth));
+                float splatRand = hash31(pos);
+
+                float stagger = clamp(_RainStagger, 0.0, 0.9);
+                float delay = lerp(columnRand, splatRand, saturate(_ColumnJitter)) * stagger;
+
+                float local = saturate((t - delay) / (1.0 - stagger));
+
+                float constructFrac = clamp(_ConstructionDuration, 0.05, 0.9);
+                float fallFrac = 1.0 - constructFrac;
+
+                RainResult r;
+                r.seed = splatRand;
+                r.fall = saturate(local / fallFrac);
+                r.construct = saturate((local - fallFrac) / constructFrac);
+
+                r.position = pos - dir * (_RainHeight * (1.0 - r.fall));
+
+                r.opacity = (t > delay) ? smoothstep(0.0, 0.1, r.fall) : 0.0;
+                r.scale = lerp(_RainScale, 1.0, smoothstep(0.0, 1.0, r.construct));
+                return r;
+            }
+
+            float3 rainColorAt(float3 tintedColor, float fallProgress, float constructProgress,
+                               float rainSeed, float seconds)
+            {
+                float3 trail = _GreenColor.rgb * lerp(0.3, 1.0, fallProgress);
+                float headAmount = smoothstep(0.75, 1.0, fallProgress) * (1.0 - constructProgress);
+                float3 rainColor = lerp(trail, _HeadColor.rgb * _HeadGlow, headAmount);
+
+                if (constructProgress <= 0.0) {
+                    float flickerStep = floor(seconds * _FlickerSpeed + rainSeed * 17.0);
+                    rainColor *= lerp(0.55, 1.25, hash21(float2(flickerStep, rainSeed * 101.0)));
+                }
+
+                return lerp(rainColor, tintedColor, smoothstep(0.0, 1.0, constructProgress));
+            }
+
+            #if defined(SPLATXR_BUFFERED)
+                #define SPLATXR_DIGITAL_RAIN
+                #include "../../Renderer/Shaders/SplatXRProjection.cginc"
+            #else
             #include "UnityCG.cginc"
 
             struct appdata
@@ -80,84 +178,9 @@ Shader "SplatXR/SplatEffectDigitalRain"
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
-            float hash21(float2 p)
-            {
-                p = frac(p * float2(123.34, 456.21));
-                p += dot(p, p + 45.32);
-                return frac(p.x * p.y);
-            }
-
-            float hash31(float3 p)
-            {
-                p = frac(p * float3(443.897, 441.423, 437.195));
-                p += dot(p, p.yzx + 19.19);
-                return frac((p.x + p.y) * p.z);
-            }
-
             float _ScaleFactor;
             float _EffectActive;
             float _EffectTime;
-            float _RainHeight;
-            float4 _RainDirection;
-            float _RainStagger;
-            float _ColumnWidth;
-            float _ColumnJitter;
-            float _ConstructionDuration;
-            float _RainScale;
-            float _StreakLength;
-            fixed4 _GreenColor;
-            fixed4 _HeadColor;
-            float _HeadGlow;
-            float _FlickerSpeed;
-
-            struct RainResult
-            {
-                float3 position;     
-                float scale;         
-                float opacity;       
-                float fall;          
-                float construct;     
-                float seed;          
-            };
-
-            float3 rainDirection()
-            {
-                float3 dir = _RainDirection.xyz;
-                return dot(dir, dir) > 1e-8 ? normalize(dir) : float3(0.0, -1.0, 0.0);
-            }
-
-            
-            RainResult splatRain(float3 pos, float t, float3 dir)
-            {
-                
-                float3 helper = abs(dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-                float3 axisU = normalize(cross(dir, helper));
-                float3 axisV = cross(dir, axisU);
-                float columnWidth = max(_ColumnWidth, 0.0001);
-                float columnRand = hash21(floor(float2(dot(pos, axisU), dot(pos, axisV)) / columnWidth));
-                float splatRand = hash31(pos);
-
-                float stagger = clamp(_RainStagger, 0.0, 0.9);
-                float delay = lerp(columnRand, splatRand, saturate(_ColumnJitter)) * stagger;
-
-                
-                float local = saturate((t - delay) / (1.0 - stagger));
-
-                float constructFrac = clamp(_ConstructionDuration, 0.05, 0.9);
-                float fallFrac = 1.0 - constructFrac;
-
-                RainResult r;
-                r.seed = splatRand;
-                r.fall = saturate(local / fallFrac);
-                r.construct = saturate((local - fallFrac) / constructFrac);
-
-                r.position = pos - dir * (_RainHeight * (1.0 - r.fall));
-
-                r.opacity = (t > delay) ? smoothstep(0.0, 0.1, r.fall) : 0.0;
-                r.scale = lerp(_RainScale, 1.0, smoothstep(0.0, 1.0, r.construct));
-                return r;
-            }
-
             fixed4 _ColorTint;
             float _Brightness;
             float _Contrast;
@@ -297,21 +320,9 @@ Shader "SplatXR/SplatEffectDigitalRain"
                          + UNITY_MATRIX_P._m00_m10_m20_m30 * viewOffset.x
                          + UNITY_MATRIX_P._m01_m11_m21_m31 * viewOffset.y;
 
-                float3 color = GammaToLinearSpace(applyASC_CDL(v.color));
-                if (_EffectActive > 0.5) {
-                    float3 trail = _GreenColor.rgb * lerp(0.3, 1.0, fallProgress);
-                    float headAmount = smoothstep(0.75, 1.0, fallProgress) * (1.0 - constructProgress);
-                    float3 rainColor = lerp(trail, _HeadColor.rgb * _HeadGlow, headAmount);
-
-                    if (constructProgress <= 0.0) {
-                        float flickerStep = floor(_Time.y * _FlickerSpeed + rainSeed * 17.0);
-                        rainColor *= lerp(0.55, 1.25, hash21(float2(flickerStep, rainSeed * 101.0)));
-                    }
-
-                    color = lerp(rainColor, color * _ColorTint.rgb, smoothstep(0.0, 1.0, constructProgress));
-                } else {
-                    color *= _ColorTint.rgb;
-                }
+                float3 color = GammaToLinearSpace(applyASC_CDL(v.color)) * _ColorTint.rgb;
+                if (_EffectActive > 0.5)
+                    color = rainColorAt(color, fallProgress, constructProgress, rainSeed, _Time.y);
                 o.colorOpacity.rgb = adjustColor(color);
 
                 return o;
@@ -325,6 +336,7 @@ Shader "SplatXR/SplatEffectDigitalRain"
                 float opacity = exp(-0.5 * A) * i.colorOpacity.a;
                 return fixed4(i.colorOpacity.rgb * opacity, opacity);
             }
+            #endif
             ENDCG
         }
     }

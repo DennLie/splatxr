@@ -168,14 +168,14 @@ namespace SplatXR
 
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
-            QuestLodView lodView = default, bool preciseDistance = false)
+            QuestLodView lodView = default, bool preciseDistance = false, float radiusScale = 1f)
         {
             if (nextBlock != blocks.Length)
                 throw new InvalidOperationException("Splat bounds are not ready.");
             bool cull = left != null && left.Length != 0;
             bool stereo = cull && right != null && right.Length != 0;
-            if (cull) leftEye.Set(left, localToWorld, padding);
-            if (stereo) rightEye.Set(right, localToWorld, padding);
+            if (cull) leftEye.Set(left, localToWorld, padding, radiusScale);
+            if (stereo) rightEye.Set(right, localToWorld, padding, radiusScale);
             Vector3 cropCenter = (cropMin + cropMax) * 0.5f;
             Vector3 halfSize = (cropMax - cropMin) * 0.5f;
             ProxyCount = 0;
@@ -333,8 +333,11 @@ namespace SplatXR
             private int planeCount;
             private int crossingCount;
 
-            public void Set(Plane[] worldPlanes, Matrix4x4 localToWorld, float padding)
+            private float supportScale;
+
+            public void Set(Plane[] worldPlanes, Matrix4x4 localToWorld, float padding, float radiusScale)
             {
+                supportScale = Math.Max(1f, radiusScale);
                 planeCount = worldPlanes.Length;
                 if (planeCount > planes.Length)
                     throw new ArgumentException("A camera frustum has at most six planes.", nameof(worldPlanes));
@@ -348,7 +351,7 @@ namespace SplatXR
                     Vector3 n = worldPlanes[i].normal;
                     float d = worldPlanes[i].distance + Math.Max(0, padding) * n.magnitude;
                     Vector3 local = new Vector3(Vector3.Dot(n, x), Vector3.Dot(n, y), Vector3.Dot(n, z));
-                    planes[i] = new LocalPlane(local, Vector3.Dot(n, translation) + d);
+                    planes[i] = new LocalPlane(local, Vector3.Dot(n, translation) + d, supportScale);
                 }
             }
 
@@ -361,7 +364,7 @@ namespace SplatXR
                 {
                     ref readonly LocalPlane plane = ref planes[i];
                     float center = plane.At(block.center);
-                    float extent = Vector3.Dot(plane.AbsoluteNormal, block.extents);
+                    float extent = Vector3.Dot(plane.AbsoluteNormal, block.extents) * supportScale;
                     if (center < -extent) return -1;
                     if (center < extent) mask |= 1 << i;
                 }
@@ -401,13 +404,13 @@ namespace SplatXR
             public readonly Vector3 AbsoluteNormal;
             public readonly float RadiusScale;
 
-            public LocalPlane(Vector3 normal, float distance)
+            public LocalPlane(Vector3 normal, float distance, float supportScale)
             {
                 this.normal = normal;
                 this.distance = distance;
                 AbsoluteNormal = new Vector3(Math.Abs(normal.x), Math.Abs(normal.y), Math.Abs(normal.z));
                 // Support of a transformed sphere along this plane normal, including shear.
-                RadiusScale = normal.magnitude;
+                RadiusScale = normal.magnitude * supportScale;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]

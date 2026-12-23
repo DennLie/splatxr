@@ -118,7 +118,7 @@ float3 applyASC_CDL(float3 color, float3 slope, float3 offset, float3 power)
 
 
 float _ScaleFactor;
-#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_GROW)
+#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_GROW) || defined(SPLATXR_DIGITAL_RAIN)
     #define SPLATXR_EFFECT
 float _EffectActive;
 float _EffectTime;
@@ -145,7 +145,7 @@ uint _SplatOrderCount;
 uint _SplatBatchSize;
 #endif
 
-float3 gradeColor(float3 color, float3 glow)
+float3 gradeColor(float3 color, float3 effectData)
 {
 #if defined(SPLATXR_EFFECT)
     if (_ASC_CDL_Enable >= 0.5)
@@ -159,7 +159,10 @@ float3 gradeColor(float3 color, float3 glow)
 
     color *= _ColorTint.rgb;
 #if defined(SPLATXR_GROW)
-    color += glow;
+    color += effectData;
+#elif defined(SPLATXR_DIGITAL_RAIN)
+    if (_EffectActive > 0.5)
+        color = rainColorAt(color, effectData.x, effectData.y, effectData.z, _Time.y);
 #endif
 
     float3 temperatureShift = lerp(float3(1.0, 1.0, 1.0),
@@ -228,8 +231,8 @@ v2f vert (appdata v)
     float density = splatIndex >= _SplatOriginalCount ? saturate((opacity - 0.70) * 4.0) : 0.0;
     o.coverage = 1.0 + 2.0 * density;
 #endif
-    float3 glowColor = 0.0;
-#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE)
+    float3 effectData = 0.0;
+#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_DIGITAL_RAIN)
     float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
 #endif
 #if defined(SPLATXR_RADIAL_REVEAL)
@@ -256,9 +259,20 @@ v2f vert (appdata v)
                                        _GlowIntensity, _GlowColor.rgb);
         growScale = result.scaleFactor;
         opacity *= result.opacity;
-        glowColor = result.glowColor;
+        effectData = result.glowColor;
     }
-    o.glow = length(glowColor) * 0.5;
+    o.glow = length(effectData) * 0.5;
+#elif defined(SPLATXR_DIGITAL_RAIN)
+    float rainScale = 1.0;
+    float3 rainDir = rainDirection();
+    if (_EffectActive > 0.5)
+    {
+        RainResult rain = splatRain(worldCenter.xyz, _EffectTime, rainDir);
+        worldCenter.xyz = rain.position;
+        rainScale = rain.scale;
+        opacity *= rain.opacity;
+        effectData = float3(rain.fall, rain.construct, rain.seed);
+    }
 #endif
     o.colorOpacity = float4(0.0, 0.0, 0.0, opacity * _Transparency);
 
@@ -271,7 +285,7 @@ v2f vert (appdata v)
         return o;
     }
 
-#if !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE)
+#if !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE) && !defined(SPLATXR_DIGITAL_RAIN)
     float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
 #endif
     float4 viewCenter = mul(UNITY_MATRIX_V, worldCenter);
@@ -325,10 +339,26 @@ v2f vert (appdata v)
     scale2 = scale2 * growth.x * growth.x;
 #elif defined(SPLATXR_GROW)
     scale2 = scale2 * growScale * growScale;
+#elif defined(SPLATXR_DIGITAL_RAIN)
+    scale2 = scale2 * rainScale * rainScale;
 #endif
     float a = dot(T0, VrkT0) * scale2 + 0.3;
     float b = dot(T0, VrkT1) * scale2;
     float d = dot(T1, VrkT1) * scale2 + 0.3;
+
+#if defined(SPLATXR_DIGITAL_RAIN)
+    // The streak is in world units. Object scale affects only the base splat.
+    if (_EffectActive > 0.5 && effectData.y <= 0.0)
+    {
+        float streak = _StreakLength * (1.0 - smoothstep(0.85, 1.0, effectData.x));
+        float3x3 V3 = (float3x3)UNITY_MATRIX_V;
+        float up0 = dot(mul(J0, V3), rainDir) * streak;
+        float up1 = dot(mul(J1, V3), rainDir) * streak;
+        a += up0 * up0;
+        b += up0 * up1;
+        d += up1 * up1;
+    }
+#endif
 
     float D = a * d - b * b;
     float traceOver2 = 0.5 * (a + d);
@@ -385,7 +415,7 @@ v2f vert (appdata v)
              + projectionT[0] * viewOffset.x
              + projectionT[1] * viewOffset.y;
 
-    o.colorOpacity.rgb = gradeColor(color, glowColor);
+    o.colorOpacity.rgb = gradeColor(color, effectData);
 
     return o;
 }

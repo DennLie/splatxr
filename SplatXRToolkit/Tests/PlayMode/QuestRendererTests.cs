@@ -818,6 +818,130 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator RainSelectsOffscreenCentersAndRestoresRestPose() => CheckRain(false);
+
+        [UnityTest]
+        public IEnumerator PackedRainSelectsOffscreenCentersAndRestoresRestPose() => CheckRain(true);
+
+        private static IEnumerator CheckRain(bool packed)
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline != null ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires instanced draws and floating point readback in the built-in pipeline.");
+
+            var rain = Shader.Find("SplatXR/SplatEffectDigitalRain");
+#if !UNITY_EDITOR
+            if (rain == null) Assert.Ignore("Include Digital Rain in the test player.");
+#endif
+            Assert.IsNotNull(rain);
+            var main = Camera.main;
+            if (main) main.enabled = false;
+            var camera = new GameObject("Rain camera").AddComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.backgroundColor = Color.black;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.fieldOfView = 60;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
+            var scene = new GameObject("Rain scene");
+            var input = new TextAsset(Header + Red);
+            var source = new Material(rain);
+            try
+            {
+                scene.AddComponent<MeshRenderer>().sharedMaterial = source;
+                var renderer = scene.AddComponent<BaseRendererSplatXR>();
+                renderer.splatFilePath = input;
+                renderer.useQuestRenderer = renderer.questRequireBuffered = true;
+                renderer.questPacked = packed;
+                renderer.questTrimEdges = true;
+                renderer.questSortInterval = renderer.questFrustumPadding = 0f;
+                source.SetFloat("_RainStagger", 0);
+                source.SetFloat("_FlickerSpeed", 0);
+                source.SetColor("_GreenColor", Color.green);
+                source.SetVector("_RainDirection", Vector4.zero);
+                var effect = scene.AddComponent<SplatEffectsBuildingBlock>();
+                effect.effectMaterial = source;
+                effect.timeMultiplier = 0;
+
+                IEnumerator CheckPixel(bool green)
+                {
+                    Color c = default;
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        yield return null;
+                        camera.Render();
+                        c = ReadCenter(target, pixel);
+                        Assert.AreEqual(0, scene.GetComponent<MeshFilter>().sharedMesh.vertexCount);
+                        if (renderer.QuestSubmittedCount == 1 && (green
+                            ? c.g > .3f && c.r + c.b < .01f
+                            : c.r > .95f && c.g + c.b < .01f)) yield break;
+                    }
+                    Assert.Fail($"Unexpected rain color {c}, expected green={green}");
+                }
+
+                yield return CheckPixel(false);
+                // The old order still contains a visible splat on the first update.
+                // Rain at t=0 must never flash the completed model for one frame.
+                effect.SetTime(0f);
+                effect.StartEffect();
+                yield return null;
+                camera.Render();
+                Assert.Greater(source.GetFloat("_EffectActive"), .5f);
+                Assert.Less(ReadCenter(target, pixel).maxColorComponent, .01f, "Rain start showed the rest pose");
+                Assert.AreEqual(0, renderer.QuestSubmittedCount);
+                effect.StopEffect();
+                yield return CheckPixel(false);
+                // At the halfway point the center rises by 2.5 world units.
+                // Its rest position is well below the bottom plane of both guards.
+                scene.transform.position = new Vector3(0, -2.5f, 0);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                renderer.questSortInterval = 30;
+                effect.SetTime(.35f);
+                effect.StartEffect();
+                yield return CheckPixel(true);
+                effect.SetTime(0f);
+                yield return null;
+                camera.Render();
+                Assert.AreEqual(0, renderer.QuestSubmittedCount);
+                Assert.Less(ReadCenter(target, pixel).maxColorComponent, .01f);
+                effect.SetTime(.35f);
+                yield return CheckPixel(true);
+                source.SetVector("_RainDirection", Vector3.left);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                source.SetFloat("_RainHeight", -5);
+                source.SetVector("_RainDirection", Vector3.up);
+                yield return CheckPixel(true);
+                effect.SetTime(1);
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                effect.SetTime(.35f);
+                yield return CheckPixel(true);
+                effect.StopEffect();
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                renderer.questSortInterval = 0;
+                scene.transform.position = Vector3.zero;
+                yield return CheckPixel(false);
+                effect.enabled = false;
+                source.shader = Shader.Find("SplatXR/SplatShader");
+                yield return CheckPixel(false);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                if (main) main.enabled = true;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixel);
+                Object.Destroy(source);
+                Object.Destroy(input);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator GrowAndDisintegrateKeepBufferedData() => CheckEffects(false);
 
         [UnityTest]
@@ -1388,6 +1512,33 @@ namespace SplatXR.Tests
                 Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
                 Assert.AreEqual(0, filter.sharedMesh.vertexCount);
                 Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+
+                // Both eyes and their shared LoD plan must follow an effect whose rest
+                // positions are outside the portal, without affecting the overlay.
+                var rain = Shader.Find("SplatXR/SplatEffectDigitalRain");
+                if (rain != null)
+                {
+                    var normal = source.shader;
+                    scene.transform.localPosition = Vector3.down * 2.5f;
+                    yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
+                    source.shader = rain;
+                    source.SetFloat("_RainStagger", 0);
+                    source.SetFloat("_RainScale", 1f);
+                    source.SetFloat("_FlickerSpeed", 0);
+                    source.SetColor("_GreenColor", Color.blue);
+                    source.SetFloat("_EffectTime", .35f);
+                    source.SetFloat("_EffectActive", 1);
+                    yield return WaitFor(() => renderer.QuestSubmittedCount == 2 &&
+                        redEye.b > .1f && greenEye.b > .1f);
+                    Assert.AreEqual(lod ? 2 : 0, renderer.QuestProxyCount);
+                    Assert.Less(overlayPixel.maxColorComponent, .1f);
+                    Assert.Less(centerPixel.maxColorComponent, .1f);
+                    Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                    source.shader = normal;
+                    scene.transform.localPosition = Vector3.zero;
+                    yield return WaitFor(() => renderer.QuestSubmittedCount == 2 &&
+                        redEye.r > .6f && greenEye.g > .6f);
+                }
 
                 IEnumerator Hidden()
                 {

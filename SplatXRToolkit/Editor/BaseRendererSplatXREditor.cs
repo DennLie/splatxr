@@ -207,7 +207,7 @@ namespace SplatXR
             var renderer = (BaseRendererSplatXR)target;
             if (!Application.isPlaying || serializedObject.isEditingMultipleObjects)
             {
-                EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and a supported SplatXR shader (standard, Radial Reveal, Disintegrate or Grow). Editing uses the legacy renderer. Require Buffered hides splats on unsupported configurations during playback.", MessageType.Info);
+                EditorGUILayout.HelpBox("Experimental GPU rendering requires a main camera and a supported SplatXR shader (standard, Radial Reveal, Disintegrate, Digital Rain or Grow). Editing uses the legacy renderer. Require Buffered hides splats on unsupported configurations during playback.", MessageType.Info);
             }
             else if (renderer.QuestInitializing)
             {
