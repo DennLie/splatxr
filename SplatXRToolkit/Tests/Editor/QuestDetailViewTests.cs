@@ -194,6 +194,72 @@ namespace SplatXR.Tests
                 Matrix4x4.TRS(new Vector3(x, 0, 0), Quaternion.Euler(0, degrees, 0), Vector3.one).inverse;
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void PicksLargestAvailableListForTheSameCaptureAndRestoresIt(bool reversed)
+        {
+            var low = View(new[] { 1, 4 });
+            var mid = View(new[] { 1, 4, 8 });
+            var high = View(new[] { 1, 4, 8, 21 });
+            var views = new QuestDetailViews(Id, Source, reversed ? new[] { mid, high, low } : new[] { high, low, mid });
+            QuestDetailView Choose(int limit, QuestDetailView shown, out bool valid) =>
+                QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero, Clip(-.032f), Clip(.032f),
+                    true, .1f, 1000f, limit, shown, out valid);
+
+            Assert.AreSame(high, Choose(4, null, out _));
+            Assert.AreSame(mid, Choose(3, high, out bool fits));
+            Assert.IsFalse(fits);
+            Assert.AreSame(low, Choose(2, mid, out fits));
+            Assert.IsFalse(fits);
+            Assert.IsNull(Choose(1, low, out fits));
+            Assert.IsFalse(fits);
+            Assert.AreSame(high, Choose(5, low, out fits));
+            Assert.IsTrue(fits);
+            Assert.IsNull(Choose(0, high, out _));
+            Assert.IsNull(Choose(Source, low, out _));
+        }
+
+        [Test]
+        public void LargerListCannotStealPreferenceAcrossDifferentLensesOrPositions()
+        {
+            var low = View(new[] { 1, 4 });
+            var shifted = View(new[] { 1, 4, 8, 21 }, .001f);
+            var narrow = View(new[] { 1, 4, 8, 21, 60 }, fov: 80f);
+            var broad = View(new[] { 1, 4, 8, 21, 61 }, radius: .18f);
+            var high = View(new[] { 1, 4, 8 });
+            var views = new QuestDetailViews(Id, Source, new[] { shifted, broad, low, narrow, high });
+            var choice = QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero, Clip(-.032f),
+                Clip(.032f), true, .1f, 1000f, 11, low, out bool valid);
+            Assert.IsTrue(valid);
+            Assert.AreSame(high, choice);
+        }
+
+        [Test]
+        public void ANewLevelInheritsThePosePreferenceButDoesNotValidateTheOldList()
+        {
+            var a = View(new[] { 0, 1, 3 }, 0, .11f);
+            var small = View(new[] { 0, 1 }, 0, .11f);
+            var b = View(new[] { 1, 2 }, .2f, .11f);
+            var views = new QuestDetailViews(Id, Source, new[] { b, a, small });
+            QuestDetailView Choose(float x, out bool valid) =>
+                QuestDetailMatch.Find(views, Matrix4x4.identity, x * Vector3.right,
+                    Clip(x - .032f), Clip(x + .032f), true, .1f, 1000f, 2, a, out valid);
+            Assert.AreSame(small, Choose(.101f, out bool fits));
+            Assert.IsFalse(fits);
+            Assert.AreSame(b, Choose(.105f, out fits));
+            Assert.IsFalse(fits);
+        }
+
+        [Test]
+        public void EqualSizedListsKeepTheChosenVariant()
+        {
+            var a = View(new[] { 0, 4 });
+            var b = View(new[] { 1, 4 });
+            var views = new QuestDetailViews(Id, Source, new[] { a, b });
+            Assert.AreSame(b, QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero, Clip(-.032f),
+                Clip(.032f), true, .1f, 1000f, 4, b));
+        }
+
         [Test]
         public void UsesBothFrustaAndRejectsChangedProjectionAndClipRange()
         {

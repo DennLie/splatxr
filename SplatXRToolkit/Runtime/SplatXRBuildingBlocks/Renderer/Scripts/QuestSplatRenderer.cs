@@ -705,6 +705,7 @@ namespace SplatXR
                     view.Lod.Left = new QuestLodEye(view.Left, lp, hint);
                 }
             }
+            int applicationCap = splatBudget;
             if (LodActive)
             {
                 view.Lod.HalfSize = new Vector2(width * 0.5f, height * 0.5f);
@@ -751,10 +752,14 @@ namespace SplatXR
             // live view, use a complete proxy level for this scan. The
             // small, prepacked array belongs to the main thread after the
             // first detail publication. The live worker uses separate storage.
-            bool CanDrawCoarse() => !pair && !crop && !camera.orthographic && baseShader &&
+            bool canPauseEffect = shaderEffect == Effect.Pulse || shaderEffect == Effect.Disintegrate;
+            bool CanDrawCoarse() => !pair && !crop && !camera.orthographic && (baseShader || canPauseEffect) &&
                 denseProxies && trimEdges && backdropStart <= 0f && pixelBudget <= 0f &&
                 source.GetFloat(TransparencyId) == 1f && coarseOrder != null &&
-                (splatBudget <= 0 || coarseOrder.Count <= splatBudget);
+                // The temporary order is excluded from feedback. Respect the
+                // application limit even if the current adaptive target could
+                // no longer cover the whole scene at the coarsest level.
+                (applicationCap <= 0 || coarseOrder.Count <= applicationCap);
             void UseCoverage()
             {
                 if (!CanDrawCoarse())
@@ -764,7 +769,10 @@ namespace SplatXR
                 }
                 double begin = Time.realtimeSinceStartupAsDouble;
                 int count = coarseOrder.Sort(view.Matrix, view.Eye);
-                SetOrder(view, count, (float)((Time.realtimeSinceStartupAsDouble - begin) * 1000),
+                var coverage = view;
+                coverage.Lod.SplatBudget = applicationCap;
+                coverage.Motion = default;
+                SetOrder(coverage, count, (float)((Time.realtimeSinceStartupAsDouble - begin) * 1000),
                     begin, coarseOrder.Order);
             }
 
@@ -797,7 +805,13 @@ namespace SplatXR
             if (TemporaryCoverage && !CanDrawCoarse()) ClearOrder();
             if (requireLive && HasOrder && !TemporaryCoverage && !liveView.CanCover(view, transitionRadius))
                 UseCoverage();
-            if (displayedDetail != null && !displayedValid) ReturnToLive();
+            // A GPU timing adjustment is a target for the next order. The
+            // explicit application cap and the current camera checks are hard.
+            // Keep the published buffer while the worker sorts a cheaper list
+            // for the same pose. Feedback pauses until that order is drawn.
+            bool changingLevel = displayedDetail != null && !displayedValid &&
+                displayedDetail.Ids.Length <= applicationCap && displayedDetail.SameCapture(view.Detail);
+            if (displayedDetail != null && !displayedValid && !changingLevel) ReturnToLive();
 
             if (pending != null && pending.IsCompleted)
             {
@@ -805,14 +819,20 @@ namespace SplatXR
                 pending = null;
                 if (lastView.Detail != null && lastView.Detail != view.Detail)
                 {
-                    // In overlapping regions the best view can change on each
-                    // frame. Publish a still-valid result, then sort the new
-                    // winner. Otherwise force a live order before retrying.
+                    // Evaluate the next pose relative to the list we publish.
+                    // Reusing the previous preference here can start a loop
+                    // between overlapping views even when the head has stopped.
                     bool valid = false;
+                    QuestDetailView next = null;
                     if (view.Detail != null)
-                        QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
+                        next = QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
                             view.Stereo, view.Lod.Near, view.Lod.Far, splatBudget, lastView.Detail, out valid);
-                    if (valid) SetOrder(lastView, count, workerMs, startedAt);
+                    if (valid)
+                    {
+                        SetOrder(lastView, count, workerMs, startedAt);
+                        view.Detail = next;
+                    }
+                    else if (changingLevel || displayedValid) hasView = false;
                     else ReturnToLive();
                 }
                 else if (requireLive && !lastView.CanFinishTransition(view))
@@ -883,7 +903,10 @@ namespace SplatXR
                 // Keep the last complete order. Time and color remain live. If the
                 // rain path changes every frame, draw the path covered by that order
                 // until the worker publishes the next one, without starving updates.
-                if (motion.Kind == Effect.Disintegrate && motion.Kind != orderMotion.Kind)
+                // A complete static order can bridge a change to pulse or
+                // disintegration. Apply the effect only to its live order.
+                if ((TemporaryCoverage && canPauseEffect) ||
+                    (motion.Kind == Effect.Disintegrate && motion.Kind != orderMotion.Kind))
                 {
                     material.SetFloat(EffectActiveId, 0f);
                     material.SetFloat(EffectTimeId, 0f);

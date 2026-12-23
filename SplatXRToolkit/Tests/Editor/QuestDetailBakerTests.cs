@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using NUnit.Framework;
 using UnityEngine;
@@ -123,6 +125,200 @@ namespace SplatXR.Tests
             Assert.AreEqual(result.ProxyCount, QuestAnchorBlocks.Validate(N, result.SpatialIds));
             Assert.LessOrEqual(result.Count, 720);
             Assert.LessOrEqual(result.EstimatedDiskPixels, result.EffectiveDiskBudget + .001);
+        }
+
+        [Test]
+        public void LowerLevelsReuseTheParentAndStayWithinBothLimits()
+        {
+            var plan = Inputs();
+            var high = QuestDetailViewBaker.Export(package, new[] { plan }, false)[0];
+            float previous = 0f;
+            int[] lower = { 500, 300 };
+            var results = QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                (step, t) =>
+                {
+                    Assert.That(t, Is.InRange(previous, 1f));
+                    previous = t;
+                    // Configuration belongs to the calling thread.
+                    lower[1] = -1;
+                }, lowerBudgets: lower);
+            Assert.AreEqual(720, plan.Settings.Budget);
+            Assert.AreEqual(3, results.Length);
+            CollectionAssert.AreEqual(high.SpatialIds, results[0].SpatialIds);
+            using var stream = File.OpenRead(output);
+            var file = QuestDetailViews.Read(stream, id, N);
+            Assert.AreEqual(3, file.Items.Length);
+            for (int i = 0; i < file.Items.Length; ++i)
+            {
+                var item = results[i];
+                CollectionAssert.AreEqual(item.SpatialIds, file.Items[i].Ids);
+                Assert.IsTrue(file.Items[0].SameCapture(file.Items[i]));
+                Assert.AreEqual(new[] { 720, 500, 300 }[i], item.RequestedBudget);
+                Assert.LessOrEqual(item.Count, item.RequestedBudget);
+                Assert.Greater(item.Count, 0);
+                Assert.GreaterOrEqual(item.OriginalCount, item.InsertedOriginals);
+                Assert.AreEqual(item.ProxyCount, QuestAnchorBlocks.Validate(N, item.SpatialIds));
+                if (i == 0) continue;
+                var parent = results[i - 1];
+                Assert.AreEqual(parent.Count, item.ParentCount);
+                Assert.IsFalse(item.AutoBudgetApplied);
+                Assert.AreEqual(parent.EstimatedDiskPixels * item.RequestedBudget / parent.Count,
+                    item.EffectiveDiskBudget, .0001);
+                Assert.LessOrEqual(item.EstimatedDiskPixels, item.EffectiveDiskBudget + .001);
+                CollectionAssert.IsSubsetOf(item.SpatialIds, parent.SpatialIds);
+            }
+        }
+
+        [Test]
+        public void LowerLimitsPreserveViewGroupingAndCancellationIsAtomic()
+        {
+            var plans = new[] { Inputs(), Inputs(.12f, 4) };
+            var limits = new[] { 450 };
+            var results = QuestDetailViewBaker.Export(package, plans, false, lowerBudgets: limits);
+            Assert.AreEqual(4, results.Length);
+            byte[] before = File.ReadAllBytes(output);
+            using (var stream = new MemoryStream(before))
+            {
+                var file = QuestDetailViews.Read(stream, id, N);
+                Assert.IsTrue(file.Items[0].SameCapture(file.Items[1]));
+                Assert.IsTrue(file.Items[2].SameCapture(file.Items[3]));
+                Assert.IsFalse(file.Items[0].SameCapture(file.Items[2]));
+            }
+            using var stop = new CancellationTokenSource();
+            Assert.Catch<OperationCanceledException>(() =>
+                QuestDetailViewBaker.Export(package, plans, true,
+                    (message, value) => { if (message.Contains("450 splats")) stop.Cancel(); }, stop.Token, limits));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(output));
+            Assert.AreEqual(2, Directory.GetFiles(folder).Length);
+        }
+
+        private static byte[] TwoContributors(bool includeDimEdge = false)
+        {
+            byte[] data = new byte[(includeDimEdge ? 6 : 5) * 32];
+            void Set(int i, float x, float r, float light, float alpha)
+            {
+                var record = data.AsSpan(i * 32, 32);
+                var center = MemoryMarshal.Cast<byte, float>(record);
+                var bits = MemoryMarshal.Cast<byte, ushort>(record);
+                center[0] = x;
+                center[2] = 3;
+                bits[6] = bits[7] = bits[8] = Mathf.FloatToHalf(light);
+                bits[9] = Mathf.FloatToHalf(alpha);
+                bits[10] = bits[12] = Mathf.FloatToHalf(r);
+                bits[14] = Mathf.FloatToHalf(-.001f);
+            }
+            int index = 0;
+            if (includeDimEdge) Set(index++, 1.5f, .6f, .03f, .01f);
+            Set(index++, 1, .015f, .1f, .01f);
+            Set(index++, 0, .5f, 1, .99f);
+            for (int i = index; i < index + 3; ++i) Set(i, 0, .4f, .4f, .7f);
+            return data;
+        }
+
+        [Test]
+        public void AutomaticAreaLimitCanKeepTheOnlyAffordableChild()
+        {
+            var order = new[] { 0, 1, 2 };
+            var settings = new QuestAnchorFit.Settings { Width = 128, Height = 128, Budget = 2 };
+            var result = QuestAnchorFit.BuildLevels(TwoContributors(true), 3, order, order, settings, new[] { 1 });
+            Assert.IsTrue(result[0].AutoBudgetApplied);
+            CollectionAssert.AreEqual(new[] { 1, 2 }, result[0].SpatialIds);
+            CollectionAssert.AreEqual(new[] { 1 }, result[1].SpatialIds);
+            Assert.LessOrEqual(result[1].EstimatedDiskPixels, result[1].EffectiveDiskBudget);
+        }
+
+        [Test]
+        public void SkippedLevelsUseNoAdditionalScratchButStillRequireDecreasingLimits()
+        {
+            var data = TwoContributors();
+            var order = new[] { 0, 1 };
+            var settings = new QuestAnchorFit.Settings
+            {
+                Width = 128, Height = 128, Budget = 280000, MaxScratchMiB = 2, AutoDiskBudget = false
+            };
+            var result = QuestAnchorFit.BuildLevels(data, 2, order, order, settings, new[] { 180000, 120000 });
+            Assert.AreEqual(1, result.Length);
+            Assert.AreEqual(QuestAnchorFit.EstimateScratchBytes(2, 2, 2, settings), result[0].EstimatedScratchBytes);
+            Assert.Throws<ArgumentException>(() =>
+                QuestAnchorFit.BuildLevels(data, 2, order, order, settings, new[] { 180000, 190000 }));
+        }
+
+        [TestCase(true, true)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(false, false)]
+        public void SmallLevelHonorsCountOnlyOrKeepsTheAffordableCandidate(bool countOnly, bool protect)
+        {
+            // The broad opaque record wins every score penalty but cannot fit
+            // half the parent area. The faint one to the right does fit.
+            var data = TwoContributors();
+            var order = new[] { 0, 1 };
+            var settings = new QuestAnchorFit.Settings
+            {
+                Width = 128, Height = 128, Budget = 2, MaxDiskPixels = countOnly ? 0 : 72000000,
+                AutoDiskBudget = false, ProtectCoverage = protect
+            };
+            var pair = QuestAnchorFit.BuildLevels(data, 2, order, order, settings, new[] { 1 });
+            Assert.AreEqual(2, pair.Length);
+            CollectionAssert.AreEqual(order, pair[0].SpatialIds);
+            CollectionAssert.AreEqual(new[] { countOnly ? 1 : 0 }, pair[1].SpatialIds);
+            if (countOnly) Assert.Zero(pair[1].EffectiveDiskBudget);
+            else
+            {
+                Assert.AreEqual(pair[0].EstimatedDiskPixels / 2, pair[1].EffectiveDiskBudget);
+                Assert.LessOrEqual(pair[1].EstimatedDiskPixels, pair[1].EffectiveDiskBudget);
+            }
+        }
+
+        [Test]
+        public void InvalidLevelRequestsDoNotWriteAnOutput()
+        {
+            foreach (int[] limits in new[] {
+                new[] { 0 }, new[] { -1 }, new[] { 720 }, new[] { 500, 500 }, new[] { 400, 500 }
+            })
+                Assert.Throws<ArgumentException>(() =>
+                    QuestDetailViewBaker.Export(package, new[] { Inputs() }, false, lowerBudgets: limits));
+            Assert.Throws<ArgumentException>(() =>
+                QuestDetailViewBaker.Export(package, new[] { Inputs(), Inputs(.1f) }, false,
+                    lowerBudgets: Enumerable.Range(1, 16).Reverse().ToArray()));
+            Assert.IsFalse(File.Exists(output));
+        }
+
+        [TestCase(4)]
+        [TestCase(16)]
+        [TestCase(64)]
+        public void CulledSiblingsDoNotTrapLargeProxiesAtTheImageEdge(int stride)
+        {
+            // One cell with four siblings. Equal distances keep all ties in
+            // spatial order. Some children have no surviving nominal parent.
+            int n = 4 * stride;
+            int first = n + (stride == 4 ? 0 : stride == 16 ? 16 : 80);
+            var data = new byte[32 * (n + n / 4 + (n + 15) / 16 + (n + 63) / 64)];
+            var values = MemoryMarshal.Cast<byte, float>(data.AsSpan());
+            var bits = MemoryMarshal.Cast<byte, ushort>(data.AsSpan());
+            for (int i = 0; i < data.Length / 32; ++i)
+            {
+                values[8 * i + 2] = 3;
+                bits[16 * i + 6] = (ushort)(i < n ? 0x3c00 : 0x3800);
+                bits[16 * i + 7] = bits[16 * i + 8] = bits[16 * i + 9] = 0x3800;
+                bits[16 * i + 10] = bits[16 * i + 12] = 0x3000;
+                bits[16 * i + 14] = 0xb000;
+            }
+            var options = new QuestAnchorFit.Settings
+            {
+                Width = 64, Height = 64, Budget = n, AutoDiskBudget = false, ProtectCoverage = false
+            };
+            for (int mask = 1; mask <= 15; ++mask)
+            {
+                int[] parents = Enumerable.Range(first, 4).Where((p, i) => (mask & (1 << i)) != 0).ToArray();
+                int[] visible = Enumerable.Range(0, n).Where(j => j % 3 != 0).ToArray();
+                var result = QuestAnchorFit.Build(data, n, parents, visible, options);
+                CollectionAssert.AreEqual(visible, result.SpatialIds);
+                Assert.AreEqual(1, result.ExpandedBlocks);
+                Assert.AreEqual(parents.Length, result.ExpandedGroups);
+                var sparse = QuestAnchorFit.Build(data, n, parents, new[] { 0 }, options);
+                CollectionAssert.AreEqual(parents, sparse.SpatialIds);
+            }
         }
 
         [Test]

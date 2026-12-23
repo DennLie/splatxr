@@ -131,10 +131,22 @@ namespace SplatXR
                     preferredValid = true;
                     score -= .08f;
                 }
+                else if (preferred != null && preferred.Ids.Length > budget && view.SameCapture(preferred))
+                {
+                    // Changing quality preserves pose hysteresis, while the
+                    // old list itself stays invalid at the smaller budget.
+                    score -= .08f;
+                }
                 if (score >= best) continue;
                 best = score;
                 result = view;
             }
+            // The score and hysteresis select a pose. Within it a previous
+            // low-cost list must not block recovery when the limit rises.
+            if (result != null)
+                foreach (var level in views.Items)
+                    if (level.Ids.Length > result.Ids.Length && level.Ids.Length <= budget &&
+                        result.SameCapture(level)) result = level;
             return result;
         }
     }

@@ -150,6 +150,174 @@ namespace SplatXR.Tests
             scene.SetActive(true);
         }
 
+        private QuestSplatRenderer RendererWithLevels(int n, int high, int low)
+        {
+            var point = new QuestSplatData(new Vector3(0, 0, 2), Vector3.right, 1f,
+                new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+            var points = new QuestSplatData[n];
+            var ids = new int[n];
+            var proxies = new QuestSplatData[QuestScenePackage.RecordCount(n) - n];
+            for (int i = 0; i < n; ++i) { points[i] = point; ids[i] = i; }
+            for (int i = 0; i < proxies.Length; ++i) proxies[i] = point;
+            var tree = new QuestLodTree(ids, new[] { new QuestLodCell(0, n, 0) }, proxies);
+            using var bytes = new MemoryStream();
+            QuestScenePackage.Write(bytes, points, tree, new[] { 1f, 1f, 1f });
+            bytes.Position = 0;
+            var data = QuestScenePackage.Read(bytes);
+            QuestDetailView Level(int size)
+            {
+                var slots = new int[size];
+                System.Array.Copy(ids, slots, size);
+                return new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129, .064f, .01f,
+                    1500, .12f, 5, size * 100, n, slots);
+            }
+            var detail = new QuestDetailViews(data.ContentId, n, new[] { Level(high), Level(low) });
+            return new QuestSplatRenderer(material, n, true, null, prepared: data, detailViews: detail)
+                { AllowDetailViews = true };
+        }
+
+        [UnityTest]
+        public IEnumerator MovingBackBeforePublicationDoesNotDiscardTheVisibleView()
+        {
+            AddViews(red, red, true);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Move(float x)
+            {
+                camera.transform.position = x * Vector3.right;
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            Move(.105f);
+            FinishSelection(active);
+            Move(.08f);
+            Assert.IsTrue(active.UsingDetailView);
+            Assert.AreEqual(1000f, active.EstimatedPixels);
+        }
+
+        [UnityTest]
+        public IEnumerator SoftLimitBelowCoarsestLevelStillHasTemporaryCoverage()
+        {
+            // ceil(129 / 64) = 3. The application allows 3, feedback requests 2.
+            using var gpu = RendererWithLevels(129, 3, 2);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            void Frame(QuestDisplayTiming timing = default) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    3, 0, trimEdges: true, denseProxies: true, preciseDistance: true, timing: timing);
+            yield return WaitFor(() =>
+            {
+                Frame();
+                return gpu.UsingDetailView && gpu.SubmittedCount == 3;
+            });
+            yield return WaitFor(() =>
+            {
+                Frame(new QuestDisplayTiming(gpu.BudgetScale == 1f ? 1f / 72 : .011f, 72));
+                return gpu.UsingDetailView && gpu.SubmittedCount == 2;
+            });
+            Assert.AreEqual(2, gpu.AppliedSplatBudget);
+            camera.transform.position = .4f * Vector3.right;
+            Frame(new QuestDisplayTiming(.011f, 72));
+            Assert.IsTrue(gpu.TemporaryCoverage);
+            Assert.AreEqual(3, gpu.SubmittedCount);
+            Assert.IsFalse(gpu.UsingDetailView);
+            gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                2, 0, trimEdges: true, denseProxies: true, preciseDistance: true, submit: false);
+            Assert.LessOrEqual(gpu.SubmittedCount, 2, "an explicit limit must still cap the fallback");
+        }
+
+        [UnityTest]
+        public IEnumerator ActivePulseKeepsCoverageAtDetailExit() =>
+            EffectKeepsCoverage("SplatXR/SplatEffectPulse");
+
+        [UnityTest]
+        public IEnumerator ActiveDisintegrationKeepsCoverageAtDetailExit() =>
+            EffectKeepsCoverage("SplatXR/SplatEffectDisintegrate");
+
+        private IEnumerator EffectKeepsCoverage(string shaderName)
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            material.shader = Shader.Find(shaderName);
+            Assert.IsTrue(QuestSplatRenderer.SupportsShader(material.shader));
+            active.SplatShader = material.shader;
+            material.SetFloat("_EffectActive", 1f);
+            material.SetFloat("_EffectTime", .25f);
+            void UpdateOrder() => active.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true);
+            UpdateOrder();
+            Assert.IsFalse(active.UsingDetailView);
+            Assert.IsTrue(active.TemporaryCoverage);
+            Assert.AreEqual(1, active.SubmittedCount, "missing coverage on effect start");
+            var copy = (Material)typeof(QuestSplatRenderer).GetField("material",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(active);
+            Assert.Zero(copy.GetFloat("_EffectActive"));
+            Assert.AreEqual(1f, material.GetFloat("_EffectActive"));
+            FinishSelection(active);
+            UpdateOrder();
+            Assert.IsFalse(active.TemporaryCoverage);
+            Assert.Greater(active.SubmittedCount, 0);
+            Assert.AreEqual(1f, material.GetFloat("_EffectActive"));
+            Assert.AreEqual(.25f, material.GetFloat("_EffectTime"));
+            Assert.AreEqual(1f, copy.GetFloat("_EffectActive"));
+        }
+
+        [UnityTest]
+        public IEnumerator AdaptiveReductionKeepsTheLastValidListUntilItsSiblingIsReady()
+        {
+            using var gpu = RendererWithLevels(16, 12, 8);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            void Frame(int cap, QuestDisplayTiming feedback = default) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    cap, 0, trimEdges: true, denseProxies: true, preciseDistance: true, timing: feedback);
+            yield return WaitFor(() =>
+            {
+                Frame(12);
+                return gpu.UsingDetailView && gpu.SubmittedCount == 12;
+            });
+            for (int i = 0; i < 8 && gpu.BudgetScale == 1f; ++i)
+            {
+                yield return null;
+                Frame(12, new QuestDisplayTiming(1f / 72, 72));
+                Assert.IsTrue(gpu.UsingDetailView, "a lower prepared level fits the soft cap");
+                Assert.IsFalse(gpu.TemporaryCoverage);
+                Assert.IsTrue(gpu.SubmittedCount == 12 || gpu.SubmittedCount == 8);
+            }
+            Assert.Less(gpu.BudgetScale, 1);
+            yield return WaitFor(() =>
+            {
+                Frame(12, new QuestDisplayTiming(.011f, 72));
+                Assert.IsTrue(gpu.UsingDetailView);
+                return gpu.SubmittedCount == 8;
+            });
+            Assert.Less(gpu.AppliedSplatBudget, 12);
+            yield return WaitFor(() =>
+            {
+                Frame(12);
+                Assert.IsTrue(gpu.UsingDetailView);
+                return gpu.SubmittedCount == 12;
+            });
+            Frame(8);
+            Assert.LessOrEqual(gpu.SubmittedCount, 8, "explicit application cap is hard");
+            yield return WaitFor(() =>
+            {
+                Frame(8);
+                return gpu.UsingDetailView && gpu.SubmittedCount == 8;
+            });
+            Frame(12);
+            FinishSelection(gpu);
+            Frame(8);
+            Assert.IsTrue(gpu.UsingDetailView, "a rejected upgrade must not clear the displayed level");
+            Assert.AreEqual(8, gpu.SubmittedCount);
+            camera.transform.position = .25f * Vector3.right;
+            Frame(8);
+            Assert.IsFalse(gpu.UsingDetailView);
+        }
+
         [UnityTest]
         public IEnumerator PreparedSelectionReturnsToLiveLodForMotionCapsAndCropping()
         {
@@ -296,6 +464,15 @@ namespace SplatXR.Tests
             FinishSelection(active);
             Move(.101f);
             Assert.AreEqual(2000f, active.EstimatedPixels, "valid completed view was discarded");
+            var field = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            for (int i = 0; i < 4; ++i)
+            {
+                if (field.GetValue(active) != null) FinishSelection(active);
+                Move(.101f);
+                Assert.AreEqual(2000f, active.EstimatedPixels, "a stationary head must not alternate poses");
+            }
+            Assert.IsNull(field.GetValue(active), "no more sorting at rest");
             Assert.AreEqual(1, active.SubmittedCount);
             Assert.IsTrue(active.UsingDetailView);
         }

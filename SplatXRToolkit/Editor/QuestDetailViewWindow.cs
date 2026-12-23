@@ -14,6 +14,7 @@ namespace SplatXR
     {
         [SerializeField] private string input;
         [SerializeField] private List<Pose> poses = new List<Pose> { default };
+        [SerializeField] private List<int> lowerBudgets = new List<int>();
         [SerializeField] private int budget = 280000, pool = 400000, width = 1056, height = 1056;
         [SerializeField] private float fov = 120f, eyeDistance = .064f, near = .02f, far = 1500f;
         [SerializeField] private float radius = .12f, degrees = 5f, padding = .1f;
@@ -70,12 +71,30 @@ namespace SplatXR
                         poses[i] = p;
                     }
                 }
-                using (new EditorGUI.DisabledScope(poses.Count >= 32))
+                using (new EditorGUI.DisabledScope((poses.Count + 1) * (1 + lowerBudgets.Count) > 32))
                     if (GUILayout.Button("Add view")) poses.Add(poses[poses.Count - 1]);
 
                 EditorGUILayout.Space();
                 EditorGUILayout.LabelField("Selection shared by both eyes", EditorStyles.boldLabel);
                 budget = EditorGUILayout.IntField("Splat limit", budget);
+                int previous = budget;
+                for (int i = 0; i < lowerBudgets.Count; ++i)
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    lowerBudgets[i] = EditorGUILayout.IntField("Lower limit " + (i + 1), lowerBudgets[i]);
+                    if (GUILayout.Button("Remove", GUILayout.Width(74)))
+                    {
+                        lowerBudgets.RemoveAt(i);
+                        GUIUtility.ExitGUI();
+                    }
+                    EditorGUILayout.EndHorizontal();
+                    previous = lowerBudgets[i];
+                }
+                using (new EditorGUI.DisabledScope(previous < 2 || poses.Count * (2 + lowerBudgets.Count) > 32))
+                    if (GUILayout.Button("Add lower limit"))
+                        lowerBudgets.Add(Mathf.Max(1, (int)((long)previous * 3 / 4)));
+                if (lowerBudgets.Count != 0)
+                    EditorGUILayout.HelpBox("Use decreasing limits for each pose. Every lower list keeps a subset of its parent and scales its estimated fill with the count. The renderer picks the largest list that fits the current splat limit. Check coverage at the lowest level.", MessageType.Info);
                 pool = EditorGUILayout.IntField("Candidate limit", pool);
                 diskMegapixels = EditorGUILayout.FloatField(new GUIContent("Stereo fill (MP)", "Estimated disk hits in both eyes. Zero estimates a target from the scene. The count limit still applies."), diskMegapixels);
                 width = EditorGUILayout.IntField("Width per eye", width);
@@ -122,6 +141,16 @@ namespace SplatXR
             {
                 if (string.IsNullOrEmpty(input) || !input.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase) || !File.Exists(input))
                     throw new ArgumentException("Choose a local .sxrq file.");
+                var limits = lowerBudgets.ToArray();
+                if (poses.Count * (1 + limits.Length) > 32)
+                    throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
+                int previous = budget;
+                foreach (int limit in limits)
+                {
+                    if (limit < 1 || limit >= previous)
+                        throw new ArgumentException("Use positive limits in descending order.");
+                    previous = limit;
+                }
                 string scene = Path.GetFullPath(input);
                 string dest = Path.ChangeExtension(scene, ".sxrv");
                 bool replace = File.Exists(dest);
@@ -137,7 +166,7 @@ namespace SplatXR
                 cancellation = new CancellationTokenSource();
                 var token = cancellation.Token;
                 pending = Task.Run(() => QuestDetailViewBaker.Export(scene, plans, replace,
-                    (text, value) => { phase = text; progress = value; }, token), token);
+                    (text, value) => { phase = text; progress = value; }, token, limits), token);
             }
             catch (Exception e)
             {
@@ -156,7 +185,7 @@ namespace SplatXR
                 var results = pending.GetAwaiter().GetResult();
                 var text = new StringBuilder("Saved ").AppendLine(Path.ChangeExtension(input, ".sxrv"));
                 foreach (var r in results)
-                    text.AppendLine($"{r.Count:N0} splats, {r.OriginalCount:N0} originals, {r.ProxyCount:N0} proxies. Estimated fill {r.EstimatedDiskPixels * .000001:F1} MP across both eyes.");
+                    text.AppendLine($"Limit {r.RequestedBudget:N0} · {r.Count:N0} splats, {r.OriginalCount:N0} originals, {r.ProxyCount:N0} proxies. Estimated fill {r.EstimatedDiskPixels * .000001:F1} MP across both eyes.");
                 text.Append("Enable Use Prepared Detail Views before loading the scene. Use SplatShader, a positive splat limit, Trim Edges, Dense Proxies and Precise Room Sort. Set the pixel budget and backdrop start to zero.");
                 status = text.ToString();
                 type = MessageType.Info;

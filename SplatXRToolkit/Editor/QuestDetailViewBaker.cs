@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using UnityEngine;
@@ -79,6 +80,21 @@ namespace SplatXR
         internal static QuestDetailView Build(QuestScenePackage scene, Plan plan, out QuestAnchorFit.Result result,
             Action<string, float> progress = null, CancellationToken token = default)
         {
+            result = Prepare(scene, plan, Array.Empty<int>(), progress, token)[0];
+            return MakeView(plan, scene.OriginalCount, result);
+        }
+
+        private static QuestDetailView MakeView(Plan plan, int originals, QuestAnchorFit.Result result)
+        {
+            var options = plan.Settings;
+            return new QuestDetailView(plan.Camera.Position, plan.Rotation, options.Head.VerticalFovDegrees,
+                options.Width, options.Height, options.IPD, options.Near, options.Far, plan.Radius, plan.Degrees,
+                (float)result.EstimatedQuadPixels, originals, result.SpatialIds);
+        }
+
+        private static QuestAnchorFit.Result[] Prepare(QuestScenePackage scene, Plan plan, int[] lowerBudgets,
+            Action<string, float> progress, CancellationToken token)
+        {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
             if (plan == null) throw new ArgumentNullException(nameof(plan));
             token.ThrowIfCancellationRequested();
@@ -103,21 +119,21 @@ namespace SplatXR
             progress?.Invoke("Selecting all visible originals", .04f);
             int full = Select();
             if (full < 1) throw new InvalidOperationException("No visible originals in the prepared view.");
-            result = QuestAnchorFit.Build(MemoryMarshal.AsBytes(scene.Records.AsSpan()), scene.OriginalCount,
-                pool, picker.Order.AsSpan(0, full), options,
+            return QuestAnchorFit.BuildLevels(MemoryMarshal.AsBytes(scene.Records.AsSpan()), scene.OriginalCount,
+                pool, picker.Order.AsSpan(0, full), options, lowerBudgets,
                 (step, t) => progress?.Invoke(step, .1f + .9f * t), token);
-            return new QuestDetailView(plan.Camera.Position, plan.Rotation, options.Head.VerticalFovDegrees,
-                options.Width, options.Height, options.IPD, options.Near, options.Far, plan.Radius, plan.Degrees,
-                (float)result.EstimatedQuadPixels, scene.OriginalCount, result.SpatialIds);
         }
 
         internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
-            Action<string, float> progress = null, CancellationToken token = default)
+            Action<string, float> progress = null, CancellationToken token = default, int[] lowerBudgets = null)
         {
             if (string.IsNullOrEmpty(file) || !file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Select a prepared .sxrq scene.", nameof(file));
             if (plans == null || plans.Length < 1 || plans.Length > 32)
                 throw new ArgumentException("Choose 1 to 32 views.", nameof(plans));
+            if (lowerBudgets != null && lowerBudgets.Length >= 32 / plans.Length)
+                throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
+            var limits = lowerBudgets == null ? Array.Empty<int>() : (int[])lowerBudgets.Clone();
             string source = Path.GetFullPath(file);
             string output = Path.ChangeExtension(source, ".sxrv");
             if (File.Exists(output) && (!replace ||
@@ -127,21 +143,26 @@ namespace SplatXR
             progress?.Invoke("Reading the prepared scene", 0);
             using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
             var scene = QuestScenePackage.Read(input, token);
-            var items = new QuestDetailView[plans.Length];
-            var results = new QuestAnchorFit.Result[plans.Length];
+            var items = new List<QuestDetailView>();
+            var results = new List<QuestAnchorFit.Result>();
             int total = 0;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < plans.Length; ++i)
             {
                 token.ThrowIfCancellationRequested();
                 int index = i;
-                items[i] = Build(scene, plans[i], out results[i],
-                    (phase, t) => progress?.Invoke($"View {index + 1} of {items.Length} · {phase}",
-                        .04f + .91f * (index + t) / items.Length), token);
-                total += items[i].Ids.Length;
-                if (total > QuestDetailViews.MaxIds)
-                    throw new InvalidOperationException("The selected views exceed 4,194,304 IDs. Reduce the budget or number of views.");
+                var levels = Prepare(scene, plans[i], limits,
+                    (phase, t) => progress?.Invoke($"View {index + 1} of {plans.Length} · {phase}",
+                        .04f + .91f * (index + t) / plans.Length), token);
+                foreach (var level in levels)
+                {
+                    total += level.Count;
+                    if (total > QuestDetailViews.MaxIds)
+                        throw new InvalidOperationException("The selected views exceed 4,194,304 IDs. Reduce the budget or number of views.");
+                    items.Add(MakeView(plans[i], scene.OriginalCount, level));
+                    results.Add(level);
+                }
             }
-            var detail = new QuestDetailViews(scene.ContentId, scene.OriginalCount, items);
+            var detail = new QuestDetailViews(scene.ContentId, scene.OriginalCount, items.ToArray());
             progress?.Invoke("Verifying the detail file", .96f);
             token.ThrowIfCancellationRequested();
             string temp = output + "." + Guid.NewGuid().ToString("N") + ".part";
@@ -155,7 +176,7 @@ namespace SplatXR
                     stream.Flush();
                     stream.Position = 0;
                     var check = QuestDetailViews.Read(stream, scene.ContentId, scene.OriginalCount, token);
-                    for (int i = 0; i < items.Length; ++i)
+                    for (int i = 0; i < items.Count; ++i)
                         if (!items[i].Ids.AsSpan().SequenceEqual(check.Items[i].Ids))
                             throw new InvalidDataException("Detail verification failed.");
                 }
@@ -168,7 +189,7 @@ namespace SplatXR
             {
                 if (created) File.Delete(temp);
             }
-            return results;
+            return results.ToArray();
         }
     }
 }

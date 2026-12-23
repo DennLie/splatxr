@@ -9,7 +9,7 @@ namespace SplatXR
 {
     internal static class QuestAnchorFit
     {
-        public const string ProfileId = "spatial-blocks-v2";
+        public const string ProfileId = "spatial-blocks-v3";
         const int MaxRecords = 3 * 4194304;
         const int Step = 2;
         const double Expansion = 1.95;
@@ -66,6 +66,7 @@ namespace SplatXR
             // Global packed-record IDs in ascending source-group start order. Sort for rendering.
             public int[] SpatialIds;
             public int Count => SpatialIds.Length;
+            public int RequestedBudget, ParentCount;
             public int OriginalCount, ProxyCount, CenterOriginals, CenterCount;
             public int ExpandedGroups, ExpandedBlocks, InsertedOriginals, BaseCount, FullCount;
             public int CoverageCandidates;
@@ -103,7 +104,7 @@ namespace SplatXR
 
         struct Priority : IComparable<Priority>
         {
-            public int Index, Children;
+            public int Index, Delta;
             public double Value;
             public int CompareTo(Priority other)
             {
@@ -373,11 +374,31 @@ namespace SplatXR
                 }
                 int quad = 0, disk = 0;
                 float visible = 0, peak = 0, mass = 0;
+                // Intersect long rows with the narrow side of the trimmed quad.
+                // Keep the original lattice, hit tests and order of all additions.
+                float sin = MathF.Abs(s);
+                bool clip = x1 - x0 >= 16 && sin >= 1f / 64f && sin <= 2 && MathF.Abs(c) <= 2 &&
+                    MathF.Abs(x) <= 16384 && MathF.Abs(y) <= 16384 &&
+                    2 * trim * small < .75f * (x1 - x0) * grid * sin;
+                double slope = clip ? c / ((double)s * grid) : 0;
+                // Here |px|, |py| <= 24576 and both products are <= 49152.
+                // 1/32 covers float subtraction, products, difference and division
+                // rounding in the m test, in numerator units before dividing by small.
+                double radius = clip ? ((double)trim * small + 1.0 / 32) / (sin * grid) : 0;
                 for (int row = y0; row < y1; ++row)
                 {
                     float py = row * grid + shift - y;
-                    for (int col = x0; col < x1; ++col)
+                    int start = x0, end = x1;
+                    if (clip)
                     {
+                        double middle = ((double)x - shift) / grid + py * slope;
+                        start = Math.Max(start, (int)(middle - radius));
+                        end = Math.Min(end, (int)(middle + radius) + 1);
+                    }
+                    for (int col = start; col < end; ++col)
+                    {
+                        int p = row * width + col;
+                        if (inspect && coverage[p].KeptLight >= .004f) continue;
                         float px = col * grid + shift - x;
                         float l = (px * c + py * s) / big, m = (py * c - px * s) / small;
                         if (MathF.Abs(l) > trim || MathF.Abs(m) > trim) continue;
@@ -385,8 +406,6 @@ namespace SplatXR
                         float rho = l * l + m * m;
                         if (rho > 1) continue;
                         ++disk;
-                        int p = row * width + col;
-                        if (inspect && coverage[p].KeptLight >= .004f) continue;
                         float opacity = alpha * MathF.Min(1, boost * MathF.Exp(-4 * rho));
                         if (inspect)
                         {
@@ -469,6 +488,17 @@ namespace SplatXR
                     MathF.Abs(Clamp(Half[a.B]) - Clamp(Half[b.B]))) / 3f;
         }
 
+        // When culling removed a parent, visible originals in its nominal
+        // range still have positive entries. A missing original is 0 or ~0.
+        static int VisibleOriginal(int slot) => (slot < 0 ? ~slot : slot) - 1;
+
+        static int ParentBlock(int n, int id, out int first, out int parents, out int stride, out int end)
+        {
+            int start = QuestAnchorBlocks.Start(n, id, out _, out stride);
+            first = QuestAnchorBlocks.Range(n, start, stride, out parents, out end);
+            return id - (start - first) / stride;
+        }
+
         // The original coverage map is indexed by global slot. The complement marks
         // a slot claimed by a base group. An entry of ~0 was outside the full union.
         static int RankGroups(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order, in View head,
@@ -480,26 +510,30 @@ namespace SplatXR
                 if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
                 int id = order[i];
                 if (id < n) continue;
-                int first = QuestAnchorBlocks.Start(n, id, out int size, out int stride);
-                if (size <= 1 || first != QuestAnchorBlocks.Range(n, first, stride, out int parents, out _))
-                    continue;
+                int parentId = ParentBlock(n, id, out int first, out int parents, out int stride, out int end);
+                int size = (end - first) / parents;
+                if (size <= 1 || (id != parentId && position[parentId - n] != 0)) continue;
                 // Retire the entire parent set together. At a frustum edge, some
                 // original slots may be outside the supplied full stereo union.
                 // They cannot be introduced and must not veto nearby visible detail.
                 double extraDisk = 0, benefit = 0;
-                int children = 0;
-                bool complete = true;
+                int children = 0, active = 0;
                 for (int k = 0; k < parents; ++k)
                 {
-                    int index = position[id - n + k] - 1;
-                    if (index < 0) { complete = false; break; }
-                    ref readonly Record parent = ref records[id + k];
-                    extraDisk -= coarse[index].Disk;
+                    int index = position[parentId - n + k] - 1;
+                    if (index >= 0)
+                    {
+                        // Only the first surviving sibling can nominate the block.
+                        if (active == 0 && index != i) break;
+                        ++active;
+                        extraDisk -= coarse[index].Disk;
+                    }
+                    ref readonly Record parent = ref records[parentId + k];
                     double visible = 0, detail = 0, peak = 0;
                     int start = first + k * stride;
                     for (int j = start; j < start + size; ++j)
                     {
-                        int at = ~lookup[j] - 1;
+                        int at = VisibleOriginal(lookup[j]);
                         if (at < 0) continue;
                         ++children;
                         ref Sample point = ref fine[at];
@@ -510,9 +544,9 @@ namespace SplatXR
                     }
                     benefit += (.08 * visible + detail + .03 * peak) * CenterWeight(parent.Center, head, 7f);
                 }
-                if (!complete || children <= parents || benefit <= 0) continue;
-                double work = children - parents + .01 * Math.Max(0, extraDisk);
-                ranking[eligible++] = new Priority { Index = i, Children = children, Value = benefit / work };
+                if (active == 0 || children <= active || benefit <= 0) continue;
+                double work = children - active + .01 * Math.Max(0, extraDisk);
+                ranking[eligible++] = new Priority { Index = i, Delta = children - active, Value = benefit / work };
             }
             Array.Sort(ranking, 0, eligible);
             return eligible;
@@ -540,14 +574,17 @@ namespace SplatXR
             var replace = new bool[order.Length];
             for (int i = 0; i < eligible; ++i)
             {
-                int parent = order[ranking[i].Index];
-                int first = QuestAnchorBlocks.Start(n, parent, out _, out int stride);
-                QuestAnchorBlocks.Range(n, first, stride, out int parents, out _);
-                int delta = ranking[i].Children - parents;
+                int parent = ParentBlock(n, order[ranking[i].Index], out _, out int parents, out _, out _);
+                int delta = ranking[i].Delta;
                 if (extra + delta > capacity) continue;
                 extra += delta;
-                for (int k = 0; k < parents; ++k) replace[position[parent - n + k] - 1] = true;
-                result.ExpandedGroups += parents;
+                for (int k = 0; k < parents; ++k)
+                {
+                    int index = position[parent - n + k] - 1;
+                    if (index < 0) continue;
+                    replace[index] = true;
+                    ++result.ExpandedGroups;
+                }
                 ranking[result.ExpandedBlocks++] = ranking[i];
             }
             var pool = new Candidate[order.Length + extra];
@@ -565,12 +602,11 @@ namespace SplatXR
             for (int i = 0; i < result.ExpandedBlocks; ++i)
             {
                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                int first = QuestAnchorBlocks.Start(n, order[ranking[i].Index], out _, out int stride);
+                ParentBlock(n, order[ranking[i].Index], out int first, out _, out int stride, out int end);
                 if (stride != level) continue;
-                QuestAnchorBlocks.Range(n, first, stride, out _, out int end);
                 for (int j = first; j < end; ++j)
                 {
-                    int at = ~lookup[j] - 1;
+                    int at = VisibleOriginal(lookup[j]);
                     if (at < 0) continue;
                     pool[next++] = MakeCandidate(j, n, records[j], fine[at], cfg.Head);
                 }
@@ -680,20 +716,34 @@ namespace SplatXR
                 weakest[length++] = new Priority { Index = i, Value = -pool[i].Value / pool[i].Disk };
             }
             Array.Sort(weakest, 0, length);
-            for (int j = 0; j < length && total > limit; ++j)
+            int removed = 0;
+            while (removed < length && total > limit)
             {
-                int i = weakest[j].Index;
+                int i = weakest[removed++].Index;
                 total -= pool[i].Disk;
                 selected[i] = false;
+            }
+            // An opaque, wide splat can win at every tested penalty yet
+            // exceed the whole area allowance. Keep the highest-value
+            // affordable contributor before declaring the level impossible.
+            if (removed == count)
+            {
+                int best = -1;
+                for (int i = 0; i < pool.Length; ++i)
+                {
+                    if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                    if (pool[i].Disk <= limit && (best < 0 || pool[i].Value > pool[best].Value))
+                        best = i;
+                }
+                if (best >= 0) selected[best] = true;
             }
             return selected;
         }
 
         static void Collect(ReadOnlySpan<Record> records, int n, int[] lookup, Candidate[] pool,
-            bool[] keep, Settings cfg, Result result, CancellationToken token)
+            bool[] keep, int firstNew, Settings cfg, Result result, CancellationToken token)
         {
             Array.Clear(lookup, 0, lookup.Length);
-            int firstNew = result.BaseCount - result.ExpandedGroups;
             for (int i = 0; i < pool.Length; ++i)
             {
                 if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
@@ -740,8 +790,54 @@ namespace SplatXR
             token.ThrowIfCancellationRequested();
         }
 
+        // Keep only the parent list's members so changing the time budget
+        // never replaces a group or reveals a different coarse approximation.
+        static Candidate[] Subset(Candidate[] pool, bool[] selected, int count, ref int insertedStart,
+            CancellationToken cancellation)
+        {
+            var next = new Candidate[count];
+            int at = 0, inherited = 0;
+            for (int i = 0; i < pool.Length; ++i)
+            {
+                if ((i & 8191) == 0) cancellation.ThrowIfCancellationRequested();
+                if (!selected[i]) continue;
+                if (i < insertedStart) ++inherited;
+                next[at++] = pool[i];
+            }
+            if (at != count) throw new InvalidDataException("Selection size changed while preparing a lower level.");
+            insertedStart = inherited;
+            return next;
+        }
+
+        static long AdditionalScratch(Settings cfg, int[] limits, int originals, int baseCount)
+        {
+            int previous = cfg.Budget;
+            int parent = Math.Min(cfg.Budget, Math.Min(originals, baseCount + Extra(cfg.Budget)));
+            long bytes = 0;
+            foreach (int limit in limits)
+            {
+                if (limit < 1 || limit >= previous)
+                    throw new ArgumentException("Additional splat limits must be positive and strictly decreasing.");
+                previous = limit;
+                if (parent <= limit) continue; // even the largest possible list already fits
+                // Each subset copies at most one candidate per previous entry.
+                // Count both trims, coverage, spatial output and managed headers.
+                bytes += 4096L + 33L * parent + 20L * limit;
+                if (cfg.ProtectCoverage)
+                    bytes += 12L * cfg.Width * cfg.Height + 9L * parent + 16L * limit;
+                parent = limit;
+            }
+            return bytes;
+        }
+
         public static Result Build(ReadOnlySpan<byte> packedRecords, int originalCount,
             ReadOnlySpan<int> baseOrder, ReadOnlySpan<int> fullOrder, Settings settings,
+            Action<string, float> progress = null, CancellationToken cancellation = default) =>
+            BuildLevels(packedRecords, originalCount, baseOrder, fullOrder, settings,
+                Array.Empty<int>(), progress, cancellation)[0];
+
+        internal static Result[] BuildLevels(ReadOnlySpan<byte> packedRecords, int originalCount,
+            ReadOnlySpan<int> baseOrder, ReadOnlySpan<int> fullOrder, Settings settings, int[] lowerBudgets,
             Action<string, float> progress = null, CancellationToken cancellation = default)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -750,11 +846,15 @@ namespace SplatXR
                 throw new InvalidDataException("Packed record byte count does not match the number of originals.");
             if (settings == null) throw new ArgumentNullException(nameof(settings));
             Settings cfg = settings.Snapshot();
-            long bytes = EstimateScratchBytes(originalCount, baseOrder.Length, fullOrder.Length, cfg);
+            if (lowerBudgets == null || lowerBudgets.Length >= 32)
+                throw new ArgumentException("Provide at most 31 additional limits.", nameof(lowerBudgets));
+            var limits = (int[])lowerBudgets.Clone();
+            long bytes = EstimateScratchBytes(originalCount, baseOrder.Length, fullOrder.Length, cfg)
+                + AdditionalScratch(cfg, limits, originalCount, baseOrder.Length);
             if (bytes > cfg.MaxScratchMiB * 1048576L)
                 throw new InvalidOperationException("Insufficient scratch memory budget for this anchor.");
             var result = new Result {
-                Profile = ProfileId, EstimatedScratchBytes = bytes,
+                RequestedBudget = cfg.Budget, Profile = ProfileId, EstimatedScratchBytes = bytes,
                 BaseCount = baseOrder.Length, FullCount = fullOrder.Length
             };
             var records = MemoryMarshal.Cast<byte, Record>(packedRecords);
@@ -788,21 +888,50 @@ namespace SplatXR
                 Report(progress, cancellation, "Estimating original detail", .24f + .46f * i / views.Length);
                 SampleView(records, originalCount, fullOrder, cfg, views[i], i, views.Length, trans, fine, cancellation);
             }
-            Report(progress, cancellation, "Refining complete proxy groups", .70f);
+            Report(progress, cancellation, "Refining visible proxy groups", .70f);
             var candidates = Expand(records, originalCount, baseOrder, lookup, coarse, fine, cfg, result, cancellation);
-            Report(progress, cancellation, "Balancing detail and fragment area", .82f);
-            var keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
-            if (cfg.ProtectCoverage)
+            int insertedStart = result.BaseCount - result.ExpandedGroups;
+            var results = new System.Collections.Generic.List<Result>(limits.Length + 1);
+            bool[] keep = null;
+            for (int level = 0; level <= limits.Length; ++level)
             {
-                Report(progress, cancellation, "Checking isolated coverage across views", .86f);
-                result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views, cancellation);
-                if (result.CoverageCandidates != 0)
-                    keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                if (level != 0)
+                {
+                    int limit = limits[level - 1];
+                    // A very small input or strict fill limit may already fit.
+                    if (result.Count <= limit) continue;
+                    candidates = Subset(candidates, keep, result.Count, ref insertedStart, cancellation);
+                    cfg.Budget = limit;
+                    result = new Result
+                    {
+                        RequestedBudget = limit, ParentCount = result.Count,
+                        Profile = ProfileId, EstimatedScratchBytes = bytes,
+                        BaseCount = result.BaseCount, FullCount = result.FullCount,
+                        ExpandedGroups = result.ExpandedGroups, ExpandedBlocks = result.ExpandedBlocks,
+                        BaseCoverage = result.BaseCoverage, BaseDiskPixels = result.BaseDiskPixels,
+                        EffectiveDiskBudget = result.EffectiveDiskBudget == 0 ? 0
+                            : result.EstimatedDiskPixels * limit / result.Count
+                    };
+                }
+
+                float span = .18f / (limits.Length + 1);
+                float start = .82f + level * span;
+                Report(progress, cancellation, $"Balancing up to {cfg.Budget} splats", start);
+                keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+                if (cfg.ProtectCoverage)
+                {
+                    Report(progress, cancellation, "Checking isolated coverage across views", start + .20f * span);
+                    result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views, cancellation);
+                    if (result.CoverageCandidates != 0)
+                        keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+                }
+                Report(progress, cancellation, "Ordering spatial slots", start + .88f * span);
+                Collect(records, originalCount, lookup, candidates, keep, insertedStart, cfg, result, cancellation);
+                results.Add(result);
             }
-            Report(progress, cancellation, "Ordering spatial slots", .98f);
-            Collect(records, originalCount, lookup, candidates, keep, cfg, result, cancellation);
             Report(progress, cancellation, "Anchor prepared", 1f);
-            return result;
+            return results.ToArray();
         }
     }
 }

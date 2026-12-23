@@ -18,6 +18,16 @@ namespace SplatXR
         public readonly int Width, Height, ProxyCount, OriginalCount;
         public readonly int[] Ids;
 
+        // Only lists made for the exact same camera and validity envelope
+        // can share the outcome of the per-eye checks. Unity's == operators
+        // on vectors and rotations use a tolerance.
+        internal bool SameCapture(QuestDetailView other) =>
+            other != null && OriginalCount == other.OriginalCount &&
+            Position.Equals(other.Position) && Rotation.Equals(other.Rotation) &&
+            Fov == other.Fov && Width == other.Width && Height == other.Height &&
+            EyeDistance == other.EyeDistance && Near == other.Near && Far == other.Far &&
+            Radius == other.Radius && Degrees == other.Degrees;
+
         public QuestDetailView(Vector3 position, Quaternion rotation, float fov, int width, int height,
             float eyeDistance, float near, float far, float radius, float degrees, float quadPixels,
             int originalCount, int[] ids)
