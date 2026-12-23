@@ -102,7 +102,10 @@ namespace SplatXR
     {
         private struct Choice
         {
-            public int Level, Previous;
+            // Levels are -1..3. Pack both to reuse the existing storage
+            // for a pending-cell link during count-only refinement.
+            public short Level, Previous;
+            public int Next;
             public float Priority;
             public Vector4 Pixels;
         }
@@ -186,7 +189,7 @@ namespace SplatXR
             var cell = cells[i];
             choice.Priority = Math.Max(l.AngularScale, r.AngularScale) * extent * extent;
             bool unlimited = (view.SplatBudget <= 0 || view.SplatBudget >= originalCount) && view.PixelBudget <= 0;
-            choice.Level = unlimited ? 0 : 3;
+            choice.Level = (short)(unlimited ? 0 : 3);
             for (int k = 0; k <= choice.Level; ++k)
             {
                 int n = cell.Size(k);
@@ -220,9 +223,16 @@ namespace SplatXR
                 return;
             }
 
+            if (view.PixelBudget <= 0f && heapCount >= 512 && RefineByCount()) return;
+
             // Reserve baseline coverage first. Prefer cells with the greatest
             // projected spacing in either eye. Keep a little hysteresis on movement.
             for (int j = 0; j < heapCount; ++j) heap[j].Score = Score(heap[j].Cell);
+            RefineHeap(default, -1);
+        }
+
+        private void RefineHeap(Span<int> first, int band)
+        {
             Heapify();
             while (heapCount > 0)
             {
@@ -256,15 +266,71 @@ namespace SplatXR
                     if (view.PixelBudget > 0 && cost > view.PixelBudget && cost >= pixels) continue;
                     total = next;
                     pixels = cost;
-                    choice.Level = finer;
+                    choice.Level = (short)finer;
                     break;
                 }
                 // Only the root changed. Replace it with its next refinement
                 // or remove it, then restore the heap with a single sift.
-                if (choice.Level < level && choice.Level > 0) root.Score = Score(i);
+                if (choice.Level < level && choice.Level > 0)
+                {
+                    root.Score = Score(i);
+                    int lower = band > 0 ? Band(root.Score) : band;
+                    if (lower < band)
+                    {
+                        choice.Next = first[lower];
+                        first[lower] = i + 1;
+                        root = heap[--heapCount];
+                    }
+                }
                 else root = heap[--heapCount];
                 if (heapCount > 0) SiftDown(0, root);
             }
+        }
+
+        // Positive IEEE floats sort by their bit pattern. Clamping only merges
+        // edge buckets. The exact float and cell index still order every heap.
+        private static int Band(float score)
+        {
+            // 32 bins per exponent from 2^-12 up to 2^20.
+            int k = (BitConverter.SingleToInt32Bits(score) >> 18) - (115 << 5);
+            return k < 0 ? 0 : k > 1023 ? 1023 : k;
+        }
+
+        // Every refinement keeps or decreases its score: count grows, the
+        // prior-level bonus can only disappear and baked detail is monotone.
+        // Consume one priority band at a time, keeping exact order within it.
+        private bool RefineByCount()
+        {
+            Span<int> first = stackalloc int[1024];
+            first.Clear();
+            // Use one-based links. Maintain the input heap for a fallback
+            // if a bad projection has produced an unordered key.
+            for (int j = 0; j < heapCount; ++j)
+            {
+                int id = heap[j].Cell;
+                float score = Score(id);
+                if (!(score >= 0f)) return false;
+                int band = Band(score);
+                choices[id].Next = first[band];
+                first[band] = id + 1;
+            }
+
+            heapCount = 0;
+            int budget = view.SplatBudget;
+            for (int band = first.Length - 1; band >= 0; --band)
+            {
+                if (first[band] == 0) continue;
+                // Even when a full upgrade no longer fits, a partial cell
+                // may still be affordable, including a zero-cost refinement.
+                for (int link = first[band]; link != 0; link = choices[link - 1].Next)
+                {
+                    int id = link - 1, k = choices[id].Level;
+                    if (total + cells[id].Size(k - 1) - cells[id].Size(k) <= budget)
+                        heap[heapCount++] = new Step { Cell = id, Score = Score(id) };
+                }
+                if (heapCount > 0) RefineHeap(first, band);
+            }
+            return true;
         }
 
         public bool Range(int index, out int start, out int count, out bool proxy)

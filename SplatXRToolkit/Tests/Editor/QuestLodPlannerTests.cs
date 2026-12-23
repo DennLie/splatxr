@@ -10,6 +10,70 @@ namespace SplatXR.Tests
             new QuestLodCell(0, 64, 0), new QuestLodCell(64, 64, 21)
         };
 
+        [TestCase(511, 1)]
+        [TestCase(512, 1)]
+        [TestCase(512, 7)]
+        [TestCase(1025, 65)]
+        public void CountRefinementMatchesExactHeapAcrossViews(int count, int tail)
+        {
+            int originals = (count - 1) * 256 + tail;
+            var cells = new QuestLodCell[count];
+            var weights = new Vector4[count];
+            var detail = new float[count * 3];
+            for (int i = 0; i < count; ++i)
+            {
+                cells[i] = new QuestLodCell(i * 256, i + 1 == count ? tail : 256, i * 84);
+                weights[i] = new Vector4(.012f, .017f, .022f, .027f) * (1 + i % 9);
+                bool boost = i % 3 == 2 && i + 1 < count;
+                detail[i * 3] = 1;
+                detail[i * 3 + 1] = boost ? 1.5f : 1f;
+                detail[i * 3 + 2] = boost ? 5f : 1f;
+            }
+            var plain = new QuestLodPlanner(cells, originals, weights, detail);
+            var reference = new QuestLodPlanner(cells, originals, weights, detail);
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            int minimum = (count - 1) * 4 + cells[count - 1].Size(3);
+            int frame = 0;
+            foreach (int budget in new[] { minimum - 1, minimum, minimum + 6, minimum + 12, 57 * count, 35 * count, originals - 1, minimum + 48 })
+            {
+                var view = new QuestLodView
+                {
+                    Near = .05f, Far = 100f, HalfSize = new Vector2(505, 528),
+                    SplatBudget = budget, PeripheralReduction = .7f,
+                    PrioritizeLocalDetail = frame >= 2 && frame < 7,
+                    Left = new QuestLodEye(clip, Matrix4x4.identity)
+                };
+                plain.Begin(view, Matrix4x4.identity);
+                // A finite but unreachable pixel cap forces the original global heap.
+                view.PixelBudget = float.MaxValue;
+                reference.Begin(view, Matrix4x4.identity);
+                for (int i = 0; i < count; ++i)
+                {
+                    // Ties including zero scores, clamped priorities, motion and returning cells.
+                    float size = i % 11 == 0 ? 0f : i % 13 == 0 ? 100f : .03f * (1 + i % 17);
+                    var center = new Vector3(frame * .05f, 0, .1f + i % 9);
+                    var bounds = new Bounds(center, Vector3.one * size);
+                    bool visible = frame != 5 || i % 6 != 0;
+                    plain.Consider(i, bounds, Matrix4x4.identity, visible, false);
+                    reference.Consider(i, bounds, Matrix4x4.identity, visible, false);
+                }
+                plain.Refine();
+                reference.Refine();
+                Assert.AreEqual(reference.PlannedCount, plain.PlannedCount);
+                Assert.AreEqual(reference.EstimatedPixels, plain.EstimatedPixels);
+                Assert.AreEqual(reference.OverBudget, plain.OverBudget);
+                for (int i = 0; i < count; ++i)
+                {
+                    bool a = reference.Range(i, out int aStart, out int aSize, out bool aProxy);
+                    bool b = plain.Range(i, out int bStart, out int bSize, out bool bProxy);
+                    if (a != b || aStart != bStart || aSize != bSize || aProxy != bProxy)
+                        Assert.Fail($"Different choice in cell {i} on frame {frame}");
+                }
+                ++frame;
+            }
+        }
+
         [Test]
         public void DetailToggleReordersEqualCellsWithoutChangingCoverageOrCost()
         {
