@@ -93,6 +93,7 @@ namespace SplatXR
         private bool requireLive;
         private float transitionRadius;
         private bool baseShader;
+        private Shader detailEffect;
         internal bool AllowDetailViews { get; set; }
         internal int DetailViewCount => detailViews?.Items.Length ?? 0;
         internal bool UsingDetailView => displayedDetail != null && !hideOrder;
@@ -126,9 +127,15 @@ namespace SplatXR
             set
             {
                 material.shader = value;
-                shaderEffect = ShaderEffect(value);
-                baseShader = value == Shader.Find("SplatXR/SplatShader");
+                SetShaderMode(value);
             }
+        }
+
+        private void SetShaderMode(Shader shader)
+        {
+            shaderEffect = ShaderEffect(shader);
+            baseShader = shader == Shader.Find("SplatXR/SplatShader");
+            detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
 
         public static bool SupportsShader(Shader shader) => shader != null && shader.isSupported &&
@@ -216,8 +223,7 @@ namespace SplatXR
                 }
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
-                shaderEffect = ShaderEffect(material.shader);
-                baseShader = material.shader == Shader.Find("SplatXR/SplatShader");
+                SetShaderMode(material.shader);
                 batchSize = Math.Min(MaxBatchSize, originalCount);
                 properties.SetInteger(BatchSizeId, batchSize);
                 quads = new Mesh { name = "SplatXR Quest quads", hideFlags = HideFlags.HideAndDontSave };
@@ -737,12 +743,17 @@ namespace SplatXR
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }
 
-            // Use this optional mask only for the plain static shader. Crop,
-            // portals, effect shaders and pixel caps retain live selection.
+            // An idle effect uses the same static positions and covariance. A
+            // paused disintegration can still be displaced. Conversely, Grow,
+            // Reveal and finished Rain may have static sort keys while active.
+            bool effectMaterial = detailViews != null && AllowDetailViews && detailEffect != null &&
+                source.shader == detailEffect;
+            bool stationary = baseShader || (effectMaterial && motion.Kind == Effect.Static &&
+                source.GetFloat(EffectActiveId) <= .5f);
             // Complete one live selection before preparing detail. The library
             // can then switch scenes even while the head keeps moving.
             bool displayedValid = false;
-            if (detailViews != null && HasOrder && !requireLive && AllowDetailViews && baseShader && !pair && !crop &&
+            if (detailViews != null && HasOrder && !requireLive && AllowDetailViews && stationary && !pair && !crop &&
                 !camera.orthographic && preciseDistance && denseProxies && trimEdges && backdropStart <= 0f &&
                 pixelBudget <= 0f && source.GetFloat(TransparencyId) == 1f)
                 view.Detail = QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
@@ -753,7 +764,8 @@ namespace SplatXR
             // small, prepacked array belongs to the main thread after the
             // first detail publication. The live worker uses separate storage.
             bool canPauseEffect = shaderEffect == Effect.Pulse || shaderEffect == Effect.Disintegrate;
-            bool CanDrawCoarse() => !pair && !crop && !camera.orthographic && (baseShader || canPauseEffect) &&
+            bool CanDrawCoarse() => !pair && !crop && !camera.orthographic &&
+                (stationary || canPauseEffect || (effectMaterial && shaderEffect == Effect.Static)) &&
                 denseProxies && trimEdges && backdropStart <= 0f && pixelBudget <= 0f &&
                 source.GetFloat(TransparencyId) == 1f && coarseOrder != null &&
                 // The temporary order is excluded from feedback. Respect the

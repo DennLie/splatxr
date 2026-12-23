@@ -256,6 +256,106 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator IdlePulseUsesPreparedLevelsAgain() =>
+            IdleEffect("SplatXR/SplatEffectPulse");
+
+        [UnityTest]
+        public IEnumerator PausedDisintegrationWithTimeStaysLiveUntilReset() =>
+            IdleEffect("SplatXR/SplatEffectDisintegrate");
+
+        [UnityTest]
+        public IEnumerator IdleRainUsesPreparedLevelsAgain() =>
+            IdleEffect("SplatXR/SplatEffectDigitalRain");
+
+        [UnityTest]
+        public IEnumerator IdleGrowthUsesPreparedLevelsAgain() =>
+            IdleEffect("SplatXR/SplatEffectGrow");
+
+        [UnityTest]
+        public IEnumerator IdleRevealUsesPreparedLevelsAgain() =>
+            IdleEffect("SplatXR/SplatEffectRadialReveal");
+
+        private IEnumerator IdleEffect(string name)
+        {
+            using var gpu = RendererWithLevels(129, 83, 37, true);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            int cap = 37;
+            void Draw() => gpu.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, cap, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true);
+            bool Prepared()
+            {
+                Draw();
+                return gpu.UsingDetailView && gpu.SubmittedCount == cap;
+            }
+            bool Live()
+            {
+                Draw();
+                if (gpu.UsingDetailView || gpu.TemporaryCoverage || gpu.SubmittedCount == 0) return false;
+                Assert.LessOrEqual(gpu.SubmittedCount, cap);
+                return true;
+            }
+            yield return WaitFor(Prepared);
+            var shader = Shader.Find(name);
+            Assert.IsTrue(QuestSplatRenderer.SupportsShader(shader));
+            material.shader = shader;
+            gpu.SplatShader = shader;
+            material.SetFloat("_EffectActive", 0);
+            material.SetFloat("_EffectTime", 0);
+            Draw();
+            Assert.IsTrue(gpu.UsingDetailView, "an idle effect should keep the selected IDs");
+            Assert.AreEqual(37, gpu.SubmittedCount);
+            cap = 83;
+            yield return WaitFor(Prepared);
+
+            material.SetFloat("_EffectActive", 1f);
+            material.SetFloat("_EffectTime", .25f);
+            yield return WaitFor(Live);
+            Assert.AreEqual(1f, material.GetFloat("_EffectActive"));
+            Assert.AreEqual(.25f, material.GetFloat("_EffectTime"));
+            material.SetFloat("_EffectActive", 0f);
+            if (name == "SplatXR/SplatEffectDisintegrate")
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    Assert.IsTrue(Live(), "the paused positions are still displaced");
+                    yield return null;
+                }
+                material.SetFloat("_EffectTime", 0);
+            }
+            cap = 37;
+            yield return WaitFor(Prepared);
+            Assert.AreEqual(3700, gpu.EstimatedPixels);
+            Assert.AreEqual(0f, material.GetFloat("_EffectActive"));
+            if (name != "SplatXR/SplatEffectDisintegrate")
+                Assert.AreEqual(.25f, material.GetFloat("_EffectTime"));
+        }
+
+        [UnityTest]
+        public IEnumerator LibraryPreparedOrderWithAnIdleEffectAtCreation()
+        {
+            material.shader = Shader.Find("SplatXR/SplatEffectPulse");
+            material.SetFloat("_EffectActive", 0f);
+            material.SetFloat("_EffectTime", .75f);
+            using var gpu = RendererWithLevels(129, 83, 37, true);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            bool Draw()
+            {
+                gpu.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 37, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true);
+                return gpu.UsingDetailView;
+            }
+            for (int i = 0; i < 240 && !Draw(); ++i) yield return null;
+            Assert.IsTrue(gpu.UsingDetailView);
+            Assert.AreEqual(37, gpu.SubmittedCount);
+            material.SetFloat("_Transparency", .5f);
+            Assert.IsFalse(Draw());
+            material.SetFloat("_Transparency", 1);
+            yield return WaitFor(Draw);
+        }
+
+        [UnityTest]
         public IEnumerator ActivePulseKeepsCoverageAtDetailExit() =>
             EffectKeepsCoverage("SplatXR/SplatEffectPulse");
 
