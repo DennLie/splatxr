@@ -118,7 +118,7 @@ float3 applyASC_CDL(float3 color, float3 slope, float3 offset, float3 power)
 
 
 float _ScaleFactor;
-#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_GROW) || defined(SPLATXR_DIGITAL_RAIN)
+#if defined(SPLATXR_RADIAL_REVEAL) || defined(SPLATXR_DISINTEGRATE) || defined(SPLATXR_GROW) || defined(SPLATXR_DIGITAL_RAIN) || defined(SPLATXR_PULSE)
     #define SPLATXR_EFFECT
 float _EffectActive;
 float _EffectTime;
@@ -262,6 +262,18 @@ v2f vert (appdata v)
         effectData = result.glowColor;
     }
     o.glow = length(effectData) * 0.5;
+#elif defined(SPLATXR_PULSE)
+    // The local displacement follows _ScaleFactor, exactly as in the mesh path.
+    // An inactive material has no pulse even if it retains its previous time.
+    float3 pulsePosition = centerPos * _ScaleFactor;
+    float pulseScale = 1.0;
+    if (_EffectActive > 0.5)
+    {
+        PulseResult result = pulseEffect(pulsePosition, _EffectTime, float3(0, 0, 0), _InflationIntensity);
+        pulsePosition = result.newPosition;
+        pulseScale = result.scaleFactor;
+        opacity *= result.opacity;
+    }
 #elif defined(SPLATXR_DIGITAL_RAIN)
     float rainScale = 1.0;
     float3 rainDir = rainDirection();
@@ -285,7 +297,9 @@ v2f vert (appdata v)
         return o;
     }
 
-#if !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE) && !defined(SPLATXR_DIGITAL_RAIN)
+#if defined(SPLATXR_PULSE)
+    float4 worldCenter = mul(localToWorld, float4(pulsePosition, 1.0));
+#elif !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE) && !defined(SPLATXR_DIGITAL_RAIN)
     float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
 #endif
     float4 viewCenter = mul(UNITY_MATRIX_V, worldCenter);
@@ -339,6 +353,8 @@ v2f vert (appdata v)
     scale2 = scale2 * growth.x * growth.x;
 #elif defined(SPLATXR_GROW)
     scale2 = scale2 * growScale * growScale;
+#elif defined(SPLATXR_PULSE)
+    scale2 = scale2 * pulseScale * pulseScale;
 #elif defined(SPLATXR_DIGITAL_RAIN)
     scale2 = scale2 * rainScale * rainScale;
 #endif

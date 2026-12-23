@@ -46,26 +46,14 @@ Shader "SplatXR/SplatEffectPulse"
             #pragma vertex vert
             #pragma fragment frag
 
-            #include "UnityCG.cginc"
+            #pragma multi_compile_local _ SPLATXR_BUFFERED
+            #pragma multi_compile_local _ SPLATXR_PACKED
+            #pragma multi_compile_local_vertex _ SPLATXR_PAGED
+            #pragma multi_compile_local_vertex _ SPLATXR_TRIM
+            #pragma multi_compile_local _ SPLATXR_DENSE_PROXIES
+            #pragma target 4.5 SPLATXR_BUFFERED
 
-            struct appdata
-            {
-                float4 vertex : POSITION;
-                float3 centerPos : TEXCOORD1;
-                float3 color : TEXCOORD2;
-                float opacity : TEXCOORD3;
-                float3 cov0_3 : TEXCOORD5;
-                float3 cov3_6 : TEXCOORD6;
-                UNITY_VERTEX_INPUT_INSTANCE_ID
-            };
-
-            struct v2f
-            {
-                float4 vertex : SV_POSITION;
-                float4 colorOpacity : TEXCOORD0;
-                float2 vpositionScaled : TEXCOORD1;
-                UNITY_VERTEX_OUTPUT_STEREO
-            };
+            float _InflationIntensity;
 
             struct PulseResult
             {
@@ -100,10 +88,34 @@ Shader "SplatXR/SplatEffectPulse"
                 return result;
             }
 
+            #if defined(SPLATXR_BUFFERED)
+                #define SPLATXR_PULSE
+                #include "../../Renderer/Shaders/SplatXRProjection.cginc"
+            #else
+            #include "UnityCG.cginc"
+
+            struct appdata
+            {
+                float4 vertex : POSITION;
+                float3 centerPos : TEXCOORD1;
+                float3 color : TEXCOORD2;
+                float opacity : TEXCOORD3;
+                float3 cov0_3 : TEXCOORD5;
+                float3 cov3_6 : TEXCOORD6;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct v2f
+            {
+                float4 vertex : SV_POSITION;
+                float4 colorOpacity : TEXCOORD0;
+                float2 vpositionScaled : TEXCOORD1;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
             float _ScaleFactor;
             float _EffectActive;
             float _EffectTime;
-            float _InflationIntensity;
 
             fixed4 _ColorTint;
             float _Brightness;
@@ -240,6 +252,7 @@ Shader "SplatXR/SplatEffectPulse"
                 float opacity = exp(-0.5 * A) * i.colorOpacity.a;
                 return fixed4(i.colorOpacity.rgb * opacity, opacity);
             }
+            #endif
             ENDCG
         }
     }

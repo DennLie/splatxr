@@ -942,6 +942,105 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator PulseFollowsOriginalPhaseAndFade() => CheckPulse(false);
+
+        [UnityTest]
+        public IEnumerator PackedPulseFollowsOriginalPhaseAndFade() => CheckPulse(true);
+
+        private static IEnumerator CheckPulse(bool packed)
+        {
+            if (!QuestSplatRenderer.IsSupported || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                GraphicsSettings.currentRenderPipeline != null ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires the built-in pipeline and floating point readback.");
+            var shader = Shader.Find("SplatXR/SplatEffectPulse");
+#if !UNITY_EDITOR
+            if (shader == null) Assert.Ignore("Include Pulse in the test player.");
+#endif
+            Assert.IsTrue(QuestSplatRenderer.SupportsShader(shader));
+            var scene = new GameObject("Pulse source");
+            var source = new Material(shader);
+            var camera = new GameObject("Pulse camera").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            camera.fieldOfView = 60;
+            var target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var pixels = new Texture2D(7, 1, TextureFormat.RGBAFloat, false, true);
+            try
+            {
+                var effect = scene.AddComponent<SplatEffectsBuildingBlock>();
+                effect.effectMaterial = source;
+                effect.timeMultiplier = 0;
+                source.SetFloat("_ScaleFactor", .5f);
+                source.SetFloat("_InflationIntensity", 2f);
+                using var renderer = new QuestSplatRenderer(source, 1, packed, null);
+                Assert.IsTrue(renderer.Prepare(default, new[] { Vector3.forward * 2f }, new[] { Vector3.right },
+                    new[] { 1f }, new[] { new Vector3(.01f, 0, 0) }, new[] { new Vector3(.01f, 0, .01f) }, 0));
+
+                IEnumerator CheckRow(float peak, float wave)
+                {
+                    float focal = 64.5f / Mathf.Tan(30f * Mathf.Deg2Rad);
+                    float sigma = focal * .05f * (1f + .3f * wave) / (1f + .1f * wave);
+                    // For a diagonal, isotropic splat the shader adds the .3 floor
+                    // and subtracts sqrt(.1) from the horizontal eigenvalue.
+                    float variance = sigma * sigma + .3f - Mathf.Sqrt(.1f);
+                    float tail = peak * Mathf.Exp(-18f / variance);
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        yield return null;
+                        renderer.Render(camera, source, scene.transform, 30f, 0f, false, default, default, default,
+                            0, 0f, trimEdges: true);
+                        if (renderer.SubmittedCount != 1) continue;
+                        camera.Render();
+                        var previous = RenderTexture.active;
+                        try
+                        {
+                            RenderTexture.active = target;
+                            pixels.ReadPixels(new Rect(64, 64, 7, 1), 0, 0);
+                        }
+                        finally { RenderTexture.active = previous; }
+                        if (Mathf.Abs(pixels.GetPixel(0, 0).r - peak) < .012f &&
+                            Mathf.Abs(pixels.GetPixel(6, 0).r - tail) < .015f) yield break;
+                    }
+                    Assert.Fail($"Pulse expected {peak}/{tail}, got {pixels.GetPixel(0, 0)} / {pixels.GetPixel(6, 0)}");
+                }
+
+                effect.SetTime(.25f);
+                yield return CheckRow(1f, 0f);
+                effect.StartEffect();
+                source.SetFloat("_Transparency", .5f);
+                yield return CheckRow(.55f, 2f);
+                effect.SetTime(.75f);
+                yield return CheckRow(.55f, -2f);
+                effect.StopEffect();
+                yield return CheckRow(.5f, 0f);
+                Assert.AreEqual(.75f, effect.EffectTime);
+                effect.StartEffect();
+                effect.SetTime(1f);
+                yield return CheckRow(.45f, 0f);
+                source.SetFloat("_InflationIntensity", 0f);
+                effect.SetTime(.25f);
+                yield return CheckRow(.45f, 0f);
+                source.SetFloat("_Transparency", 0f);
+                yield return CheckRow(0f, 0f);
+                Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(scene);
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(target);
+                Object.Destroy(pixels);
+                Object.Destroy(source);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator GrowAndDisintegrateKeepBufferedData() => CheckEffects(false);
 
         [UnityTest]
@@ -1512,6 +1611,30 @@ namespace SplatXR.Tests
                 Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
                 Assert.AreEqual(0, filter.sharedMesh.vertexCount);
                 Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+
+                // Both portal eyes share the order. The fade must reach both
+                // private draws without a fallback on the main or overlay camera.
+                var pulse = Shader.Find("SplatXR/SplatEffectPulse");
+                if (pulse != null)
+                {
+                    var normal = source.shader;
+                    source.shader = pulse;
+                    source.SetFloat("_EffectActive", 1);
+                    source.SetFloat("_EffectTime", .25f);
+                    source.SetFloat("_InflationIntensity", .5f);
+                    source.SetFloat("_Transparency", 0f);
+                    yield return WaitFor(() => renderer.QuestSubmittedCount == 2 &&
+                        redEye.maxColorComponent < .05f && greenEye.maxColorComponent < .05f);
+                    source.SetFloat("_Transparency", 1f);
+                    yield return WaitFor(() => redEye.r > .3f && greenEye.g > .3f);
+                    Assert.AreEqual(lod ? 2 : 0, renderer.QuestProxyCount);
+                    Assert.Less(overlayPixel.maxColorComponent, .1f);
+                    Assert.Less(centerPixel.maxColorComponent, .1f);
+                    Assert.AreEqual(0, filter.sharedMesh.vertexCount);
+                    Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+                    source.shader = normal;
+                    yield return WaitFor(() => redEye.r > .6f && greenEye.g > .6f);
+                }
 
                 // Both eyes and their shared LoD plan must follow an effect whose rest
                 // positions are outside the portal, without affecting the overlay.

@@ -7,6 +7,84 @@ namespace SplatXR.Tests
     public class QuestSplatDataTests
     {
         [Test]
+        public void PulseEnvelopeDoesNotDependOnPhaseOrMaterialScale()
+        {
+            var shader = Shader.Find("SplatXR/SplatEffectPulse");
+            Assert.IsNotNull(shader);
+            var source = new Material(shader);
+            try
+            {
+                QuestSplatRenderer.Motion Capture() =>
+                    QuestSplatRenderer.Motion.Capture(QuestSplatRenderer.Effect.Pulse, source);
+                source.SetFloat("_EffectActive", .5f);
+                source.SetFloat("_EffectTime", .25f);
+                source.SetFloat("_InflationIntensity", 2f);
+                Assert.AreEqual(QuestSplatRenderer.Effect.Static, Capture().Kind);
+                source.SetFloat("_EffectActive", 1f);
+                var motion = Capture();
+                Assert.AreEqual(QuestSplatRenderer.Effect.Pulse, motion.Kind);
+                Assert.AreEqual(1.6f, motion.RadiusScale, 1e-6f);
+                foreach (float t in new[] { -.25f, 0f, .75f, 1f, 1.25f })
+                {
+                    source.SetFloat("_EffectTime", t);
+                    source.SetFloat("_ScaleFactor", t);
+                    Assert.IsTrue(motion.Matches(Capture()));
+                    Assert.AreEqual(.2f, motion.PulsePadding(Matrix4x4.identity), 1e-5f);
+                }
+                source.SetFloat("_InflationIntensity", .5f);
+                Assert.IsFalse(motion.Matches(Capture()));
+                Assert.AreEqual(1.15f, Capture().RadiusScale, 1e-6f);
+                source.SetFloat("_EffectActive", 0f);
+                Assert.AreEqual(QuestSplatRenderer.Effect.Static, Capture().Kind);
+            }
+            finally { Object.DestroyImmediate(source); }
+        }
+
+        [Test]
+        public void PulseEnclosesDisplacedSupportThroughScaleReflectionAndShear()
+        {
+            var motion = new QuestSplatRenderer.Motion(QuestSplatRenderer.Effect.Pulse, pulseIntensity: 2f);
+            var model = Matrix4x4.TRS(Vector3.up, Quaternion.Euler(12, 35, 18), new Vector3(-2, 1, 4));
+            model.m01 += .7f;
+            var rest = new Bounds(new Vector3(3, -2, 1), Vector3.one * .5f);
+            foreach (float scale in new[] { 0f, .01f, -3f })
+            {
+                var matrix = model * Matrix4x4.Scale(Vector3.one * scale);
+                float padding = motion.PulsePadding(model);
+                var expanded = QuestSplatRenderer.WorldBounds(rest, matrix, padding, motion);
+                for (int i = 0; i < 8; ++i)
+                {
+                    var sign = new Vector3((i & 1) == 0 ? 1 : -1,
+                        (i & 2) == 0 ? 1 : -1, (i & 4) == 0 ? 1 : -1);
+                    Vector3 scaled = scale * rest.center;
+                    Vector3 axis = scaled.magnitude < .001f ? Vector3.up : scaled.normalized;
+                    foreach (float wave in new[] { -2f, 2f })
+                    {
+                        Vector3 point = scaled + axis * (.1f * wave) +
+                            Vector3.Scale(sign, rest.extents) * (scale * (1f + .3f * wave));
+                        Assert.IsTrue(expanded.Contains(model.MultiplyPoint3x4(point)));
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void PulseUsesBothRadiusAndDisplacementInStereoUnion()
+        {
+            var motion = new QuestSplatRenderer.Motion(QuestSplatRenderer.Effect.Pulse, pulseIntensity: 2f);
+            var selection = new QuestSplatSelection(new[] { new Vector3(-.34f, 0, 0) }, new[] { .1f });
+            var left = new[] { new Plane(Vector3.right, -1) };
+            var right = new[] { new Plane(Vector3.right, 0) };
+            int Run(float pad, float scale) => selection.Select(Matrix4x4.identity, Vector3.zero, left, right,
+                pad, false, default, default, Quaternion.identity, radiusScale: scale);
+            float margin = motion.PulsePadding(Matrix4x4.identity);
+            Assert.AreEqual(0, Run(margin, 1f));
+            Assert.AreEqual(0, Run(0f, motion.RadiusScale));
+            Assert.AreEqual(1, Run(margin, motion.RadiusScale));
+            Assert.AreEqual(0, Run(0f, 1f));
+        }
+
+        [Test]
         public void DirectionalMotionExpandsOnlyAffectedFrustumPlanes()
         {
             var motion = new QuestSplatRenderer.Motion(QuestSplatRenderer.Effect.Rain,

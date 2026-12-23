@@ -50,6 +50,8 @@ namespace SplatXR
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
         private static readonly int OriginalCountId = Shader.PropertyToID("_SplatOriginalCount");
+        private const string PulseShader = "SplatXR/SplatEffectPulse";
+        private static readonly int InflationId = Shader.PropertyToID("_InflationIntensity");
         private const string RainShader = "SplatXR/SplatEffectDigitalRain";
         private static readonly int RainDirectionId = Shader.PropertyToID("_RainDirection");
         private static readonly int RainHeightId = Shader.PropertyToID("_RainHeight");
@@ -107,7 +109,7 @@ namespace SplatXR
         public static bool SupportsShader(Shader shader) => shader != null && shader.isSupported &&
             (shader == Shader.Find("SplatXR/SplatShader") || shader == Shader.Find("SplatXR/SplatEffectRadialReveal") ||
              shader == Shader.Find(DisintegrateShader) || shader == Shader.Find("SplatXR/SplatEffectGrow") ||
-             shader == Shader.Find(RainShader)) &&
+             shader == Shader.Find(RainShader) || shader == Shader.Find(PulseShader)) &&
             shader.keywordSpace.FindKeyword("SPLATXR_BUFFERED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PACKED").isValid &&
             shader.keywordSpace.FindKeyword("SPLATXR_PAGED").isValid &&
@@ -426,7 +428,7 @@ namespace SplatXR
             }
         }
 
-        internal enum Effect { Static, Disintegrate, Rain }
+        internal enum Effect { Static, Disintegrate, Rain, Pulse }
 
         private static Effect ShaderEffect(Shader shader)
         {
@@ -434,6 +436,7 @@ namespace SplatXR
             {
                 case DisintegrateShader: return Effect.Disintegrate;
                 case RainShader: return Effect.Rain;
+                case PulseShader: return Effect.Pulse;
                 default: return Effect.Static;
             }
         }
@@ -446,12 +449,14 @@ namespace SplatXR
             private readonly Vector3 direction;
             private readonly float height, scale, streak;
             internal readonly Vector3 Offset, Extension;
-            public float RadiusScale => Mathf.Max(1f, Mathf.Abs(scale));
+            internal readonly float PulseAmplitude;
+            public float RadiusScale => Kind == Effect.Pulse ? 1f + .3f * PulseAmplitude : Mathf.Max(1f, Mathf.Abs(scale));
 
             internal Motion(Effect kind, Vector3 rainDirection = default, float rainHeight = 0f,
-                float rainScale = 1f, float streakLength = 0f)
+                float rainScale = 1f, float streakLength = 0f, float pulseIntensity = 0f)
             {
                 Kind = kind;
+                PulseAmplitude = Mathf.Abs(pulseIntensity);
                 direction = rainDirection;
                 height = rainHeight;
                 scale = rainScale;
@@ -463,6 +468,8 @@ namespace SplatXR
 
             public static Motion Capture(Effect shader, Material source)
             {
+                if (shader == Effect.Pulse && source.GetFloat(EffectActiveId) > 0.5f)
+                    return new Motion(Effect.Pulse, pulseIntensity: source.GetFloat(InflationId));
                 if (shader == Effect.Disintegrate &&
                     (source.GetFloat(EffectActiveId) > 0.5f || source.GetFloat(EffectTimeId) > 0f))
                     return new Motion(Effect.Disintegrate);
@@ -473,7 +480,22 @@ namespace SplatXR
                 return default;
             }
 
-            public bool Matches(in Motion other) => Kind == other.Kind && (Kind != Effect.Rain ||
+            // The offset is measured in local units AFTER _ScaleFactor. Use the
+            // unscaled model here, including reflection and possible parent shear.
+            // Max absolute row sum of M^T M bounds its largest eigenvalue.
+            internal float PulsePadding(Matrix4x4 model)
+            {
+                if (Kind != Effect.Pulse) return 0f;
+                Vector3 x = model.GetColumn(0), y = model.GetColumn(1), z = model.GetColumn(2);
+                float xy = Mathf.Abs(Vector3.Dot(x, y)), xz = Mathf.Abs(Vector3.Dot(x, z));
+                float yz = Mathf.Abs(Vector3.Dot(y, z));
+                float max = Mathf.Max(x.sqrMagnitude + xy + xz,
+                    Mathf.Max(y.sqrMagnitude + xy + yz, z.sqrMagnitude + xz + yz));
+                return .100001f * PulseAmplitude * Mathf.Sqrt(max);
+            }
+
+            public bool Matches(in Motion other) => Kind == other.Kind && PulseAmplitude == other.PulseAmplitude &&
+                (Kind != Effect.Rain ||
                 (direction.Equals(other.direction) && height == other.height && scale == other.scale && streak == other.streak));
 
             public void Expand(Plane[] planes)
@@ -537,7 +559,8 @@ namespace SplatXR
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
                 Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled,
                 Motion = motion,
-                Padding = Mathf.Max(0, padding) + (motion.Kind == Effect.Disintegrate ? DisintegratePadding : 0f),
+                Padding = Mathf.Max(0, padding) + motion.PulsePadding(model) +
+                    (motion.Kind == Effect.Disintegrate ? DisintegratePadding : 0f),
                 PreciseDistance = preciseDistance,
                 Crop = crop, CropMin = cropMin, CropMax = cropMax, Rotation = rotation
             };
@@ -672,6 +695,13 @@ namespace SplatXR
                     material.SetFloat(EffectActiveId, 0f);
                     material.SetFloat(EffectTimeId, 0f);
                     motion = default;
+                }
+                else if (motion.Kind == Effect.Pulse && motion.PulseAmplitude > orderMotion.PulseAmplitude)
+                {
+                    // A previous order may not cover a larger swing. Keep the
+                    // phase live, limiting only our private copy until publication.
+                    float limit = orderMotion.PulseAmplitude;
+                    material.SetFloat(InflationId, Mathf.Clamp(source.GetFloat(InflationId), -limit, limit));
                 }
                 else if (motion.Kind == Effect.Rain && !motion.Matches(orderMotion))
                 {
