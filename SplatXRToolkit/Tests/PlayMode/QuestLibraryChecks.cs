@@ -266,6 +266,109 @@ namespace SplatXR.Tests
             Assert.AreEqual(1f, copy.GetFloat("_EffectActive"));
         }
 
+        private static void NoDetailSort(QuestSplatRenderer active, int budget)
+        {
+            var field = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.IsNull(field.GetValue(active), "no order work for unchanged sort keys");
+            Assert.AreEqual(budget, active.AppliedSplatBudget);
+            Assert.IsTrue(active.UsingDetailView);
+            Assert.LessOrEqual(active.SubmittedCount, budget);
+        }
+
+        [UnityTest]
+        public IEnumerator SpareCapacityChangesKeepTheSamePreparedOrder()
+        {
+            using var gpu = RendererWithLevels(32, 12, 8);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            void Frame(int cap) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    cap, 0, trimEdges: true, denseProxies: true, preciseDistance: true);
+            yield return WaitFor(() =>
+            {
+                Frame(16);
+                return gpu.UsingDetailView && gpu.SubmittedCount == 12;
+            });
+            var field = typeof(QuestSplatRenderer).GetField("front",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            object buffer = field.GetValue(gpu);
+            for (int cap = 12; cap <= 16; ++cap)
+            {
+                yield return null;
+                Frame(cap);
+                NoDetailSort(gpu, cap);
+                Assert.AreEqual(12, gpu.SubmittedCount);
+                Assert.AreEqual(buffer, field.GetValue(gpu), "order buffer was replaced");
+            }
+            Frame(11);
+            Assert.LessOrEqual(gpu.SubmittedCount, 11);
+            yield return WaitFor(() =>
+            {
+                Frame(11);
+                return gpu.UsingDetailView && gpu.SubmittedCount == 8;
+            });
+            Frame(8);
+            NoDetailSort(gpu, 8);
+            Frame(12);
+            yield return WaitFor(() =>
+            {
+                Frame(12);
+                return gpu.UsingDetailView && gpu.SubmittedCount == 12;
+            });
+        }
+
+        [UnityTest]
+        public IEnumerator MovingAndChangingCapPublishesOneOrderAtTheCurrentLimit()
+        {
+            using var gpu = RendererWithLevels(32, 12, 8);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            void Frame(int cap) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    cap, 0, trimEdges: true, denseProxies: true, preciseDistance: true);
+            yield return WaitFor(() =>
+            {
+                Frame(16);
+                return gpu.UsingDetailView;
+            });
+            camera.transform.position = .02f * Vector3.right;
+            Frame(16);
+            FinishSelection(gpu);
+            Frame(13);
+            NoDetailSort(gpu, 13);
+            Assert.AreEqual(12, gpu.SubmittedCount);
+            camera.transform.position = .04f * Vector3.right;
+            Frame(14);
+            FinishSelection(gpu);
+            Frame(8);
+            Assert.LessOrEqual(gpu.SubmittedCount, 8, "hard cap during movement");
+        }
+
+        [UnityTest]
+        public IEnumerator AdaptiveHeadroomDoesNotRestartAnIdenticalSort()
+        {
+            using var gpu = RendererWithLevels(32, 12, 8);
+            Assert.IsTrue(gpu.PreparePackage(1000));
+            void Frame(QuestDisplayTiming timing = default) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    20, 0, trimEdges: true, denseProxies: true, preciseDistance: true, timing: timing);
+            yield return WaitFor(() =>
+            {
+                Frame();
+                return gpu.UsingDetailView && gpu.SubmittedCount == 12;
+            });
+            for (int i = 0; i < 8 && gpu.BudgetScale == 1f; ++i)
+            {
+                yield return null;
+                Frame(new QuestDisplayTiming(1f / 72, 72));
+            }
+            Assert.Less(gpu.BudgetScale, 1f);
+            Assert.AreEqual(12, gpu.SubmittedCount);
+            NoDetailSort(gpu, Mathf.RoundToInt(gpu.BudgetScale * 20));
+            yield return null;
+            Frame();
+            NoDetailSort(gpu, 20);
+        }
+
         [UnityTest]
         public IEnumerator AdaptiveReductionKeepsTheLastValidListUntilItsSiblingIsReady()
         {

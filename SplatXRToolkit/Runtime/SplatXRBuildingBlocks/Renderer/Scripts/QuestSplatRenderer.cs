@@ -566,9 +566,9 @@ namespace SplatXR
             public QuestDetailView Detail;
 
             // Both current frusta have already been checked. Turning in
-            // place within the same prepared selection changes no sort key.
+            // place and cap changes that select the same IDs leave sort keys intact.
             public bool SamePrepared(in View other) =>
-                Detail != null && Detail == other.Detail && Lod.SplatBudget == other.Lod.SplatBudget &&
+                Detail != null && Detail == other.Detail &&
                 Matrix.Equals(other.Matrix) && Eye.Equals(other.Eye);
 
             // The previously published live fallback is for a small step only.
@@ -854,6 +854,13 @@ namespace SplatXR
                     SetOrder(lastView, count, workerMs, startedAt);
                 }
             }
+
+            // A cap inside the current tier needs no GPU order upload. Match
+            // feedback to the new cap even if an earlier job just completed.
+            // Find has already checked the ID count and both frusta. A cheaper
+            // sibling must still finish before acknowledging its budget.
+            if (displayedDetail != null && displayedDetail == view.Detail)
+                AppliedSplatBudget = view.Lod.SplatBudget;
 
             double now = Time.realtimeSinceStartupAsDouble;
             if (pending == null && (view.Detail != null || reserve == null) &&
