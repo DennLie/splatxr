@@ -616,11 +616,12 @@ namespace SplatXR
                 SampleView(records, n, default, cfg, views[eye], eye, views.Length, null, null, token,
                     pool, keep, pixels, protectChild: child, local: local);
                 // A bright source can vanish even when many dim tails prevent
-                // black pixels. Count hits from both eyes together.
+                // black pixels. Three hits across the stereo pair require at
+                // least two distinct grid points even with identical eyes.
                 foreach (ref readonly var hit in local)
                 {
                     if (hit.BestLight >= .25f && 3f * hit.KeptLight < hit.BestLight &&
-                        ++lookup[hit.Best] == 8) Promote(hit.Best);
+                        ++lookup[hit.Best] == 3) Promote(hit.Best);
                 }
                 for (int j = 0; j < pixels.Length; ++j)
                 {

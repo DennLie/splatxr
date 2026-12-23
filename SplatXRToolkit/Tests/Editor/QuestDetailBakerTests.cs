@@ -436,6 +436,25 @@ namespace SplatXR.Tests
             CollectionAssert.AreEqual(new[] { 0, 2 }, levels[1].SpatialIds, "bright spot discarded");
         }
 
+        [TestCase(96)]
+        [TestCase(128)]
+        public void NarrowBrightFeatureSurvivesReductionAtCoarserResolutions(int pixels)
+        {
+            // Several sparse probes see the thin spot, although its support
+            // occupies less than eight probes across the stereo pair.
+            var data = ThreeContributors((1.9f, .45f, .4f, .95f), (0, .1f, .3f, .95f),
+                (1.9f, .18f, 1, .95f));
+            var settings = new QuestAnchorFit.Settings { Width = pixels, Height = pixels, Budget = 3,
+                AutoDiskBudget = false, ProtectCoverage = true };
+            var order = new[] { 0, 2, 1 };
+            var shorter = QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2 });
+            var longer = QuestAnchorFit.BuildLevels(data, 3, order, order, settings, new[] { 2, 1 });
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, shorter[0].SpatialIds);
+            CollectionAssert.AreEqual(new[] { 0, 2 }, shorter[1].SpatialIds);
+            CollectionAssert.AreEqual(shorter[1].SpatialIds, longer[1].SpatialIds,
+                "Adding smaller lists must not change earlier selections.");
+        }
+
         [Test]
         public void ChildRankingIsCancelableAndDoesNotMutateTheInput()
         {
