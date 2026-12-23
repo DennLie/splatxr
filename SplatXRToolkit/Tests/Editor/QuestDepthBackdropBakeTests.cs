@@ -1,0 +1,99 @@
+using System;
+using System.IO;
+using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace SplatXR.Tests
+{
+    public class QuestDepthBackdropBakeTests
+    {
+        private string path;
+        private static readonly Vector3 Depths = new Vector3(4, 8, 16);
+
+        [SetUp]
+        public void SetUp()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || !SystemInfo.supportsAsyncGPUReadback ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("Requires linear color and GPU readback.");
+            path = "Assets/DepthTest_" + Guid.NewGuid().ToString("N") + ".asset";
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            if (!string.IsNullOrEmpty(path) && AssetDatabase.LoadMainAssetAtPath(path))
+                AssetDatabase.DeleteAsset(path);
+        }
+
+        private static QuestSplatData Splat(float x, float y, float z, Vector3 rgb)
+        {
+            float v = z * z / 2048f;
+            return new QuestSplatData(new Vector4(x, y, z, .8f), rgb,
+                new Vector4(v, 0, 0, 0), new Vector4(v, 0, v, 0));
+        }
+
+        private void Bake(QuestSplatData[] source, Action<string, float> progress = null) =>
+            QuestDepthBackdropBaker.Bake(source, path, 2, Depths, 90, 256, .125f, progress);
+
+        private static Color32 Pixel(Texture2DArray texture, int layer, int x, int y)
+        {
+            var request = AsyncGPUReadback.Request(texture, 0, 0, 256, 0, 256, layer, 1);
+            request.WaitForCompletion();
+            Assert.IsFalse(request.hasError);
+            return request.GetData<Color32>()[256 * y + x];
+        }
+
+        [Test]
+        public void BakedAssetPreservesEyeOrderYAndInverseDepthAfterReload()
+        {
+            var source = new[] { Splat(0, 1, 4, Vector3.forward), Splat(-4, -2, 16, Vector3.right),
+                Splat(0, 0, 1, Vector3.one), Splat(1.5f, -1.5f, 8, Vector3.up) };
+            Bake(source);
+            Assert.AreEqual(4, source[0].CenterOpacity.z);
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+            var asset = AssetDatabase.LoadAssetAtPath<QuestDepthBackdropAsset>(path);
+            Assert.NotNull(asset);
+            Assert.AreEqual(4, asset.SourceCount);
+            Assert.AreEqual(3, asset.FarCount);
+            Assert.AreEqual(4, AssetDatabase.LoadAllAssetsAtPath(path).Length);
+            Assert.AreEqual(2, asset.Material.GetFloat("_DepthScale"));
+            var layers = (Texture2DArray)asset.Material.GetTexture("_Layers");
+            var depth = (Texture2DArray)asset.Material.GetTexture("_InverseZ");
+            Assert.AreEqual(6, layers.depth);
+            Assert.AreEqual(2, depth.depth);
+            Assert.AreEqual(FilterMode.Point, depth.filterMode);
+            Assert.AreEqual(TextureWrapMode.Clamp, layers.wrapMode);
+            var blue = Pixel(layers, 4, 130, 160);
+            var otherEye = Pixel(layers, 5, 130, 160);
+            Assert.Greater(blue.b, 200, $"Near color {blue}, right eye {otherEye}");
+            Assert.That(blue.a, Is.InRange(175, 215));
+            Assert.Greater(blue.a, otherEye.a + 80);
+            Assert.Greater(Pixel(layers, 5, 126, 160).b, 200);
+            Assert.Greater(Pixel(layers, 2, 153, 104).g, 200);
+            Assert.Greater(Pixel(layers, 0, 96, 112).r, 200);
+            Assert.That(Pixel(depth, 0, 130, 160).b, Is.EqualTo(128).Within(1));
+            Assert.That(Pixel(depth, 0, 153, 104).g, Is.EqualTo(64).Within(1));
+            Assert.That(Pixel(depth, 0, 96, 112).r, Is.EqualTo(32).Within(1));
+            Assert.AreEqual(new Color32(0, 0, 0, 255), Pixel(depth, 0, 128, 128));
+            Assert.Throws<IOException>(() => Bake(source));
+            Assert.AreEqual(asset, AssetDatabase.LoadMainAssetAtPath(path));
+        }
+
+        [Test]
+        public void CancellationAndEmptyViewDoNotPublishAsset()
+        {
+            var source = new[] { Splat(0, 0, 4, Vector3.one) };
+            Assert.Throws<OperationCanceledException>(() => Bake(source, (_, p) =>
+            {
+                if (p > .9f) throw new OperationCanceledException();
+            }));
+            Assert.False(File.Exists(path));
+            Assert.Throws<InvalidDataException>(() => Bake(new[] { Splat(0, 0, 1, Vector3.one) }));
+            Assert.Throws<InvalidDataException>(() => Bake(new[] { Splat(60, 0, 4, Vector3.one) }));
+            Assert.False(File.Exists(path));
+        }
+    }
+}
