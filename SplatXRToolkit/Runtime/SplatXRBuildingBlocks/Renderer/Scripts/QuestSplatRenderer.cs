@@ -72,6 +72,30 @@ namespace SplatXR
         private readonly Plane[] left = new Plane[6], right = new Plane[6];
         private readonly GraphicsBuffer[] orders = new GraphicsBuffer[2];
         private QuestSplatSelection selection;
+        private static readonly int TransparencyId = Shader.PropertyToID("_Transparency");
+        private readonly QuestDetailViews detailViews;
+        private readonly Vector3[] detailCenters;
+        private QuestDetailView displayedDetail, workerDetail;
+        private QuestAnchorOrder detailOrder;
+        private QuestAnchorOrder coarseOrder;
+        internal bool TemporaryCoverage { get; private set; }
+        // A reserve job can refresh the live fallback while a separate
+        // worker sorts prepared IDs. Only one task owns the live selector
+        // and its planes at any time. Its cache is invalid while it writes.
+        private Task<int> reserve;
+        private View reserveView;
+        private double reserveStarted;
+        private float reserveMs;
+        private View liveView;
+        private int liveCount;
+        private double liveStarted;
+        private float liveMs;
+        private bool requireLive;
+        private float transitionRadius;
+        private bool baseShader;
+        internal bool AllowDetailViews { get; set; }
+        internal int DetailViewCount => detailViews?.Items.Length ?? 0;
+        internal bool UsingDetailView => displayedDetail != null && !hideOrder;
         private Upload upload;
         private BoundsJob boundsJob;
         public bool Ready => selection != null;
@@ -103,6 +127,7 @@ namespace SplatXR
             {
                 material.shader = value;
                 shaderEffect = ShaderEffect(value);
+                baseShader = value == Shader.Find("SplatXR/SplatShader");
             }
         }
 
@@ -154,10 +179,18 @@ namespace SplatXR
         }
 
         public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree,
-            long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null)
+            long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null, QuestDetailViews detailViews = null)
         {
             if (prepared != null && (!packed || tree != null || originalCount != prepared.OriginalCount))
                 throw new ArgumentException("Prepared scenes require their own packed LoD records.", nameof(prepared));
+            if (detailViews != null)
+            {
+                if (prepared == null || prepared.ContentId != detailViews.ContentId ||
+                    originalCount != detailViews.OriginalCount)
+                    throw new ArgumentException("Prepared views require their matching scene.", nameof(detailViews));
+                this.detailViews = detailViews;
+                detailCenters = prepared.Centers;
+            }
             Packed = packed;
             LodActive = tree != null || prepared != null;
             if (originalCount <= 0) throw new ArgumentException("Expected a nonempty splat source.");
@@ -184,6 +217,7 @@ namespace SplatXR
                 properties.SetInteger(OriginalCountId, originalCount);
                 material = new Material(source) { hideFlags = HideFlags.HideAndDontSave };
                 shaderEffect = ShaderEffect(material.shader);
+                baseShader = material.shader == Shader.Find("SplatXR/SplatShader");
                 batchSize = Math.Min(MaxBatchSize, originalCount);
                 properties.SetInteger(BatchSizeId, batchSize);
                 quads = new Mesh { name = "SplatXR Quest quads", hideFlags = HideFlags.HideAndDontSave };
@@ -525,14 +559,64 @@ namespace SplatXR
             public Matrix4x4 Matrix, Left, Right;
             public Vector3 Eye, CropMin, CropMax, Rotation;
             public Quaternion InverseCropRotation;
-            public bool Stereo, Crop, Predicting, PreciseDistance;
+            public bool Stereo, Portal, Crop, Predicting, PreciseDistance;
             public Motion Motion;
             public float Padding;
             public QuestLodView Lod;
+            public QuestDetailView Detail;
+
+            // Both current frusta have already been checked. Turning in
+            // place within the same prepared selection changes no sort key.
+            public bool SamePrepared(in View other) =>
+                Detail != null && Detail == other.Detail && Lod.SplatBudget == other.Lod.SplatBudget &&
+                Matrix.Equals(other.Matrix) && Eye.Equals(other.Eye);
+
+            // The previously published live fallback is for a small step only.
+            // Check both eyes relative to the camera, including clip and offsets.
+            public bool CanCover(in View next, float radius)
+            {
+                if (Crop || Portal || Motion.Kind != Effect.Static || Matrix != next.Matrix ||
+                    !SameLimits(next)) return false;
+                float scale = ((Vector3)Matrix.GetColumn(0)).magnitude;
+                float limit = Mathf.Max(.25f, Mathf.Min(.5f, 2 * radius * scale));
+                return Nearby(next, limit, .07f, .005f);
+            }
+
+            // During a handoff, avoid replacing coverage with a result for a
+            // different location. Allow normal head and object motion between
+            // submission and completion, even with prediction enabled.
+            public bool CanFinishTransition(in View next) =>
+                SameLimits(next) && Nearby(next, .5f, .25f, .25f) &&
+                Similar(Matrix, next.Matrix, Vector3.zero, Vector3.zero, .25f, .5f);
+
+            private bool SameLimits(in View next) =>
+                Stereo == next.Stereo && Portal == next.Portal && Motion.Kind == next.Motion.Kind &&
+                Lod.SplatBudget == next.Lod.SplatBudget && Lod.PixelBudget == next.Lod.PixelBudget &&
+                Lod.Near == next.Lod.Near && Lod.Far == next.Lod.Far &&
+                Crop == next.Crop && (!Crop || (CropMin == next.CropMin && CropMax == next.CropMax && Rotation == next.Rotation));
+
+            private bool Nearby(in View next, float limit, float direction, float offset) =>
+                (Eye - next.Eye).sqrMagnitude <= limit * limit &&
+                Similar(Left, next.Left, Eye, next.Eye, direction, offset) &&
+                (!Stereo || Similar(Right, next.Right, Eye, next.Eye, direction, offset));
+
+            private static bool Similar(in Matrix4x4 a, in Matrix4x4 b, Vector3 p, Vector3 q,
+                float direction, float offset)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    Vector4 row = a.GetRow(i), next = b.GetRow(i);
+                    Vector3 x = row, y = next;
+                    if (!((x - y).sqrMagnitude <= direction * direction * x.sqrMagnitude &&
+                        Mathf.Abs((row.w + Vector3.Dot(x, p)) - (next.w + Vector3.Dot(y, q))) <= offset))
+                        return false;
+                }
+                return true;
+            }
 
             public bool Matches(in View other) =>
-                Matrix == other.Matrix && Left == other.Left && Right == other.Right &&
-                Eye == other.Eye && Stereo == other.Stereo && Padding == other.Padding &&
+                Detail == null && other.Detail == null && Matrix == other.Matrix && Left == other.Left && Right == other.Right &&
+                Eye == other.Eye && Stereo == other.Stereo && Portal == other.Portal && Padding == other.Padding &&
                 Motion.Matches(other.Motion) &&
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
@@ -557,7 +641,7 @@ namespace SplatXR
             var view = new View
             {
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
-                Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled,
+                Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled, Portal = pair,
                 Motion = motion,
                 Padding = Mathf.Max(0, padding) + motion.PulsePadding(model) +
                     (motion.Kind == Effect.Disintegrate ? DisintegratePadding : 0f),
@@ -637,7 +721,7 @@ namespace SplatXR
                 if (timing.Enabled && (splatBudget > 0 || pixelBudget > 0))
                 {
                     int frame = Time.frameCount;
-                    bool matchingDraw = HasOrder && lastSubmittedFrame == unchecked(frame - 1) &&
+                    bool matchingDraw = HasOrder && !TemporaryCoverage && lastSubmittedFrame == unchecked(frame - 1) &&
                         AppliedSplatBudget == feedback.Limit(splatBudget) &&
                         AppliedPixelBudget == feedback.LimitPixels(pixelBudget);
                     feedback.Sample(frame, timing.GpuSeconds, timing.RefreshHz, matchingDraw);
@@ -652,28 +736,137 @@ namespace SplatXR
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }
 
+            // Use this optional mask only for the plain static shader. Crop,
+            // portals, effect shaders and pixel caps retain live selection.
+            // Complete one live selection before preparing detail. The library
+            // can then switch scenes even while the head keeps moving.
+            bool displayedValid = false;
+            if (detailViews != null && HasOrder && !requireLive && AllowDetailViews && baseShader && !pair && !crop &&
+                !camera.orthographic && preciseDistance && denseProxies && trimEdges && backdropStart <= 0f &&
+                pixelBudget <= 0f && source.GetFloat(TransparencyId) == 1f)
+                view.Detail = QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
+                    view.Stereo, view.Lod.Near, view.Lod.Far, splatBudget, displayedDetail, out displayedValid);
+
+            // If a teleport leaves both the prepared region and the previous
+            // live view, use a complete proxy level for this scan. The
+            // small, prepacked array belongs to the main thread after the
+            // first detail publication. The live worker uses separate storage.
+            bool CanDrawCoarse() => !pair && !crop && !camera.orthographic && baseShader &&
+                denseProxies && trimEdges && backdropStart <= 0f && pixelBudget <= 0f &&
+                source.GetFloat(TransparencyId) == 1f && coarseOrder != null &&
+                (splatBudget <= 0 || coarseOrder.Count <= splatBudget);
+            void UseCoverage()
+            {
+                if (!CanDrawCoarse())
+                {
+                    ClearOrder();
+                    return;
+                }
+                double begin = Time.realtimeSinceStartupAsDouble;
+                int count = coarseOrder.Sort(view.Matrix, view.Eye);
+                SetOrder(view, count, (float)((Time.realtimeSinceStartupAsDouble - begin) * 1000),
+                    begin, coarseOrder.Order);
+            }
+
+            // Enter with a detail worker or no worker. Only reuse a completed
+            // live result. A reserve job in progress invalidates liveCount.
+            void ReturnToLive()
+            {
+                view.Detail = null;
+                hasView = false;
+                if (requireLive) return;
+                requireLive = true;
+                transitionRadius = displayedDetail?.Radius ?? 0f;
+                if (liveCount > 0 && liveView.CanCover(view, transitionRadius))
+                {
+                    if (displayedDetail != null) SetOrder(liveView, liveCount, liveMs, liveStarted);
+                }
+                else UseCoverage();
+            }
+
+            if (reserve != null && reserve.IsCompleted)
+            {
+                liveCount = reserve.GetAwaiter().GetResult();
+                reserve = null;
+                liveView = reserveView;
+                liveMs = reserveMs;
+                liveStarted = reserveStarted;
+                if (requireLive && liveCount > 0 && liveView.CanCover(view, transitionRadius))
+                    SetOrder(liveView, liveCount, liveMs, liveStarted);
+            }
+            if (TemporaryCoverage && !CanDrawCoarse()) ClearOrder();
+            if (requireLive && HasOrder && !TemporaryCoverage && !liveView.CanCover(view, transitionRadius))
+                UseCoverage();
+            if (displayedDetail != null && !displayedValid) ReturnToLive();
+
             if (pending != null && pending.IsCompleted)
             {
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
-                // An in-flight stationary selection might omit splats moving into view.
-                if (motion.Kind == Effect.Static || lastView.Motion.Kind == motion.Kind)
-                    PublishOrder(count);
+                if (lastView.Detail != null && lastView.Detail != view.Detail)
+                {
+                    // In overlapping regions the best view can change on each
+                    // frame. Publish a still-valid result, then sort the new
+                    // winner. Otherwise force a live order before retrying.
+                    bool valid = false;
+                    if (view.Detail != null)
+                        QuestDetailMatch.Find(detailViews, view.Matrix, view.Eye, view.Left, view.Right,
+                            view.Stereo, view.Lod.Near, view.Lod.Far, splatBudget, lastView.Detail, out valid);
+                    if (valid) SetOrder(lastView, count, workerMs, startedAt);
+                    else ReturnToLive();
+                }
+                else if (requireLive && !lastView.CanFinishTransition(view))
+                {
+                    // A second jump or limit change overtook the live job.
+                    // Retry immediately without touching the displayed buffer.
+                    hasView = false;
+                }
+                else if (motion.Kind == Effect.Static || lastView.Motion.Kind == motion.Kind)
+                {
+                    if (detailViews != null && lastView.Detail == null)
+                    {
+                        requireLive = false;
+                        liveView = lastView;
+                        liveCount = count;
+                        liveStarted = startedAt;
+                        liveMs = workerMs;
+                    }
+                    SetOrder(lastView, count, workerMs, startedAt);
+                }
             }
 
             double now = Time.realtimeSinceStartupAsDouble;
-            if (pending == null && (!hasView || !motion.Matches(lastView.Motion) ||
-                (now - startedAt >= interval && !view.Matches(lastView))))
+            if (pending == null && (view.Detail != null || reserve == null) &&
+                (!hasView || view.Detail != lastView.Detail || !motion.Matches(lastView.Motion) ||
+                (now - startedAt >= interval && !view.SamePrepared(lastView) && !view.Matches(lastView))))
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
                 // The worker never touches a camera, material, mesh or graphics buffer.
-                ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
-                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
+                if (view.Detail == null)
+                {
+                    ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
+                    if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
+                }
                 startedAt = now;
                 view.InverseCropRotation = crop ? Quaternion.Inverse(Quaternion.Euler(rotation)) : Quaternion.identity;
                 lastView = view;
                 hasView = true;
                 pending = Task.Run(Select);
+            }
+
+            // Once prepared details are visible, refresh a stale live fallback
+            // in parallel. The detail sorter never reads the live planes,
+            // planner or order. Do not refresh for small head movements.
+            if (displayedDetail != null && view.Detail != null && reserve == null &&
+                (pending == null || lastView.Detail != null) && !liveView.CanCover(view, view.Detail.Radius))
+            {
+                liveCount = 0;
+                reserveView = view;
+                reserveView.Detail = null;
+                ExtractPlanes(view.Left, left, hint.Limits(lp, false), motion);
+                if (view.Stereo) ExtractPlanes(view.Right, right, hint.Limits(rp, false), motion);
+                reserveStarted = now;
+                reserve = Task.Run(PrepareReserve);
             }
 
             // Rain starts fully transparent. Never show the completed model
@@ -743,17 +936,31 @@ namespace SplatXR
             }
         }
 
-        private void PublishOrder(int count)
+        private void ClearOrder()
         {
-            orderMotion = lastView.Motion;
+            displayedDetail = null;
+            TemporaryCoverage = false;
+            orderCount = orderProxyCount = 0;
+            EstimatedPixels = SelectionMs = 0;
+            OverBudget = false;
+            displayedAt = 0;
+            HasOrder = false;
+        }
+
+        private void SetOrder(in View finished, int count, float ms, double started, int[] coarse = null)
+        {
+            TemporaryCoverage = coarse != null;
+            orderMotion = finished.Motion;
             orderCount = count;
-            AppliedSplatBudget = lastView.Lod.SplatBudget;
-            AppliedPixelBudget = lastView.Lod.PixelBudget;
-            orderProxyCount = selection.ProxyCount;
-            EstimatedPixels = selection.EstimatedPixels;
-            OverBudget = selection.OverBudget;
-            SelectionMs = workerMs;
-            displayedAt = startedAt;
+            AppliedSplatBudget = finished.Lod.SplatBudget;
+            AppliedPixelBudget = finished.Lod.PixelBudget;
+            displayedDetail = finished.Detail;
+            var order = coarse ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
+            orderProxyCount = TemporaryCoverage ? count : displayedDetail?.ProxyCount ?? selection.ProxyCount;
+            EstimatedPixels = TemporaryCoverage ? 0f : displayedDetail?.QuadPixels ?? selection.EstimatedPixels;
+            OverBudget = !TemporaryCoverage && displayedDetail == null && selection.OverBudget;
+            SelectionMs = ms;
+            displayedAt = started;
             if (count > 0)
             {
                 using (UploadMarker.Auto())
@@ -764,11 +971,11 @@ namespace SplatXR
                     if (orders[front] == null || orders[front].count < count)
                     {
                         var replacement = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
-                            selection.Order.Length, sizeof(uint));
+                            order.Length, sizeof(uint));
                         orders[front]?.Dispose();
                         orders[front] = replacement;
                     }
-                    orders[front].SetData(selection.Order, 0, 0, count);
+                    orders[front].SetData(order, 0, 0, count);
                     properties.SetInteger(OrderCountId, count);
                     properties.SetBuffer(OrderId, orders[front]);
                 }
@@ -807,14 +1014,56 @@ namespace SplatXR
             return new Bounds(center, width * 2);
         }
 
+        private int SelectLive(in View snapshot) =>
+            selection.Select(snapshot.Matrix, snapshot.Eye, left, snapshot.Stereo ? right : null,
+                snapshot.Padding, snapshot.Crop, snapshot.CropMin, snapshot.CropMax,
+                snapshot.InverseCropRotation, snapshot.Lod, snapshot.PreciseDistance, snapshot.Motion.RadiusScale);
+
+        private int PrepareReserve()
+        {
+            using (SelectMarker.Auto())
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                int count = SelectLive(reserveView);
+                reserveMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - start) *
+                    1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                return count;
+            }
+        }
+
         private int Select()
         {
             using (SelectMarker.Auto())
             {
                 var start = System.Diagnostics.Stopwatch.GetTimestamp();
-                int count = selection.Select(lastView.Matrix, lastView.Eye, left, lastView.Stereo ? right : null,
-                    lastView.Padding, lastView.Crop, lastView.CropMin, lastView.CropMax,
-                    lastView.InverseCropRotation, lastView.Lod, lastView.PreciseDistance, lastView.Motion.RadiusScale);
+                int count;
+                if (lastView.Detail == null)
+                {
+                    count = SelectLive(lastView);
+                }
+                else
+                {
+                    if (workerDetail != lastView.Detail)
+                    {
+                        if (coarseOrder == null)
+                        {
+                            int n = detailViews.OriginalCount;
+                            int capacity = detailViews.Capacity;
+                            foreach (var item in detailViews.Items)
+                                capacity = Math.Min(capacity, item.Ids.Length);
+                            int step = QuestAnchorBlocks.CoarseStride(n, capacity);
+                            var fallback = new QuestAnchorOrder((n + step - 1) / step);
+                            QuestAnchorBlocks.Coarse(n, step, fallback.Order);
+                            fallback.SetSource(fallback.Order, detailCenters, fallback.Order.Length);
+                            coarseOrder = fallback;
+                        }
+                        detailOrder ??= new QuestAnchorOrder(detailViews.Capacity);
+                        var ids = lastView.Detail.Ids;
+                        detailOrder.SetSource(ids, detailCenters, ids.Length);
+                        workerDetail = lastView.Detail;
+                    }
+                    count = detailOrder.Sort(lastView.Matrix, lastView.Eye);
+                }
                 workerMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - start) *
                     1000.0 / System.Diagnostics.Stopwatch.Frequency);
                 return count;

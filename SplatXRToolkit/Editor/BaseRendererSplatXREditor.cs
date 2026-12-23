@@ -254,7 +254,12 @@ namespace SplatXR
                             EditorGUILayout.LabelField("Applied Pixel Budget", $"{renderer.QuestAppliedPixelBudget * 1e-6f:F2} MP");
                     }
                     EditorGUILayout.LabelField("Proxy Splats", $"{renderer.QuestProxyCount:N0}");
-                    EditorGUILayout.LabelField(new GUIContent("Estimated Quad Pixels", "Total projected quad area across both eyes, including overlap."),
+                    var projection = renderer.QuestUsesPreparedDetail
+                        ? new GUIContent("Baked Stereo Quad Pixels", "Reference estimate at the prepared pose, lens and resolution. Live drawing cost can differ.")
+                        : new GUIContent("Estimated Quad Pixels", "Total projected quad area across both eyes, including overlap.");
+                    if (renderer.QuestUsesTemporaryCoverage)
+                        EditorGUILayout.LabelField("Temporary coarse view", "Waiting for live LoD");
+                    else EditorGUILayout.LabelField(projection,
                         new GUIContent($"{renderer.QuestEstimatedPixels / 1000000f:F2} MP"));
                     if (renderer.QuestOverBudget)
                         EditorGUILayout.HelpBox("The coarsest detail level exceeds the budget. The renderer keeps these splats to preserve coverage.", MessageType.Warning);

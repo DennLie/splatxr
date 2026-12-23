@@ -16,6 +16,12 @@ namespace SplatXR
         [Tooltip("File name in persistentDataPath/SplatXR. If empty, optionally open the first listed scene.")]
         public string initialFile;
         public bool loadFirstOnEnable = true;
+        [Tooltip("On load, also read the optional .sxrv file beside the .sxrq. Prepared static selections are used only inside their recorded views. Reload after enabling.")]
+        public bool usePreparedDetailViews;
+        public int PreparedDetailViewCount => Current?.DetailViewCount ?? 0;
+        public bool UsingPreparedDetailView => Current?.UsingDetailView ?? false;
+        public bool UsingTemporaryCoverage => Current?.TemporaryCoverage ?? false;
+        public string DetailViewWarning { get; private set; }
         [Min(.05f), Tooltip("Soft main-thread upload budget per frame. GPU allocation and one 16K record chunk can take longer.")]
         public float uploadBudgetMs = 1f;
         [Tooltip("Called with the new file name once its first selection is ready. Use to switch matching scene content.")]
@@ -35,14 +41,21 @@ namespace SplatXR
         private BaseRendererSplatXR owner;
         private string resumeFile;
         private bool suspended;
-        private Task<QuestScenePackage> reader;
+        private sealed class Loaded
+        {
+            public QuestScenePackage Scene;
+            public QuestDetailViews Views;
+            public string Warning;
+        }
+
+        private Task<Loaded> reader;
         private CancellationTokenSource cancellation;
         private Task retiring;
-        private QuestScenePackage data;
+        private Loaded data;
         private QuestSplatRenderer candidate;
         private Vector3[] nextCenters;
         private int[] nextIds, sourceIds;
-        private string nextContentId;
+        private string nextContentId, nextWarning;
 
         internal bool HasContent => IsLoading || Current != null;
         internal QuestSplatRenderer Current { get; private set; }
@@ -174,7 +187,7 @@ namespace SplatXR
             data = null;
             nextIds = null;
             nextCenters = null;
-            nextContentId = null;
+            nextContentId = nextWarning = null;
         }
 
         public void ClearScene()
@@ -191,9 +204,10 @@ namespace SplatXR
             sourceIds = null;
             CurrentFile = null;
             CurrentContentId = null;
+            DetailViewWarning = null;
         }
 
-        private static QuestScenePackage Read(string folder, string name, int limit, CancellationToken token)
+        private static Loaded Read(string folder, string name, int limit, bool loadViews, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             CheckFolder(folder);
@@ -201,7 +215,26 @@ namespace SplatXR
             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException("Select a regular .sxrq file.");
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return QuestScenePackage.Read(stream, token, limit);
+            var loaded = new Loaded { Scene = QuestScenePackage.Read(stream, token, limit) };
+            if (!loadViews) return loaded;
+
+            string companion = Path.ChangeExtension(path, ".sxrv");
+            if (!File.Exists(companion)) return loaded;
+            try
+            {
+                if ((File.GetAttributes(companion) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    throw new IOException("Detail views require a regular .sxrv file.");
+                using var sidecar = new FileStream(companion, FileMode.Open, FileAccess.Read, FileShare.Read);
+                loaded.Views = QuestDetailViews.Read(sidecar, loaded.Scene.ContentId, loaded.Scene.OriginalCount, token);
+            }
+            catch (Exception error) when (error is IOException || error is InvalidDataException ||
+                error is UnauthorizedAccessException || error is NotSupportedException)
+            {
+                // A missing, stale or damaged optional file must not block a healthy scene.
+                loaded.Warning = error.Message;
+            }
+            token.ThrowIfCancellationRequested();
+            return loaded;
         }
 
         private void Update()
@@ -236,7 +269,8 @@ namespace SplatXR
             string name = PendingFile, folder = FolderPath;
             cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
-            reader = Task.Run(() => Read(folder, name, limit, token), token);
+            bool loadViews = usePreparedDetailViews;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, token), token);
         }
 
         private void Fail(string message)
@@ -259,16 +293,18 @@ namespace SplatXR
                 {
                     if (candidate == null)
                     {
-                        candidate = new QuestSplatRenderer(source, data.OriginalCount, true, null,
-                            maxPageBytes: 128L * 1024 * 1024, prepared: data);
-                        nextCenters = data.Centers;
-                        nextIds = data.SourceIds;
-                        nextContentId = data.ContentId;
+                        candidate = new QuestSplatRenderer(source, data.Scene.OriginalCount, true, null,
+                            maxPageBytes: 128L * 1024 * 1024, prepared: data.Scene, detailViews: data.Views);
+                        nextCenters = data.Scene.Centers;
+                        nextIds = data.Scene.SourceIds;
+                        nextContentId = data.Scene.ContentId;
+                        nextWarning = data.Warning;
                         data = null;
                     }
                     if (candidate.PreparePackage(Mathf.Max(.05f, uploadBudgetMs)))
                     {
                         if (candidate.SplatShader != shader) candidate.SplatShader = shader;
+                        candidate.AllowDetailViews = usePreparedDetailViews;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                     }
                 }
@@ -285,6 +321,8 @@ namespace SplatXR
                     nextIds = null;
                     CurrentFile = PendingFile;
                     CurrentContentId = nextContentId;
+                    DetailViewWarning = nextWarning;
+                    nextWarning = null;
                     nextContentId = null;
                     PendingFile = null;
                     try { sceneChanged.Invoke(CurrentFile); }
@@ -296,6 +334,7 @@ namespace SplatXR
             try
             {
                 if (Current.SplatShader != shader) Current.SplatShader = shader;
+                Current.AllowDetailViews = usePreparedDetailViews;
                 owner.DrawQuest(Current, camera, source, left, right);
             }
             catch (Exception error)

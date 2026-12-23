@@ -1,0 +1,808 @@
+// Static anchor preparation for the 32-byte packed SXRQ layout. No scene objects or graphics calls.
+using System;
+using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace SplatXR
+{
+    internal static class QuestAnchorFit
+    {
+        public const string ProfileId = "spatial-blocks-v2";
+        const int MaxRecords = 3 * 4194304;
+        const int Step = 2;
+        const double Expansion = 1.95;
+        const float Radians = MathF.PI / 180f;
+
+        // All positions and axes are expressed in the same local space as the packed centers.
+        // A View represents a pinhole camera, looking in the positive Forward direction.
+        public readonly struct View
+        {
+            public readonly Vector3 Position, Right, Up, Forward;
+            public readonly float VerticalFovDegrees;
+
+            public View(Vector3 position, Vector3 right, Vector3 up, Vector3 forward, float verticalFovDegrees)
+            {
+                Position = position;
+                Right = right;
+                Up = up;
+                Forward = forward;
+                VerticalFovDegrees = verticalFovDegrees;
+            }
+        }
+
+        public sealed class Settings
+        {
+            public View Head = new View(Vector3.Zero, Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ, 75f);
+            // null adds two wider lateral probes. An empty array uses only the stereo pair.
+            public View[] Guards;
+            public int Width = 1056, Height = 1056;
+            public float IPD = .064f, Near = .05f, Far = 500f;
+            public int Budget = 280000;
+            // Limits apply to the sum of estimated clipped disk samples in both eyes.
+            // A positive explicit limit takes precedence. Zero plus AutoDiskBudget=false
+            // means only the count constraint applies.
+            public double MaxDiskPixels = 0;
+            public bool AutoDiskBudget = true;
+            // Check isolated contributors in both eyes and all configured guard views.
+            public bool ProtectCoverage = true;
+            public int MaxScratchMiB = 384;
+
+            internal Settings Snapshot()
+            {
+                var copy = (Settings)MemberwiseClone();
+                if (Guards != null)
+                {
+                    if (Guards.Length > 16) throw new ArgumentOutOfRangeException(nameof(Guards));
+                    copy.Guards = (View[])Guards.Clone();
+                }
+                return copy;
+            }
+        }
+
+        public sealed class Result
+        {
+            // Global packed-record IDs in ascending source-group start order. Sort for rendering.
+            public int[] SpatialIds;
+            public int Count => SpatialIds.Length;
+            public int OriginalCount, ProxyCount, CenterOriginals, CenterCount;
+            public int ExpandedGroups, ExpandedBlocks, InsertedOriginals, BaseCount, FullCount;
+            public int CoverageCandidates;
+            public double EstimatedDiskPixels, EstimatedQuadPixels, BaseDiskPixels, EffectiveDiskBudget;
+            public double BaseCoverage;
+            public bool AutoBudgetApplied;
+            public string Profile;
+            public long EstimatedScratchBytes;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        struct Record
+        {
+            public Vector3 Center;
+            public ushort R, G, B, A, XX, YX, YY, ZX, ZZ, ZY;
+        }
+
+        struct Sample
+        {
+            public float Quad, Disk, Visible, Peak, Mass;
+        }
+
+        struct Candidate
+        {
+            public int Id;
+            public float Quad, Disk;
+            public double Value;
+        }
+
+        struct CoveragePixel
+        {
+            public float KeptLight, BestLight;
+            public int Best;
+        }
+
+        struct Priority : IComparable<Priority>
+        {
+            public int Index, Children;
+            public double Value;
+            public int CompareTo(Priority other)
+            {
+                int order = other.Value.CompareTo(Value);
+                return order != 0 ? order : Index.CompareTo(other.Index);
+            }
+        }
+
+        static readonly float[] Half = DecodeTable();
+        static readonly float[] Scale = { 2.117582368135751e-22f, 5.551115123125783e-17f,
+            1.4551915228366852e-11f, 3.814697265625e-6f, 1f, 262144f, 68719476736f, 18014398509481984f };
+
+        static float[] DecodeTable()
+        {
+            var table = new float[65536];
+            for (int i = 0; i < table.Length; ++i)
+            {
+                int e = (i >> 10) & 31, m = i & 1023;
+                float v = e == 0 ? m / 16777216f :
+                    e == 31 ? float.NaN : BitConverter.Int32BitsToSingle(((e + 112) << 23) | (m << 13));
+                table[i] = i < 32768 ? v : -v;
+            }
+            return table;
+        }
+
+        static int Total(int n)
+        {
+            if (n <= 0 || n > MaxRecords)
+                throw new ArgumentOutOfRangeException(nameof(n));
+            int total = n + (n + 3) / 4 + (n + 15) / 16 + (n + 63) / 64;
+            if (total > MaxRecords) throw new ArgumentOutOfRangeException(nameof(n));
+            return total;
+        }
+
+        static bool Unit(Vector3 a) => MathF.Abs(a.LengthSquared() - 1f) < .0001f;
+        static bool Perpendicular(Vector3 a, Vector3 b) => MathF.Abs(Vector3.Dot(a, b)) < .0001f;
+        static bool Finite(float v) => !float.IsInfinity(v) && !float.IsNaN(v);
+
+        static void ValidateView(in View v)
+        {
+            if (!(v.VerticalFovDegrees >= 1 && v.VerticalFovDegrees <= 175) ||
+                !Finite(v.Position.LengthSquared()) || !Unit(v.Right) || !Unit(v.Up) || !Unit(v.Forward) ||
+                !Perpendicular(v.Right, v.Up) || !Perpendicular(v.Right, v.Forward) ||
+                !Perpendicular(v.Up, v.Forward))
+                throw new ArgumentException("Expected a finite camera with orthonormal axes and a 1 to 175 degree vertical FOV.");
+        }
+
+        static void ValidateSettings(Settings s)
+        {
+            if (s == null) throw new ArgumentNullException(nameof(s));
+            if (s.Budget < 1 || s.Budget > MaxRecords ||
+                s.Width < Step || s.Width > 8192 || s.Height < Step || s.Height > 8192 ||
+                !(s.Near > 0 && s.Far > s.Near && Finite(s.Far) && s.IPD >= 0 && Finite(s.IPD)) ||
+                !(s.MaxDiskPixels >= 0 && s.MaxDiskPixels < double.PositiveInfinity) ||
+                s.MaxScratchMiB <= 0 || (s.Guards != null && s.Guards.Length > 16))
+                throw new ArgumentOutOfRangeException(nameof(s), "Invalid resolution, camera limits, memory limit or budget.");
+            ValidateView(s.Head);
+            if (s.Guards != null)
+                for (int i = 0; i < s.Guards.Length; ++i) ValidateView(s.Guards[i]);
+        }
+
+        static int Extra(int budget) => (int)Math.Round(budget * Expansion);
+
+        // Conservative bound on managed storage allocated by this algorithm, including
+        // its result. Excludes caller-owned inputs, callbacks and runtime/JIT overhead.
+        public static long EstimateScratchBytes(int originalCount, int baseCount, int fullCount, Settings settings)
+        {
+            int proxyCount = Total(originalCount) - originalCount;
+            ValidateSettings(settings);
+            if (baseCount <= 0 || baseCount > originalCount || fullCount <= 0 || fullCount > originalCount)
+                throw new ArgumentException("Expected nonempty, nonoverlapping stereo selections.");
+            int candidates = Math.Min(originalCount, baseCount + Extra(settings.Budget));
+            int keep = Math.Min(candidates, settings.Budget);
+            long pixels = ((settings.Width + Step - 1) / Step) * ((settings.Height + Step - 1) / Step);
+            long coverage = settings.ProtectCoverage
+                ? 12L * settings.Width * settings.Height + 9L * candidates + 16L * keep : 0;
+            return 1048576L + coverage + 4L * (originalCount + proxyCount) + (originalCount + 255L) / 256 +
+                   4L * pixels + 20L * fullCount +
+                   40L * baseCount + 36L * candidates + 20L * keep;
+        }
+
+        static View Offset(in View v, float amount)
+        {
+            return new View(v.Position + v.Right * amount, v.Right, v.Up, v.Forward, v.VerticalFovDegrees);
+        }
+
+        static View Guard(in View head, int sign, float ipd)
+        {
+            float angle = sign * 7f * MathF.PI / 180f;
+            float c = MathF.Cos(angle), s = MathF.Sin(angle);
+            // Use eye separation as the unit reference. Changing the import
+            // scale must change the probe offset by the same factor.
+            float offset = .28f * (ipd / .064f);
+            return new View(head.Position + sign * offset * head.Right,
+                c * head.Right - s * head.Forward, head.Up, s * head.Right + c * head.Forward,
+                MathF.Min(175, head.VerticalFovDegrees + 17f));
+        }
+
+        static View[] Views(Settings s)
+        {
+            var result = new View[2 + (s.Guards == null ? 2 : s.Guards.Length)];
+            result[0] = Offset(s.Head, -.5f * s.IPD);
+            result[1] = Offset(s.Head, .5f * s.IPD);
+            if (s.Guards == null)
+            {
+                result[2] = Guard(s.Head, -1, s.IPD);
+                result[3] = Guard(s.Head, 1, s.IPD);
+            }
+            else Array.Copy(s.Guards, 0, result, 2, s.Guards.Length);
+            foreach (var v in result) ValidateView(v);
+            return result;
+        }
+
+        static void ValidateRecords(ReadOnlySpan<Record> records, CancellationToken token)
+        {
+            for (int i = 0; i < records.Length; ++i)
+            {
+                if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
+                ref readonly var r = ref records[i];
+                if (!Finite(r.Center.LengthSquared()) || r.A > 0x3c00 ||
+                    !Finite(Half[r.R] + Half[r.G] + Half[r.B]) ||
+                    !Finite(Half[r.XX] + Half[r.YX] + Half[r.YY] + Half[r.ZX] + Half[r.ZZ] + Half[r.ZY]))
+                    throw new InvalidDataException("Invalid center, alpha, color or covariance at record " + i + ".");
+            }
+        }
+
+        // A slot denotes a spatially ordered source record, not a file-level source ID.
+        static int GroupStart(int n, int id, out int count) =>
+            QuestAnchorBlocks.Start(n, id, out count, out _);
+
+        static int DistanceKey(float d)
+        {
+            if (!Finite(d)) throw new InvalidDataException("Unrepresentable camera-relative distance.");
+            int fine = (BitConverter.SingleToInt32Bits(d) >> 11) - (121 << 12);
+            int k = fine < 0 ? fine >> 5 : fine < 57344 ? fine : 57344 + ((fine - 57344) >> 5);
+            return Math.Min(65535, Math.Max(0, 3072 + k));
+        }
+
+        // Mono and native players can round the distance sum differently. Require
+        // one consistent convention per list, including stable ties in spatial order.
+        static void ValidateOrder(ReadOnlySpan<Record> records, ReadOnlySpan<int> order, int n,
+            Vector3 head, int[] lookup, bool full, CancellationToken token)
+        {
+            bool single = true, wide = true;
+            int previous = 65536, previousWide = 65536, slot = -1;
+            var levels = full ? null : new byte[(n + 255) / 256];
+            for (int i = 0; i < order.Length; ++i)
+            {
+                if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
+                int id = order[i];
+                if ((uint)id >= (uint)(full ? n : records.Length))
+                    throw new InvalidDataException("An input ID is outside the permitted range.");
+                int start = QuestAnchorBlocks.Start(n, id, out int length, out int stride);
+                if (full)
+                {
+                    if (lookup[id] != 0) throw new InvalidDataException("Duplicate original in the full selection.");
+                    lookup[id] = i + 1;
+                }
+                else
+                {
+                    int cell = start / 256;
+                    if (levels[cell] != 0 && levels[cell] != stride)
+                        throw new InvalidDataException("Expected a single base level per cell.");
+                    levels[cell] = (byte)stride;
+                    if (id < n && lookup[id] == 0)
+                        throw new InvalidDataException("Base original missing from the full stereo selection.");
+                    for (int j = start; j < start + length; ++j)
+                    {
+                        if (lookup[j] < 0) throw new InvalidDataException("Overlapping base groups.");
+                        lookup[j] = ~lookup[j];
+                    }
+                }
+                Vector3 p = records[id].Center - head;
+                int narrow = DistanceKey(p.X * p.X + p.Y * p.Y + p.Z * p.Z);
+                int broad = DistanceKey((float)((double)p.X * p.X + (double)p.Y * p.Y + (double)p.Z * p.Z));
+                single &= previous > narrow || (previous == narrow && slot < start);
+                wide &= previousWide > broad || (previousWide == broad && slot < start);
+                if (!single && !wide)
+                    throw new InvalidDataException("Expected precise far-to-near order with spatial ties.");
+                previous = narrow;
+                previousWide = broad;
+                slot = start;
+            }
+        }
+
+        // Form the projection-matrix scale before converting it to pixels.
+        static float Focal(in View view, int height) =>
+            (.5f * height) * (1f / MathF.Tan(.5f * view.VerticalFovDegrees * MathF.PI / 180f));
+
+        static float Clamp(float x) => MathF.Min(1f, MathF.Max(0f, x));
+
+        static float Angle(Vector3 delta, in View view)
+        {
+            float x = Vector3.Dot(view.Right, delta), y = Vector3.Dot(view.Up, delta);
+            return MathF.Atan2(MathF.Sqrt(x * x + y * y), Vector3.Dot(view.Forward, delta)) / Radians;
+        }
+
+        static float CenterWeight(Vector3 p, in View view, float strength)
+        {
+            float offset = Angle(p - view.Position, view) / 17f;
+            return 1f + strength * MathF.Exp(-offset * offset);
+        }
+
+        // Add front-to-back visibility on one shifted lattice. Only the two anchor
+        // eyes charge area. The other views defend against newly exposed silhouettes.
+        static double SampleView(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order,
+            Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
+            CancellationToken token, Candidate[] pool = null, bool[] chosen = null, CoveragePixel[] coverage = null)
+        {
+            bool inspect = coverage != null;
+            int grid = inspect ? 1 : Step;
+            int offset = (viewIndex + 1) % grid;
+            float shift = offset + .5f;
+            int width = (cfg.Width + grid - 1 - offset) / grid;
+            int height = (cfg.Height + grid - 1 - offset) / grid;
+            int count = width * height;
+            if (inspect) Array.Clear(coverage, 0, count);
+            else for (int i = 0; i < count; ++i) trans[i] = 1;
+            float focal = Focal(view, cfg.Height);
+            float ratio = Focal(cfg.Head, cfg.Height) / focal;
+            float scaleWeight = (2f * grid * grid / views) * ratio * ratio;
+            float scaleCost = ((float)cfg.Width * cfg.Height) / count;
+            for (int i = (inspect ? pool.Length : order.Length) - 1; i >= 0; --i)
+            {
+                if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                int id = inspect ? pool[i].Id : order[i];
+                ref readonly Record a = ref records[id];
+                Vector3 v = a.Center - view.Position;
+                float z = Vector3.Dot(v, view.Forward), alpha = Half[a.A];
+                if (z < cfg.Near || z > cfg.Far || alpha < 1f / 255f) continue;
+                float tx = Vector3.Dot(v, view.Right) / z, ty = Vector3.Dot(v, view.Up) / z;
+                float x = .5f * cfg.Width + tx * focal, y = .5f * cfg.Height + ty * focal;
+                float scale = Scale[(a.XX >> 15) | ((a.YY >> 15) << 1) | ((a.ZZ >> 15) << 2)] * focal / z;
+                float l00 = Half[a.XX & 32767], l10 = Half[a.YX], l11 = Half[a.YY & 32767];
+                float l20 = Half[a.ZX], l21 = Half[a.ZY], l22 = Half[a.ZZ & 32767];
+                Vector3 ax = view.Right - tx * view.Forward, ay = view.Up - ty * view.Forward;
+                Vector3 u = new Vector3(l00 * ax.X + l10 * ax.Y + l20 * ax.Z, l11 * ax.Y + l21 * ax.Z, l22 * ax.Z) * scale;
+                Vector3 w = new Vector3(l00 * ay.X + l10 * ay.Y + l20 * ay.Z, l11 * ay.Y + l21 * ay.Z, l22 * ay.Z) * scale;
+                float xx = u.LengthSquared() + .3f, xy = Vector3.Dot(u, w), yy = w.LengthSquared() + .3f;
+                float mean = .5f * (xx + yy), diff = .5f * (xx - yy);
+                float gap = MathF.Sqrt(MathF.Max(.1f, diff * diff + xy * xy));
+                if (!Finite(gap) || !Finite(mean) || !Finite(x) || !Finite(y))
+                    throw new InvalidDataException("Projected covariance or center exceeds finite range.");
+                if (mean <= gap) continue;
+                float big = MathF.Min(1024, MathF.Sqrt(8 * (mean + gap)));
+                float small = MathF.Min(1024, MathF.Sqrt(8 * (mean - gap)));
+                float ac = mean + gap - xx, len = MathF.Sqrt(xy * xy + ac * ac);
+                if (!Finite(len)) throw new InvalidDataException("Ellipse axis exceeds finite range.");
+                float c = len > 0 ? xy / len : 1, s = len > 0 ? ac / len : 0;
+                float boost = id < n ? 1 : 1 + 2 * Clamp((alpha - .70f) * 4);
+                float trim = MathF.Sqrt(Clamp(.25f * MathF.Log(MathF.Max(1f, 510 * alpha * boost)) + .00001f));
+                float dx = trim * (big * MathF.Abs(c) + small * MathF.Abs(s));
+                float dy = trim * (big * MathF.Abs(s) + small * MathF.Abs(c));
+                if (x + dx < 0 || y + dy < 0 || x - dx >= cfg.Width || y - dy >= cfg.Height) continue;
+                int x0 = Math.Max(0, (int)MathF.Ceiling((x - dx - shift) / grid));
+                int x1 = Math.Min(width, (int)MathF.Floor((x + dx - shift) / grid) + 1);
+                int y0 = Math.Max(0, (int)MathF.Ceiling((y - dy - shift) / grid));
+                int y1 = Math.Min(height, (int)MathF.Floor((y + dy - shift) / grid) + 1);
+                if (x0 >= x1 || y0 >= y1) continue;
+                if ((x1 - x0) * (y1 - y0) > 4096) token.ThrowIfCancellationRequested();
+                float energy = 0;
+                if (inspect)
+                {
+                    float color = Clamp(MathF.Max(Half[a.R], MathF.Max(Half[a.G], Half[a.B])));
+                    energy = color * (color * (color * .305306011f + .682171111f) + .012522878f);
+                    if (!chosen[i] && energy * alpha < .006f) continue;
+                }
+                int quad = 0, disk = 0;
+                float visible = 0, peak = 0, mass = 0;
+                for (int row = y0; row < y1; ++row)
+                {
+                    float py = row * grid + shift - y;
+                    for (int col = x0; col < x1; ++col)
+                    {
+                        float px = col * grid + shift - x;
+                        float l = (px * c + py * s) / big, m = (py * c - px * s) / small;
+                        if (MathF.Abs(l) > trim || MathF.Abs(m) > trim) continue;
+                        ++quad;
+                        float rho = l * l + m * m;
+                        if (rho > 1) continue;
+                        ++disk;
+                        int p = row * width + col;
+                        if (inspect && coverage[p].KeptLight >= .004f) continue;
+                        float opacity = alpha * MathF.Min(1, boost * MathF.Exp(-4 * rho));
+                        if (inspect)
+                        {
+                            ref CoveragePixel pixel = ref coverage[p];
+                            float light = energy * opacity;
+                            // Keep the best existing source separate from the sum of
+                            // the remaining selected contributions. A second trim can
+                            // otherwise displace the pixel's sole strong contributor.
+                            bool resident = pixel.BestLight > 0 && chosen[pixel.Best];
+                            if (chosen[i])
+                            {
+                                if (light >= .006f && (!resident || light > pixel.BestLight))
+                                {
+                                    if (resident) pixel.KeptLight += pixel.BestLight;
+                                    pixel.BestLight = light;
+                                    pixel.Best = i;
+                                }
+                                else pixel.KeptLight += light;
+                            }
+                            else if (!resident && light > pixel.BestLight)
+                            {
+                                pixel.BestLight = light;
+                                pixel.Best = i;
+                            }
+                            continue;
+                        }
+                        float wgt = trans[p] * opacity;
+                        trans[p] -= wgt;
+                        visible += wgt;
+                        peak = MathF.Max(peak, wgt);
+                        mass += opacity;
+                    }
+                }
+                if (inspect) continue;
+                ref Sample sample = ref sums[i];
+                if (viewIndex < 2)
+                {
+                    sample.Quad += quad * scaleCost;
+                    sample.Disk += disk * scaleCost;
+                }
+                sample.Visible += visible * scaleWeight;
+                sample.Peak = MathF.Max(sample.Peak, peak);
+                sample.Mass += mass * scaleWeight;
+            }
+            if (inspect) return 0;
+            double sum = 0;
+            for (int i = 0; i < count; ++i) sum += 1 - trans[i];
+            return sum / count;
+        }
+
+        // Reserve the strongest selected contributor if the others alone leave
+        // the pixel dim. Otherwise, when the entire selected sum is too low,
+        // promote one discarded candidate. Rebalance under the original limits.
+        static int Protect(ReadOnlySpan<Record> records, int n, Candidate[] pool, bool[] keep,
+            Settings cfg, View[] views, CancellationToken token)
+        {
+            var pixels = new CoveragePixel[cfg.Width * cfg.Height];
+            int bumped = 0;
+            for (int eye = 0; eye < views.Length; ++eye)
+            {
+                SampleView(records, n, default, cfg, views[eye], eye, views.Length, null, null, token, pool, keep, pixels);
+                for (int j = 0; j < pixels.Length; ++j)
+                {
+                    ref CoveragePixel pixel = ref pixels[j];
+                    if (pixel.KeptLight >= .004f || pixel.BestLight < .006f) continue;
+                    ref Candidate candidate = ref pool[pixel.Best];
+                    double floor = 32 + .32 * candidate.Disk;
+                    if (candidate.Value >= floor) continue;
+                    candidate.Value = floor;
+                    ++bumped;
+                }
+            }
+            return bumped;
+        }
+
+        static double Contrast(in Record a, in Record b)
+        {
+            return (MathF.Abs(Clamp(Half[a.R]) - Clamp(Half[b.R])) +
+                    MathF.Abs(Clamp(Half[a.G]) - Clamp(Half[b.G])) +
+                    MathF.Abs(Clamp(Half[a.B]) - Clamp(Half[b.B]))) / 3f;
+        }
+
+        // The original coverage map is indexed by global slot. The complement marks
+        // a slot claimed by a base group. An entry of ~0 was outside the full union.
+        static int RankGroups(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order, in View head,
+            int[] lookup, int[] position, Sample[] coarse, Sample[] fine, Priority[] ranking, CancellationToken token)
+        {
+            int eligible = 0;
+            for (int i = 0; i < order.Length; ++i)
+            {
+                if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                int id = order[i];
+                if (id < n) continue;
+                int first = QuestAnchorBlocks.Start(n, id, out int size, out int stride);
+                if (size <= 1 || first != QuestAnchorBlocks.Range(n, first, stride, out int parents, out _))
+                    continue;
+                // Retire the entire parent set together. At a frustum edge, some
+                // original slots may be outside the supplied full stereo union.
+                // They cannot be introduced and must not veto nearby visible detail.
+                double extraDisk = 0, benefit = 0;
+                int children = 0;
+                bool complete = true;
+                for (int k = 0; k < parents; ++k)
+                {
+                    int index = position[id - n + k] - 1;
+                    if (index < 0) { complete = false; break; }
+                    ref readonly Record parent = ref records[id + k];
+                    extraDisk -= coarse[index].Disk;
+                    double visible = 0, detail = 0, peak = 0;
+                    int start = first + k * stride;
+                    for (int j = start; j < start + size; ++j)
+                    {
+                        int at = ~lookup[j] - 1;
+                        if (at < 0) continue;
+                        ++children;
+                        ref Sample point = ref fine[at];
+                        extraDisk += point.Disk;
+                        visible += point.Visible;
+                        peak += point.Peak;
+                        detail += (float)(point.Visible * Contrast(records[j], parent));
+                    }
+                    benefit += (.08 * visible + detail + .03 * peak) * CenterWeight(parent.Center, head, 7f);
+                }
+                if (!complete || children <= parents || benefit <= 0) continue;
+                double work = children - parents + .01 * Math.Max(0, extraDisk);
+                ranking[eligible++] = new Priority { Index = i, Children = children, Value = benefit / work };
+            }
+            Array.Sort(ranking, 0, eligible);
+            return eligible;
+        }
+
+        static Candidate MakeCandidate(int id, int n, in Record rec, in Sample sample, in View head)
+        {
+            double interest = CenterWeight(rec.Center, head, 5f) * (id < n ? 1.4 : 1);
+            float prior = sample.Mass > 0 ? 1 : 2 * Half[rec.A];
+            return new Candidate {
+                Id = id, Disk = sample.Disk, Quad = sample.Quad,
+                Value = (sample.Visible + 2 * sample.Peak + .015f * prior) * interest
+            };
+        }
+
+        static Candidate[] Expand(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order,
+            int[] lookup, Sample[] coarse, Sample[] fine, Settings cfg, Result result, CancellationToken token)
+        {
+            var ranking = new Priority[order.Length];
+            var position = new int[records.Length - n];
+            for (int i = 0; i < order.Length; ++i)
+                if (order[i] >= n) position[order[i] - n] = i + 1;
+            int eligible = RankGroups(records, n, order, cfg.Head, lookup, position, coarse, fine, ranking, token);
+            int extra = 0, capacity = Extra(cfg.Budget);
+            var replace = new bool[order.Length];
+            for (int i = 0; i < eligible; ++i)
+            {
+                int parent = order[ranking[i].Index];
+                int first = QuestAnchorBlocks.Start(n, parent, out _, out int stride);
+                QuestAnchorBlocks.Range(n, first, stride, out int parents, out _);
+                int delta = ranking[i].Children - parents;
+                if (extra + delta > capacity) continue;
+                extra += delta;
+                for (int k = 0; k < parents; ++k) replace[position[parent - n + k] - 1] = true;
+                result.ExpandedGroups += parents;
+                ranking[result.ExpandedBlocks++] = ranking[i];
+            }
+            var pool = new Candidate[order.Length + extra];
+            int next = 0;
+            for (int i = 0; i < order.Length; ++i)
+            {
+                if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                if (replace[i]) continue;
+                int id = order[i];
+                pool[next++] = MakeCandidate(id, n, records[id], coarse[i], cfg.Head);
+            }
+            // Stable input order breaks ties in the final selection. The unexpanded
+            // candidates precede the newly introduced children, grouped by level.
+            for (int level = 4; level <= 64; level *= 4)
+            for (int i = 0; i < result.ExpandedBlocks; ++i)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                int first = QuestAnchorBlocks.Start(n, order[ranking[i].Index], out _, out int stride);
+                if (stride != level) continue;
+                QuestAnchorBlocks.Range(n, first, stride, out _, out int end);
+                for (int j = first; j < end; ++j)
+                {
+                    int at = ~lookup[j] - 1;
+                    if (at < 0) continue;
+                    pool[next++] = MakeCandidate(j, n, records[j], fine[at], cfg.Head);
+                }
+            }
+            if (next != pool.Length) throw new InvalidDataException("Unexpected expansion length.");
+            return pool;
+        }
+
+        static double Median(double a, double b, double c)
+        {
+            if (a < b) return b < c ? b : Math.Max(a, c);
+            return a < c ? a : Math.Max(b, c);
+        }
+
+        static void Swap(double[] values, int i, int j)
+        {
+            double value = values[i];
+            values[i] = values[j];
+            values[j] = value;
+        }
+
+        // Partition only temporary scalar scores. The original spatial IDs never move.
+        // Returning the first index equal to the threshold avoids another counting pass.
+        static double Threshold(double[] values, int rank, out int greater, CancellationToken token)
+        {
+            int lo = 0, hi = values.Length - 1;
+            for (int depth = 0; ; ++depth)
+            {
+                token.ThrowIfCancellationRequested();
+                if (hi - lo < 24 || depth == 48)
+                {
+                    Array.Sort(values, lo, hi - lo + 1);
+                    double threshold = values[lo + hi - rank];
+                    greater = lo;
+                    for (int j = hi; j >= lo && values[j] > threshold; --j) ++greater;
+                    return threshold;
+                }
+                double pivot = Median(values[lo], values[(lo + hi) / 2], values[hi]);
+                int begin = lo, end = hi, i = lo;
+                while (i <= end)
+                {
+                    if (values[i] > pivot) Swap(values, begin++, i++);
+                    else if (values[i] < pivot) Swap(values, i, end--);
+                    else ++i;
+                }
+                if (rank < begin) hi = begin - 1;
+                else if (rank > end) lo = end + 1;
+                else { greater = begin; return pivot; }
+            }
+        }
+
+        static double Weight(in Candidate c, float scale) => c.Value / (1f + scale * c.Disk);
+
+        static double Select(Candidate[] pool, int requested, float scale, bool[] selected,
+            double[] scratch, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            int count = pool.Length;
+            int ties = 0;
+            double cut = -1;
+            if (requested < count)
+            {
+                for (int i = 0; i < count; ++i) scratch[i] = Weight(pool[i], scale);
+                cut = Threshold(scratch, requested - 1, out int greater, token);
+                ties = requested - greater;
+            }
+            double total = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                double v = Weight(pool[i], scale);
+                bool take = v > cut || (v == cut && ties-- > 0);
+                selected[i] = take;
+                if (take) total += pool[i].Disk;
+            }
+            return total;
+        }
+
+        static bool[] Trim(Candidate[] pool, Settings cfg, double limit, CancellationToken token)
+        {
+            int count = Math.Min(cfg.Budget, pool.Length);
+            var selected = new bool[pool.Length];
+            var scores = new double[pool.Length];
+            double total = Select(pool, count, 0f, selected, scores, token);
+            if (limit == 0 || total <= limit) return selected;
+
+            if (count < pool.Length)
+            {
+                float left = 0, right = 16;
+                for (int pass = 0; pass < 21; ++pass)
+                {
+                    float mid = (left + right) * .5f;
+                    double area = Select(pool, count, mid, selected, scores, token);
+                    if (area <= limit) right = mid;
+                    else left = mid;
+                }
+                total = Select(pool, count, right, selected, scores, token);
+                if (total <= limit) return selected;
+            }
+
+            // The requested count is a ceiling. Large, low-value contributors may
+            // still exceed the area budget even at the largest penalty.
+            var weakest = new Priority[count];
+            int length = 0;
+            for (int i = 0; i < pool.Length; ++i)
+            {
+                if (!selected[i] || pool[i].Disk <= 0) continue;
+                weakest[length++] = new Priority { Index = i, Value = -pool[i].Value / pool[i].Disk };
+            }
+            Array.Sort(weakest, 0, length);
+            for (int j = 0; j < length && total > limit; ++j)
+            {
+                int i = weakest[j].Index;
+                total -= pool[i].Disk;
+                selected[i] = false;
+            }
+            return selected;
+        }
+
+        static void Collect(ReadOnlySpan<Record> records, int n, int[] lookup, Candidate[] pool,
+            bool[] keep, Settings cfg, Result result, CancellationToken token)
+        {
+            Array.Clear(lookup, 0, lookup.Length);
+            int firstNew = result.BaseCount - result.ExpandedGroups;
+            for (int i = 0; i < pool.Length; ++i)
+            {
+                if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                if (!keep[i]) continue;
+                ref Candidate c = ref pool[i];
+                result.EstimatedDiskPixels += c.Disk;
+                result.EstimatedQuadPixels += c.Quad;
+                int start = GroupStart(n, c.Id, out _);
+                if (lookup[start] != 0) throw new InvalidDataException("Duplicate group start.");
+                lookup[start] = c.Id + 1;
+                if (i >= firstNew) ++result.InsertedOriginals;
+                if (c.Id < n) ++result.OriginalCount;
+                else ++result.ProxyCount;
+                if (Angle(records[c.Id].Center - cfg.Head.Position, cfg.Head) <= 15f)
+                {
+                    ++result.CenterCount;
+                    if (c.Id < n) ++result.CenterOriginals;
+                }
+            }
+            result.SpatialIds = new int[result.OriginalCount + result.ProxyCount];
+            if (result.Count == 0 || result.Count > cfg.Budget)
+                throw new InvalidOperationException("The budget cannot accommodate a nonempty selection.");
+            if (result.EffectiveDiskBudget > 0 &&
+                result.EstimatedDiskPixels > result.EffectiveDiskBudget + .001)
+                throw new InvalidOperationException("The area target could not be met.");
+            int next = 0, end = 0;
+            for (int slot = 0; slot < lookup.Length; ++slot)
+            {
+                if (lookup[slot] == 0) continue;
+                int id = lookup[slot] - 1;
+                int start = GroupStart(n, id, out int size);
+                if (start != slot || start < end) throw new InvalidDataException("Conflicting output groups.");
+                end = start + size;
+                result.SpatialIds[next++] = id;
+            }
+            if (next != result.Count) throw new InvalidDataException("Output count mismatch.");
+            QuestAnchorBlocks.Validate(n, result.SpatialIds);
+        }
+
+        static void Report(Action<string, float> progress, CancellationToken token, string label, float value)
+        {
+            token.ThrowIfCancellationRequested();
+            progress?.Invoke(label, value);
+            token.ThrowIfCancellationRequested();
+        }
+
+        public static Result Build(ReadOnlySpan<byte> packedRecords, int originalCount,
+            ReadOnlySpan<int> baseOrder, ReadOnlySpan<int> fullOrder, Settings settings,
+            Action<string, float> progress = null, CancellationToken cancellation = default)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian records required.");
+            if (packedRecords.Length != 32 * Total(originalCount))
+                throw new InvalidDataException("Packed record byte count does not match the number of originals.");
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+            Settings cfg = settings.Snapshot();
+            long bytes = EstimateScratchBytes(originalCount, baseOrder.Length, fullOrder.Length, cfg);
+            if (bytes > cfg.MaxScratchMiB * 1048576L)
+                throw new InvalidOperationException("Insufficient scratch memory budget for this anchor.");
+            var result = new Result {
+                Profile = ProfileId, EstimatedScratchBytes = bytes,
+                BaseCount = baseOrder.Length, FullCount = fullOrder.Length
+            };
+            var records = MemoryMarshal.Cast<byte, Record>(packedRecords);
+            if (records.Length != Total(originalCount)) throw new InvalidDataException("Unsupported record stride.");
+            Report(progress, cancellation, "Validating packed records and stereo orders", 0);
+            ValidateRecords(records, cancellation);
+            var lookup = new int[originalCount];
+            ValidateOrder(records, fullOrder, originalCount, cfg.Head.Position, lookup, true, cancellation);
+            ValidateOrder(records, baseOrder, originalCount, cfg.Head.Position, lookup, false, cancellation);
+            var views = Views(cfg);
+            var coarse = new Sample[baseOrder.Length];
+            var fine = new Sample[fullOrder.Length];
+            var trans = new float[((cfg.Width + Step - 1) / Step) * ((cfg.Height + Step - 1) / Step)];
+            for (int i = 0; i < views.Length; ++i)
+            {
+                Report(progress, cancellation, "Estimating base visibility", .08f + .16f * i / views.Length);
+                double coverage = SampleView(records, originalCount, baseOrder, cfg, views[i], i,
+                    views.Length, trans, coarse, cancellation);
+                if (i < 2) result.BaseCoverage += .5 * coverage;
+            }
+            for (int i = 0; i < coarse.Length; ++i) result.BaseDiskPixels += coarse[i].Disk;
+            result.AutoBudgetApplied = cfg.MaxDiskPixels == 0 && cfg.AutoDiskBudget;
+            // Empirical area cap. Preserve a larger share of the footprint where
+            // the two base views still have significant mean transmittance.
+            result.EffectiveDiskBudget = result.AutoBudgetApplied
+                ? result.BaseDiskPixels * (.58 + .24 * (1 - result.BaseCoverage)) : cfg.MaxDiskPixels;
+            if (result.AutoBudgetApplied && result.EffectiveDiskBudget <= 0)
+                throw new InvalidOperationException("No sampled stereo coverage to estimate an automatic disk budget.");
+            for (int i = 0; i < views.Length; ++i)
+            {
+                Report(progress, cancellation, "Estimating original detail", .24f + .46f * i / views.Length);
+                SampleView(records, originalCount, fullOrder, cfg, views[i], i, views.Length, trans, fine, cancellation);
+            }
+            Report(progress, cancellation, "Refining complete proxy groups", .70f);
+            var candidates = Expand(records, originalCount, baseOrder, lookup, coarse, fine, cfg, result, cancellation);
+            Report(progress, cancellation, "Balancing detail and fragment area", .82f);
+            var keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+            if (cfg.ProtectCoverage)
+            {
+                Report(progress, cancellation, "Checking isolated coverage across views", .86f);
+                result.CoverageCandidates = Protect(records, originalCount, candidates, keep, cfg, views, cancellation);
+                if (result.CoverageCandidates != 0)
+                    keep = Trim(candidates, cfg, result.EffectiveDiskBudget, cancellation);
+            }
+            Report(progress, cancellation, "Ordering spatial slots", .98f);
+            Collect(records, originalCount, lookup, candidates, keep, cfg, result, cancellation);
+            Report(progress, cancellation, "Anchor prepared", 1f);
+            return result;
+        }
+    }
+}

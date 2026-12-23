@@ -1,0 +1,174 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using UnityEngine;
+using Axes = System.Numerics.Vector3;
+
+namespace SplatXR
+{
+    internal static class QuestDetailViewBaker
+    {
+        [Serializable]
+        public struct Pose
+        {
+            public Vector3 Position;
+            public Vector3 Euler;
+        }
+
+        // Copy values and calculate projection planes on the editor thread.
+        // The worker needs neither scene objects nor a graphics context.
+        internal sealed class Plan
+        {
+            public readonly Pose Camera;
+            public readonly Quaternion Rotation;
+            public readonly float Padding, Radius, Degrees;
+            public readonly QuestAnchorFit.Settings Settings;
+            public readonly QuestLodView View;
+            public readonly Plane[] Left = new Plane[6], Right = new Plane[6];
+
+            public Plan(Pose camera, float fov, int width, int height, float eyeDistance, float near, float far,
+                float padding, float radius, float degrees, int budget, int pool, double diskPixels = 0)
+            {
+                if (!(width >= 64 && width <= 8192 && height >= 64 && height <= 8192 &&
+                    fov >= 10f && fov <= 160f && eyeDistance > 0 && eyeDistance <= 1000 &&
+                    near > 0 && far > near && far <= 1e8f && padding >= 0 && padding <= 1000 &&
+                    radius >= 0 && radius <= 1000 && degrees >= 0 && degrees <= 15 &&
+                    budget > 0 && budget <= QuestDetailViews.MaxPerView && pool >= budget &&
+                    pool <= QuestScenePackage.MaxRecords && diskPixels >= 0 && diskPixels <= 1e15 &&
+                    Mathf.Abs(camera.Position.x) <= 1e6f && Mathf.Abs(camera.Position.y) <= 1e6f &&
+                    Mathf.Abs(camera.Position.z) <= 1e6f && camera.Euler.sqrMagnitude <= 1e12f))
+                    throw new ArgumentException("Check the pose, clipping distances, image size and view budgets.");
+                Camera = camera;
+                Rotation = Quaternion.Euler(camera.Euler);
+                Padding = padding;
+                Radius = radius;
+                Degrees = degrees;
+                Axes Ax(Vector3 v) => new Axes(v.x, v.y, v.z);
+                Settings = new QuestAnchorFit.Settings
+                {
+                    Head = new QuestAnchorFit.View(Ax(camera.Position), Ax(Rotation * Vector3.right),
+                        Ax(Rotation * Vector3.up), Ax(Rotation * Vector3.forward), fov),
+                    Width = width, Height = height, IPD = eyeDistance, Near = near, Far = far,
+                    Budget = budget, MaxDiskPixels = diskPixels
+                };
+
+                var projection = Matrix4x4.Perspective(fov, (float)width / height, near, far);
+                var view = new QuestLodView
+                {
+                    SplatBudget = pool, HalfSize = new Vector2(width * .5f, height * .5f),
+                    Near = near, Far = far, PeripheralReduction = .7f, PrioritizeLocalDetail = true
+                };
+                Matrix4x4 head = Matrix4x4.TRS(camera.Position, Rotation, Vector3.one).inverse;
+                for (int i = 0; i < 2; ++i)
+                {
+                    Matrix4x4 eye = Matrix4x4.identity;
+                    eye.m22 = -1;
+                    eye.m03 = (i == 0 ? .5f : -.5f) * eyeDistance;
+                    Matrix4x4 clip = projection * (eye * head);
+                    var lod = new QuestLodEye(clip, projection);
+                    if (i == 0) view.Left = lod;
+                    else view.Right = lod;
+                    var guard = default(QuestTurn).Limits(projection, false);
+                    GeometryUtility.CalculateFrustumPlanes(QuestTurn.Expand(clip, guard), i == 0 ? Left : Right);
+                }
+                View = view;
+            }
+        }
+
+        internal static QuestDetailView Build(QuestScenePackage scene, Plan plan, out QuestAnchorFit.Result result,
+            Action<string, float> progress = null, CancellationToken token = default)
+        {
+            if (scene == null) throw new ArgumentNullException(nameof(scene));
+            if (plan == null) throw new ArgumentNullException(nameof(plan));
+            token.ThrowIfCancellationRequested();
+            var options = plan.Settings;
+            var picker = scene.Selection;
+            var view = plan.View;
+            progress?.Invoke("Selecting stereo candidates", 0);
+            int Select() => picker.Select(Matrix4x4.identity, plan.Camera.Position, plan.Left, plan.Right, plan.Padding,
+                false, default, default, Quaternion.identity, view, preciseDistance: true);
+
+            int count = Select();
+            if (count < 1 || picker.OverBudget || count > view.SplatBudget)
+                throw new InvalidOperationException("The view is empty or the candidate pool is too small for the LoD tree.");
+            var pool = new int[count];
+            Array.Copy(picker.Order, pool, count);
+            token.ThrowIfCancellationRequested();
+
+            // Disable local priority on the full pass. It cannot change a
+            // full-resolution result and clears the previous view's hysteresis.
+            view.SplatBudget = 0;
+            view.PrioritizeLocalDetail = false;
+            progress?.Invoke("Selecting all visible originals", .04f);
+            int full = Select();
+            if (full < 1) throw new InvalidOperationException("No visible originals in the prepared view.");
+            result = QuestAnchorFit.Build(MemoryMarshal.AsBytes(scene.Records.AsSpan()), scene.OriginalCount,
+                pool, picker.Order.AsSpan(0, full), options,
+                (step, t) => progress?.Invoke(step, .1f + .9f * t), token);
+            return new QuestDetailView(plan.Camera.Position, plan.Rotation, options.Head.VerticalFovDegrees,
+                options.Width, options.Height, options.IPD, options.Near, options.Far, plan.Radius, plan.Degrees,
+                (float)result.EstimatedQuadPixels, scene.OriginalCount, result.SpatialIds);
+        }
+
+        internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
+            Action<string, float> progress = null, CancellationToken token = default)
+        {
+            if (string.IsNullOrEmpty(file) || !file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Select a prepared .sxrq scene.", nameof(file));
+            if (plans == null || plans.Length < 1 || plans.Length > 32)
+                throw new ArgumentException("Choose 1 to 32 views.", nameof(plans));
+            string source = Path.GetFullPath(file);
+            string output = Path.ChangeExtension(source, ".sxrv");
+            if (File.Exists(output) && (!replace ||
+                (File.GetAttributes(output) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
+                throw new IOException("The detail file exists. Choose a regular file before replacing it.");
+            token.ThrowIfCancellationRequested();
+            progress?.Invoke("Reading the prepared scene", 0);
+            using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var scene = QuestScenePackage.Read(input, token);
+            var items = new QuestDetailView[plans.Length];
+            var results = new QuestAnchorFit.Result[plans.Length];
+            int total = 0;
+            for (int i = 0; i < items.Length; ++i)
+            {
+                token.ThrowIfCancellationRequested();
+                int index = i;
+                items[i] = Build(scene, plans[i], out results[i],
+                    (phase, t) => progress?.Invoke($"View {index + 1} of {items.Length} · {phase}",
+                        .04f + .91f * (index + t) / items.Length), token);
+                total += items[i].Ids.Length;
+                if (total > QuestDetailViews.MaxIds)
+                    throw new InvalidOperationException("The selected views exceed 4,194,304 IDs. Reduce the budget or number of views.");
+            }
+            var detail = new QuestDetailViews(scene.ContentId, scene.OriginalCount, items);
+            progress?.Invoke("Verifying the detail file", .96f);
+            token.ThrowIfCancellationRequested();
+            string temp = output + "." + Guid.NewGuid().ToString("N") + ".part";
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    created = true;
+                    detail.Write(stream);
+                    stream.Flush();
+                    stream.Position = 0;
+                    var check = QuestDetailViews.Read(stream, scene.ContentId, scene.OriginalCount, token);
+                    for (int i = 0; i < items.Length; ++i)
+                        if (!items[i].Ids.AsSpan().SequenceEqual(check.Items[i].Ids))
+                            throw new InvalidDataException("Detail verification failed.");
+                }
+                token.ThrowIfCancellationRequested();
+                if (replace && File.Exists(output)) File.Replace(temp, output, null);
+                else File.Move(temp, output);
+                created = false;
+            }
+            finally
+            {
+                if (created) File.Delete(temp);
+            }
+            return results;
+        }
+    }
+}

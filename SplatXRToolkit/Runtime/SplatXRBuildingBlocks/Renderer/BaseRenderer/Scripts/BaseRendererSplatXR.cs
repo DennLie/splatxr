@@ -95,6 +95,10 @@ namespace SplatXR
         public float QuestOrderAgeMs => ActiveRenderer?.OrderAgeMs ?? 0;
         public bool QuestLodActive => QuestRendererActive && ActiveRenderer.LodActive;
         public int QuestProxyCount => ActiveRenderer?.ProxyCount ?? 0;
+        // A prepared view reports the baker's stereo reference estimate. It is
+        // independent of the current render scale, gaze and screen resolution.
+        public bool QuestUsesPreparedDetail => ActiveRenderer?.UsingDetailView ?? false;
+        public bool QuestUsesTemporaryCoverage => ActiveRenderer?.TemporaryCoverage ?? false;
         public float QuestEstimatedPixels => ActiveRenderer?.EstimatedPixels ?? 0;
         public bool QuestOverBudget => ActiveRenderer?.OverBudget ?? false;
         public float QuestAppGpuMs => ActiveRenderer?.LastAppGpuMs ?? 0;

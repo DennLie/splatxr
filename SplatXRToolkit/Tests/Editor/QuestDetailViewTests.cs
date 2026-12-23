@@ -1,0 +1,283 @@
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading;
+using NUnit.Framework;
+using UnityEngine;
+
+namespace SplatXR.Tests
+{
+    public sealed class QuestDetailViewTests
+    {
+        private const int Source = 259;
+        private static readonly string Id = new string('a', 64);
+
+        private static QuestDetailView View(int[] ids, float x = 0f, float radius = .15f,
+            float fov = 90f, int n = Source)
+        {
+            return new QuestDetailView(new Vector3(x, 0f, 0f), Quaternion.identity, fov, 1056, 1056,
+                .064f, .01f, 1500f, radius, 6f, 130000f, n, ids);
+        }
+
+        private static QuestDetailViews Make() => new QuestDetailViews(Id, Source, new[]
+        {
+            View(new[] { Source, 16, Source + 8, 255, Source + 84 }),
+            View(new[] { 0, 3, 5, Source + 64 + 4, 257, 258 }, .2f),
+        });
+
+        private static byte[] Serialize(QuestDetailViews views)
+        {
+            using var buffer = new MemoryStream();
+            views.Write(buffer);
+            return buffer.ToArray();
+        }
+
+        private static QuestDetailViews Read(byte[] data, string id = null, int n = Source)
+        {
+            using var buffer = new MemoryStream(data);
+            return QuestDetailViews.Read(buffer, id ?? Id, n);
+        }
+
+        [Test]
+        public void CompanionRoundTripsMultipleViewsAndPartialCells()
+        {
+            var original = Make();
+            var bytes = Serialize(original);
+            var result = Read(bytes);
+            Assert.AreEqual(Id, result.ContentId);
+            Assert.AreEqual(2, result.Items.Length);
+            Assert.AreEqual(6, result.Capacity);
+            Assert.AreEqual(3, result.Items[0].ProxyCount);
+            Assert.AreEqual(1, result.Items[1].ProxyCount);
+            Assert.AreEqual(.2f, result.Items[1].Position.x);
+            foreach (var i in new[] { 0, 1 }) CollectionAssert.AreEqual(original.Items[i].Ids, result.Items[i].Ids);
+            CollectionAssert.AreEqual(bytes, Serialize(result));
+        }
+
+        [Test]
+        public void RejectsWrongSceneDamagedLengthAndCancellation()
+        {
+            var bytes = Serialize(Make());
+            Assert.Throws<InvalidDataException>(() => Read(bytes, new string('b', 64)));
+            Assert.Throws<InvalidDataException>(() => Read(bytes, Id, Source + 1));
+            Assert.Throws<InvalidDataException>(() => Read(new byte[8]));
+            using var canceled = new MemoryStream(bytes);
+            Assert.Throws<OperationCanceledException>(() =>
+                QuestDetailViews.Read(canceled, Id, Source, new CancellationToken(true)));
+            bytes[100] ^= 0x80;
+            Assert.Throws<InvalidDataException>(() => Read(bytes));
+            Assert.Throws<InvalidDataException>(() => new QuestDetailViews(Id, 260, Make().Items));
+        }
+
+        [TestCase(0, 1)]
+        [TestCase(4, 2)]
+        [TestCase(12, 0)]
+        [TestCase(12, 33)]
+        [TestCase(80, 0x7FC00000)]
+        [TestCase(108, 0x7FC00000)]
+        [TestCase(112, 0)]
+        [TestCase(144, int.MaxValue)]
+        [TestCase(148, -1)]
+        [TestCase(152, 3)]
+        public void RejectsInvalidFieldsEvenWhenTheChecksumMatches(int offset, int replacement)
+        {
+            var bytes = Serialize(Make());
+            BitConverter.GetBytes(replacement).CopyTo(bytes, offset);
+            using var sha = SHA256.Create();
+            sha.ComputeHash(bytes, 0, bytes.Length - 32).CopyTo(bytes, bytes.Length - 32);
+            Assert.Throws<InvalidDataException>(() => Read(bytes));
+        }
+
+        [Test]
+        public void RejectsDuplicateAndOverlappingGroupsAndUnknownIds()
+        {
+            foreach (var ids in new[] { Array.Empty<int>(), new[] { 1, 1 }, new[] { 1, 0 }, new[] { -1 },
+                new[] { Source + 87 }, new[] { Source, 3 }, new[] { 1, Source + 64 }, new[] { Source + 84, 257 },
+                new[] { Source + 80, Source + 65 }, new[] { Source + 86, Source + 84 } })
+                Assert.Throws<InvalidDataException>(() => View(ids));
+        }
+
+        [Test]
+        public void NeighboringProxyCanContainAnOriginalFromAnyOfFourSlots()
+        {
+            foreach (var ids in new[] {
+                new[] { Source, 15 }, new[] { 0, Source + 3 },
+                new[] { Source + 64, 63 }, new[] { 0, Source + 67 },
+                new[] { Source + 80, 255 }, new[] { 0, Source + 83 },
+                new[] { Source, Source + 65 }, new[] { Source + 64, Source + 63 } })
+                Assert.Throws<InvalidDataException>(() => View(ids));
+
+            Assert.AreEqual(2, View(new[] { Source + 1, Source + 3, 16 }).ProxyCount);
+            Assert.AreEqual(2, View(new[] { 63, Source + 68, Source + 69, 128 }).ProxyCount);
+            Assert.AreEqual(2, View(new[] { Source + 82, Source + 83, 256 }).ProxyCount);
+        }
+
+        [Test]
+        public void IncompleteRefinementBlocksDoNotExtendAcrossTheTail()
+        {
+            // 271 = 256 + 15. The last group of four proxies is short.
+            Assert.AreEqual(1, View(new[] { 271 + 84, 260 }, n: 271).ProxyCount);
+            Assert.AreEqual(1, View(new[] { 256, 271 + 87 }, n: 271).ProxyCount);
+            Assert.Throws<InvalidDataException>(() => View(new[] { 272 + 84, 260 }, n: 272));
+            Assert.Throws<InvalidDataException>(() => View(new[] { 256, 272 + 87 }, n: 272));
+        }
+
+        [TestCase(1)]
+        [TestCase(3)]
+        [TestCase(65)]
+        [TestCase(255)]
+        [TestCase(256)]
+        [TestCase(257)]
+        [TestCase(1025)]
+        public void ProxiesHaveTheSameSpansAsTheBaker(int n)
+        {
+            int id = n;
+            for (int first = 0; first < n; first += 256)
+                for (int step = 4; step <= 64; step *= 4)
+                    for (int i = first; i < Mathf.Min(first + 256, n); i += step)
+                    {
+                        int start = QuestAnchorBlocks.Start(n, id++, out int length, out int stride);
+                        Assert.AreEqual(step, stride);
+                        Assert.AreEqual(i, start);
+                        Assert.AreEqual(Math.Min(n - i, step), length);
+                    }
+            Assert.AreEqual(QuestScenePackage.RecordCount(n), id);
+        }
+
+        [TestCase(1)]
+        [TestCase(5)]
+        [TestCase(64)]
+        [TestCase(65)]
+        [TestCase(255)]
+        [TestCase(256)]
+        [TestCase(257)]
+        [TestCase(12345)]
+        public void TemporaryCoarseOrderCoversAllOriginalsOnce(int n)
+        {
+            foreach (int step in new[] { 4, 16, 64 })
+            {
+                var ids = new int[(n + step - 1) / step];
+                QuestAnchorBlocks.Coarse(n, step, ids);
+                Assert.AreEqual(ids.Length, QuestAnchorBlocks.Validate(n, ids));
+                int next = 0;
+                foreach (int id in ids)
+                {
+                    Assert.AreEqual(next, QuestAnchorBlocks.Start(n, id, out int count, out int stride));
+                    Assert.AreEqual(step, stride);
+                    next += count;
+                }
+                Assert.AreEqual(n, next);
+                if (step == 64) Assert.AreEqual(QuestScenePackage.RecordCount(n) - 1, ids[ids.Length - 1]);
+                Assert.Throws<ArgumentException>(() => QuestAnchorBlocks.Coarse(n, step, new int[ids.Length + 1]));
+            }
+            Assert.Throws<ArgumentException>(() => QuestAnchorBlocks.Coarse(n, 0, Array.Empty<int>()));
+        }
+
+        [TestCase(1, 1, 64)]
+        [TestCase(4, 2, 4)]
+        [TestCase(300, 100, 4)]
+        [TestCase(301, 100, 16)]
+        [TestCase(1201, 100, 64)]
+        [TestCase(720000, 720000, 4)]
+        [TestCase(720001, 720001, 16)]
+        [TestCase(2880001, 300000, 64)]
+        public void TemporaryLevelRespectsCompleteCellsAndHeadroom(int n, int capacity, int expected)
+        {
+            Assert.AreEqual(expected, QuestAnchorBlocks.CoarseStride(n, capacity));
+        }
+
+        private static Matrix4x4 Clip(float x, float degrees = 0f, float shift = 0f, float fov = 70f)
+        {
+            Matrix4x4 p = Matrix4x4.Perspective(fov, 1, .1f, 1000f);
+            p.m02 = shift;
+            return p * Matrix4x4.Scale(new Vector3(1, 1, -1)) *
+                Matrix4x4.TRS(new Vector3(x, 0, 0), Quaternion.Euler(0, degrees, 0), Vector3.one).inverse;
+        }
+
+        [Test]
+        public void UsesBothFrustaAndRejectsChangedProjectionAndClipRange()
+        {
+            var views = Make();
+            var l = Clip(-.032f, 0, .1f);
+            var r = Clip(.032f, 0, -.1f);
+            QuestDetailView Match(Matrix4x4 right, float near = .1f, float far = 1000f, int budget = 18) =>
+                QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero, l, right, true, near, far, budget);
+            Assert.AreSame(views.Items[0], Match(r));
+            Assert.AreSame(views.Items[0], Match(Clip(.032f, 3)));
+            Assert.IsNull(Match(Clip(.032f, 7)));
+            Assert.IsNull(Match(Clip(.032f, 0, -.55f)));
+            Assert.IsNull(Match(Clip(.032f, 0, 0, 110)));
+            Assert.IsNull(Match(l));
+            Matrix4x4 Custom(float near, float far) => Matrix4x4.Perspective(70, 1, near, far) *
+                Matrix4x4.Scale(new Vector3(1, 1, -1)) * Matrix4x4.Translate(new Vector3(-.032f, 0, 0));
+            Assert.AreSame(views.Items[0], Match(Custom(.2f, 900)));
+            Assert.IsNull(Match(Custom(.005f, 900)));
+            Assert.IsNull(Match(Custom(.1f, 2000)));
+            var damaged = r;
+            damaged.m23 = float.NaN;
+            Assert.IsNull(Match(damaged));
+            Assert.IsNull(Match(default));
+            Assert.IsNull(Match(Matrix4x4.Ortho(-1, 1, -1, 1, .1f, 20)));
+            Assert.IsNull(Match(r, .005f));
+            Assert.IsNull(Match(r, far: 1600));
+            Assert.IsNull(Match(r, budget: 4));
+            Assert.IsNull(Match(r, budget: 0));
+            Assert.IsNull(Match(r, budget: Source));
+        }
+
+        [Test]
+        public void RejectsDiagonalRotationOutsideThePreparedCone()
+        {
+            QuestDetailView Match(float degrees) => QuestDetailMatch.Find(Make(), Matrix4x4.identity,
+                Vector3.zero, Clip(0) * Matrix4x4.Rotate(Quaternion.AngleAxis(degrees, Vector3.one.normalized)),
+                default, false, .1f, 1000f, 18);
+            Assert.IsNotNull(Match(5.9f));
+            Assert.IsNull(Match(7f));
+        }
+
+        [Test]
+        public void MatchesTranslatedRotatedAndUniformlyScaledPackageOnlyInsideItsEnvelope()
+        {
+            var views = Make();
+            var model = Matrix4x4.TRS(new Vector3(1, 2, -3), Quaternion.Euler(5, 85, 2), 2 * Vector3.one);
+            var cameraFrame = Matrix4x4.TRS(new Vector3(1, 2, -3), Quaternion.Euler(5, 85, 2), Vector3.one);
+            QuestDetailView Match(float x, QuestDetailView last = null) =>
+                QuestDetailMatch.Find(views, model, model.MultiplyPoint3x4(new Vector3(x, 0, 0)),
+                    Clip(2f * x) * cameraFrame.inverse, default, false, .1f, 1000f, 8, last);
+            Assert.AreSame(views.Items[0], Match(0));
+            Assert.AreSame(views.Items[1], Match(.2f));
+            Assert.AreSame(views.Items[1], Match(.1f, views.Items[1]));
+            var chosen = QuestDetailMatch.Find(views, model, model.MultiplyPoint3x4(new Vector3(.145f, 0, 0)),
+                Clip(.29f) * cameraFrame.inverse, default, false, .1f, 1000f, 8, views.Items[0], out bool valid);
+            Assert.AreSame(views.Items[1], chosen);
+            Assert.IsTrue(valid);
+            Assert.IsNull(Match(.4f));
+            model.m01 += .1f;
+            Assert.IsNull(Match(.1f));
+            model = Matrix4x4.Scale(new Vector3(-1, 1, 1));
+            Assert.IsNull(Match(.1f));
+        }
+
+        [Test]
+        public void StableSortingUsesSpatialOrderAcrossTiesAndReplacesTheCachedInput()
+        {
+            var centers = new[] { Vector3.right, Vector3.left, Vector3.up, Vector3.back, Vector3.forward * 2 };
+            int[] mask = { 2, 1, 3, 4 };
+            var sorter = new QuestAnchorOrder(5);
+            sorter.SetSource(mask, centers, 4);
+            Assert.AreEqual(4, sorter.Sort(Matrix4x4.identity, Vector3.zero));
+            Assert.IsFalse(sorter.Reused);
+            CollectionAssert.AreEqual(new[] { 4, 2, 1, 3 }, new ArraySegment<int>(sorter.Order, 0, 4));
+            sorter.Sort(Matrix4x4.identity, Vector3.zero);
+            Assert.IsTrue(sorter.Reused);
+            sorter.Sort(Matrix4x4.identity, .2f * Vector3.right);
+            Assert.IsFalse(sorter.Reused);
+            CollectionAssert.AreEqual(new[] { 4, 1, 2, 3 }, new ArraySegment<int>(sorter.Order, 0, 4));
+            sorter.SetSource(new[] { 0, 4 }, centers, 2);
+            sorter.Sort(Matrix4x4.identity, .2f * Vector3.right);
+            Assert.IsFalse(sorter.Reused);
+            CollectionAssert.AreEqual(new[] { 4, 0 }, new ArraySegment<int>(sorter.Order, 0, 2));
+            Assert.Throws<ArgumentException>(() => sorter.SetSource(new[] { 6 }, centers, 1));
+        }
+    }
+}

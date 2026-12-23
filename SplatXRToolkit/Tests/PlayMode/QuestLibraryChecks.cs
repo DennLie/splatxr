@@ -122,6 +122,280 @@ namespace SplatXR.Tests
             }
         }
 
+        private string AddViews(string package, string source, bool two = false)
+        {
+            QuestScenePackage data;
+            using (var stream = File.OpenRead(Path.Combine(library.FolderPath, source)))
+                data = QuestScenePackage.Read(stream);
+            string path = Path.ChangeExtension(Path.Combine(library.FolderPath, package), ".sxrv");
+            using var dest = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            created.Add(path);
+            // Original 0 is stored in the second spatial slot. The live
+            // selection at a limit of 1 resolves the pair to a proxy.
+            var fixedView = new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129,
+                .064f, .01f, 1300, .11f, 6, 1000, data.OriginalCount, new[] { 1 });
+            var items = two ? new[] { fixedView, new QuestDetailView(.2f * Vector3.right,
+                Quaternion.identity, 85, 129, 129, .064f, .01f, 1300, .11f, 6, 2000,
+                data.OriginalCount, new[] { 0 }) } : new[] { fixedView };
+            new QuestDetailViews(data.ContentId, data.OriginalCount, items).Write(dest);
+            return path;
+        }
+
+        private void EnableViews()
+        {
+            library.usePreparedDetailViews = true;
+            renderer.questSplatBudget = 1;
+            renderer.questTrimEdges = renderer.questPreciseRoomSort = renderer.questDenseProxies = true;
+            library.initialFile = red;
+            scene.SetActive(true);
+        }
+
+        [UnityTest]
+        public IEnumerator PreparedSelectionReturnsToLiveLodForMotionCapsAndCropping()
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.CurrentFile == red && library.UsingPreparedDetailView);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            Assert.IsNull(library.DetailViewWarning);
+            Assert.IsTrue(renderer.QuestUsesPreparedDetail);
+            Assert.AreEqual(1000f, renderer.QuestEstimatedPixels);
+            Assert.AreEqual(0, library.Current.ProxyCount);
+            yield return null;
+            Assert.Greater(Sample().r, .85f);
+            camera.transform.position = new Vector3(.2f, 0, 0);
+            yield return WaitFor(() => !library.UsingPreparedDetailView);
+            Assert.AreEqual(1, library.Current.ProxyCount);
+            Assert.IsFalse(renderer.QuestUsesPreparedDetail);
+            camera.transform.position = Vector3.zero;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            renderer.questPixelBudget = .2f;
+            yield return WaitFor(() => !library.UsingPreparedDetailView);
+            renderer.questPixelBudget = 0;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            renderer.SetCroppingEnabled(true);
+            yield return WaitFor(() => !library.UsingPreparedDetailView);
+            renderer.SetCroppingEnabled(false);
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            renderer.questSplatBudget = 0;
+            yield return WaitFor(() => !library.UsingPreparedDetailView && !library.UsingTemporaryCoverage &&
+                library.Current.AppliedSplatBudget == 0);
+            Assert.AreEqual(0, library.Current.ProxyCount);
+            Assert.AreEqual(2, library.Current.SubmittedCount);
+        }
+
+        [UnityTest]
+        public IEnumerator AlternatingViewsCanLoadAndRestoreAFullLiveOrder()
+        {
+            AddViews(red, red, true);
+            EnableViews();
+            for (int i = 0; i < 90 && library.CurrentFile == null; ++i)
+            {
+                camera.transform.position = i % 2 == 0 ? Vector3.zero : .2f * Vector3.right;
+                yield return null;
+            }
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.AreEqual(2, library.PreparedDetailViewCount);
+            camera.transform.position = Vector3.zero;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void UpdateOrder(int budget) => active.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, budget, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true, submit: false);
+            camera.transform.position = .2f * Vector3.right;
+            UpdateOrder(1);
+            Assert.IsFalse(library.UsingPreparedDetailView, "stale detail after leaving its envelope");
+            Assert.AreEqual(1, active.ProxyCount, "the live order should cover this step without a blank frame");
+            for (int i = 0; i < 12; ++i)
+            {
+                camera.transform.position = i % 2 == 0 ? Vector3.zero : .2f * Vector3.right;
+                UpdateOrder(1);
+                Assert.AreEqual(1, active.SubmittedCount);
+                yield return null;
+            }
+            camera.transform.position = .2f * Vector3.right;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            camera.transform.position = 10f * Vector3.right;
+            UpdateOrder(1);
+            Assert.IsFalse(library.UsingPreparedDetailView);
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.AreEqual(1, active.ProxyCount);
+            Assert.IsTrue(active.TemporaryCoverage);
+            Assert.IsTrue(renderer.QuestUsesTemporaryCoverage);
+            Assert.AreEqual(0, renderer.QuestEstimatedPixels);
+            camera.transform.position = Vector3.zero;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            Assert.IsFalse(renderer.QuestUsesTemporaryCoverage);
+        }
+
+        // Finish the tiny worker without letting the library consume its
+        // result yet. The next Render call supplies a different pose.
+        private static void FinishSelection(QuestSplatRenderer active)
+        {
+            var field = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var job = (System.Threading.Tasks.Task)field.GetValue(active);
+            Assert.IsNotNull(job);
+            Assert.IsTrue(job.Wait(5000), "worker timeout");
+        }
+
+        [UnityTest]
+        public IEnumerator LiveJobAtDistantPositionCannotEraseCoverageOnReturn()
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Move(float x, bool crop = false)
+            {
+                camera.transform.position = x * Vector3.right;
+                active.Render(camera, material, scene.transform, .033f, 0, crop,
+                    Vector3.one * 10, Vector3.one * 11, default, 1, 0, trimEdges: true,
+                    denseProxies: true, preciseDistance: true, submit: false);
+            }
+            Move(10f);
+            Assert.IsTrue(active.TemporaryCoverage);
+            FinishSelection(active);
+            Move(0);
+            Assert.IsTrue(active.TemporaryCoverage, "a stale empty result replaced coverage");
+            Assert.AreEqual(1, active.SubmittedCount);
+            FinishSelection(active);
+            Move(0);
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.IsFalse(active.TemporaryCoverage);
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            // A new crop must not expose the pending, uncropped live order.
+            Move(.32f);
+            FinishSelection(active);
+            Move(0, true);
+            Assert.AreEqual(0, active.SubmittedCount);
+            FinishSelection(active);
+            Move(0, true);
+            Assert.IsTrue(active.HasOrder, "a valid empty selection must still be published");
+            Assert.AreEqual(0, active.SubmittedCount);
+        }
+
+        [UnityTest]
+        public IEnumerator OverlappingViewsCanPublishDespiteSmallPoseFluctuations()
+        {
+            AddViews(red, red, true);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Move(float x)
+            {
+                camera.transform.position = x * Vector3.right;
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            Assert.AreEqual(1000f, active.EstimatedPixels);
+            // At radius 0.11 the preference bonus shifts the crossing
+            // from 0.1 to 0.10242. Both positions fit both views.
+            Move(.105f);
+            FinishSelection(active);
+            Move(.101f);
+            Assert.AreEqual(2000f, active.EstimatedPixels, "valid completed view was discarded");
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.IsTrue(active.UsingDetailView);
+        }
+
+        [UnityTest]
+        public IEnumerator LiveReserveRefreshesBeforeCrossingAPreparedViewBoundary()
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Turn(float angle)
+            {
+                camera.transform.rotation = Quaternion.Euler(0, angle, 0);
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            var field = typeof(QuestSplatRenderer).GetField("reserve",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            System.Threading.Tasks.Task Reserve() => (System.Threading.Tasks.Task)field.GetValue(active);
+            Turn(1);
+            Assert.IsNull(Reserve(), "a small turn should keep the existing reserve");
+            Turn(5);
+            Assert.IsTrue(active.UsingDetailView);
+            Assert.IsNotNull(Reserve(), "turning away from the last live pose must refresh the fallback");
+            Assert.IsTrue(Reserve().Wait(5000));
+            Turn(6.5f);
+            Assert.IsNull(Reserve());
+            Assert.IsFalse(active.UsingDetailView);
+            Assert.IsFalse(active.TemporaryCoverage, "a nearby live order was available");
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.AreEqual(1, active.ProxyCount);
+            FinishSelection(active);
+            Turn(6.5f);
+            Assert.IsTrue(active.HasOrder);
+            Assert.IsNull(Reserve());
+        }
+
+        [UnityTest]
+        public IEnumerator CompanionLoadIsOptInAndDamagedOrUnrelatedFilesUseRegularViews()
+        {
+            var path = AddViews(red, red);
+            AddViews(green, red);
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsFalse(library.UsingPreparedDetailView);
+            library.usePreparedDetailViews = true;
+            library.LoadScene(green);
+            yield return WaitFor(() => library.CurrentFile == green);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsNotEmpty(library.DetailViewWarning);
+            Assert.IsNull(library.LastError);
+            yield return null;
+            Assert.Greater(Sample().g, .9f);
+            File.WriteAllBytes(path, new byte[8]);
+            library.LoadScene(red);
+            yield return WaitFor(() => library.CurrentFile == red);
+            Assert.IsNotEmpty(library.DetailViewWarning);
+            Assert.IsNull(library.LastError);
+            Assert.IsFalse(library.UsingPreparedDetailView);
+            File.Delete(path);
+            library.LoadScene(red);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.DetailViewWarning);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsNull(library.LastError);
+        }
+
+        [UnityTest]
+        public IEnumerator DisableAndSwitchCannotReapplyAnOldDetailSelection()
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            camera.transform.position = new Vector3(.05f, 0, 0);
+            yield return null;
+            library.usePreparedDetailViews = false;
+            yield return WaitFor(() => !library.UsingPreparedDetailView);
+            library.usePreparedDetailViews = true;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            library.LoadScene(green);
+            yield return WaitFor(() => library.CurrentFile == green);
+            Assert.IsFalse(library.UsingPreparedDetailView);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsNull(library.DetailViewWarning);
+            library.LoadScene(red);
+            yield return WaitFor(() => library.CurrentFile == red && library.UsingPreparedDetailView);
+            Assert.IsTrue(library.UsingPreparedDetailView);
+            camera.fieldOfView = 110;
+            yield return WaitFor(() => !library.UsingPreparedDetailView);
+            camera.fieldOfView = 65;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            library.ClearScene();
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsFalse(library.UsingPreparedDetailView);
+        }
+
         [UnityTest]
         public IEnumerator BackdropFollowsVerifiedContentWhenTheSameFilenameIsReused()
         {
