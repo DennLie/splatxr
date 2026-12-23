@@ -675,6 +675,44 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator FinishedTurnCanReplaceAnExpiredPreparedView() => FinishCrossing(true);
+
+        [UnityTest]
+        public IEnumerator FinishedStepCanReplaceAnExpiredPreparedView() => FinishCrossing(false);
+
+        private IEnumerator FinishCrossing(bool turn)
+        {
+            AddViews(red, red, true, turn);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Move(float angle, float shift)
+            {
+                camera.transform.SetPositionAndRotation(turn ? Vector3.zero : shift * Vector3.right,
+                    turn ? Quaternion.Euler(0, angle, 0) : Quaternion.identity);
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            // In the overlap, the second list wins while the first is still valid.
+            Move(3.6f, .105f);
+            Assert.AreEqual(1000f, active.EstimatedPixels);
+            FinishSelection(active);
+            // At the next poll only the completed successor still fits. Do not
+            // insert a temporary proxy or an unrelated live order for one frame.
+            Move(6.7f, .13f);
+            Assert.IsTrue(active.UsingDetailView, "completed successor was discarded on exit");
+            Assert.IsFalse(active.TemporaryCoverage);
+            Assert.AreEqual(2000f, active.EstimatedPixels);
+            Assert.AreEqual(1, active.SubmittedCount);
+            Assert.AreEqual(0, active.ProxyCount);
+            // Leaving both lists must still drop prepared detail immediately.
+            Move(20f, .42f);
+            Assert.IsFalse(active.UsingDetailView);
+            Assert.Greater(active.SubmittedCount, 0);
+        }
+
+        [UnityTest]
         public IEnumerator TurnStartsTheNextOrderWhileThePreviousViewStillFits()
         {
             AddViews(red, red, true, true);

@@ -846,9 +846,15 @@ namespace SplatXR
             // for the same pose. Feedback pauses until that order is drawn.
             bool changingLevel = displayedDetail != null && !displayedValid &&
                 displayedDetail.Count <= applicationCap && displayedDetail.SameCapture(view.Detail);
-            if (displayedDetail != null && !displayedValid && !changingLevel) ReturnToLive();
+            // The previous view may expire between scheduling and polling its
+            // successor. Find already validated the new list against both eyes
+            // and the current cap. Publish that exact result before falling back.
+            bool completed = pending != null && pending.IsCompleted;
+            bool readySuccessor = completed && view.Detail != null && lastView.Detail == view.Detail;
+            if (displayedDetail != null && !displayedValid && !changingLevel && !readySuccessor)
+                ReturnToLive();
 
-            if (pending != null && pending.IsCompleted)
+            if (completed)
             {
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
