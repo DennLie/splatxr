@@ -61,17 +61,24 @@ namespace SplatXR
                 return true;
             }
 
-            public bool Within(QuestDetailView view)
+            public bool Within(QuestDetailView view, out float turn)
             {
+                turn = 0f;
                 // Compare at the prepared endpoints. Dividing by slope - 1
                 // is ill-conditioned for distant far planes.
                 if (!((depthSlope + 1f) * view.Near + depthOffset <= .0001f * view.Near &&
                     (depthSlope - 1f) * view.Far + depthOffset >= -.000001f * view.Far)) return false;
                 Quaternion inverse = Quaternion.Inverse(view.Rotation);
                 Vector3 f = inverse * Forward, u = inverse * Up, x = inverse * Right;
-                float angle = Mathf.Cos(view.Degrees * Mathf.Deg2Rad) - 1e-6f;
+                float cosine = Mathf.Cos(view.Degrees * Mathf.Deg2Rad);
                 // The trace of the relative rotation is 1 + 2*cos(angle).
-                if (!((f.z + u.y + x.x - 1f) * .5f >= angle)) return false;
+                if (!((f.z + u.y + x.x - 1f) * .5f >= cosine - 1e-6f)) return false;
+                // Squared chord distance relative to the allowed rotation.
+                // Sum all three axes for roll and avoid subtracting two
+                // nearly equal cosines when the directions are close.
+                float chord = (f - Vector3.forward).sqrMagnitude + (u - Vector3.up).sqrMagnitude +
+                    (x - Vector3.right).sqrMagnitude;
+                turn = chord / Mathf.Max(4f * (1f - cosine), 1e-5f);
                 float h = Mathf.Tan(view.Fov * (Mathf.Deg2Rad * .5f));
                 float w = h * view.Aspect;
                 Vector3 l = f + x * left, r = f + x * right;
@@ -121,11 +128,16 @@ namespace SplatXR
                 if (stereo && !(Mathf.Abs(separation - view.EyeDistance) <= view.EyeDistance * .20f &&
                     Vector3.Dot(r.Origin - l.Origin, l.Right) >= separation * .99f)) continue;
                 float distance = (view.Position - center).sqrMagnitude;
-                if (!(distance <= view.Radius * view.Radius + 1e-9f) || !l.Within(view) ||
-                    (stereo && !r.Within(view))) continue;
-                // Prefer the current view across small pose fluctuations.
-                float score = distance / Mathf.Max(view.Radius * view.Radius, 1e-8f) +
-                    1f - Vector3.Dot(l.Forward, view.Rotation * Vector3.forward);
+                if (!(distance <= view.Radius * view.Radius + 1e-9f) || !l.Within(view, out float turn)) continue;
+                if (stereo)
+                {
+                    if (!r.Within(view, out float other)) continue;
+                    turn = Mathf.Max(turn, other);
+                }
+                // Measure translation and rotation in units of their own limits.
+                // With unscaled angles the preference bonus can exceed the
+                // entire turn range and delay a handoff until the old view expires.
+                float score = distance / Mathf.Max(view.Radius * view.Radius, 1e-8f) + turn;
                 if (view == preferred)
                 {
                     preferredValid = true;

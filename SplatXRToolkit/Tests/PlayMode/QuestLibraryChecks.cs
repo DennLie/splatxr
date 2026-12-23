@@ -122,7 +122,7 @@ namespace SplatXR.Tests
             }
         }
 
-        private string AddViews(string package, string source, bool two = false)
+        private string AddViews(string package, string source, bool two = false, bool turn = false)
         {
             QuestScenePackage data;
             using (var stream = File.OpenRead(Path.Combine(library.FolderPath, source)))
@@ -134,8 +134,8 @@ namespace SplatXR.Tests
             // selection at a limit of 1 resolves the pair to a proxy.
             var fixedView = new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129,
                 .064f, .01f, 1300, .11f, 6, 1000, data.OriginalCount, new[] { 1 });
-            var items = two ? new[] { fixedView, new QuestDetailView(.2f * Vector3.right,
-                Quaternion.identity, 85, 129, 129, .064f, .01f, 1300, .11f, 6, 2000,
+            var items = two ? new[] { fixedView, new QuestDetailView(turn ? Vector3.zero : .2f * Vector3.right,
+                turn ? Quaternion.Euler(0, 6, 0) : Quaternion.identity, 85, 129, 129, .064f, .01f, 1300, .11f, 6, 2000,
                 data.OriginalCount, new[] { 0 }) } : new[] { fixedView };
             new QuestDetailViews(data.ContentId, data.OriginalCount, items).Write(dest);
             return path;
@@ -441,6 +441,34 @@ namespace SplatXR.Tests
             Move(0, true);
             Assert.IsTrue(active.HasOrder, "a valid empty selection must still be published");
             Assert.AreEqual(0, active.SubmittedCount);
+        }
+
+        [UnityTest]
+        public IEnumerator TurnStartsTheNextOrderWhileThePreviousViewStillFits()
+        {
+            AddViews(red, red, true, true);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            void Turn(float angle, float expected)
+            {
+                camera.transform.rotation = Quaternion.Euler(0, angle, 0);
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+                Assert.IsTrue(active.UsingDetailView);
+                Assert.IsFalse(active.TemporaryCoverage);
+                Assert.AreEqual(expected, active.EstimatedPixels);
+            }
+            Turn(3.4f, 1000f);
+            FinishSelection(active);
+            Turn(3.1f, 2000f);
+            Turn(2.9f, 2000f);
+            Turn(6.7f, 2000f);
+            Turn(2.5f, 2000f);
+            FinishSelection(active);
+            Turn(2.9f, 1000f);
+            Turn(-.7f, 1000f);
         }
 
         [UnityTest]

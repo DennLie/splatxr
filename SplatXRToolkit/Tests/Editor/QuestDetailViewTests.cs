@@ -260,6 +260,51 @@ namespace SplatXR.Tests
                 Clip(.032f), true, .1f, 1000f, 4, b));
         }
 
+        [TestCase(1, 0, 0)]
+        [TestCase(0, 1, 0)]
+        [TestCase(0, 0, 1)]
+        public void TurnsCanSwitchInsideTheOverlapAndResistSmallReversals(int x, int y, int z)
+        {
+            Quaternion Turn(float angle) => Quaternion.AngleAxis(angle, new Vector3(x, y, z));
+            var a = View(new[] { 0, 1 });
+            var b = new QuestDetailView(Vector3.zero, Turn(6), 90, 1056, 1056, .064f, .01f, 1500f,
+                .15f, 6f, 130000f, Source, new[] { 1, 2 });
+            var views = new QuestDetailViews(Id, Source, new[] { a, b });
+            QuestDetailView Choose(float angle, QuestDetailView shown, out bool valid)
+            {
+                var origin = Matrix4x4.Rotate(Turn(-angle));
+                return QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero,
+                    Clip(-.032f) * origin, Clip(.032f) * origin, true, .1f, 1000f, 2, shown, out valid);
+            }
+
+            Assert.AreSame(a, Choose(3.1f, a, out _));
+            Assert.AreSame(b, Choose(3.4f, a, out bool valid));
+            Assert.IsTrue(valid, "start the new order while the current one can still be displayed");
+            Assert.AreSame(b, Choose(2.9f, b, out _));
+            Assert.AreSame(a, Choose(2.6f, b, out valid));
+            Assert.IsTrue(valid);
+            Assert.AreSame(b, Choose(6.5f, a, out valid));
+            Assert.IsFalse(valid);
+            Assert.IsNull(Choose(12.5f, b, out valid));
+            Assert.IsFalse(valid);
+        }
+
+        [Test]
+        public void TurnPreferenceAccountsForTheMoreRotatedEye()
+        {
+            var a = View(new[] { 1, 4 });
+            var b = new QuestDetailView(Vector3.zero, Quaternion.Euler(0, 6, 0), 90, 1056, 1056,
+                .064f, .01f, 1500f, .15f, 6, 130000, Source, new[] { 1, 2 });
+            var views = new QuestDetailViews(Id, Source, new[] { a, b });
+            QuestDetailView Choose(float left, float right) =>
+                QuestDetailMatch.Find(views, Matrix4x4.identity, Vector3.zero, Clip(-.032f, left),
+                    Clip(.032f, right), true, .1f, 1000f, 2, a);
+            Assert.AreSame(a, Choose(2.6f, 2.6f));
+            Assert.AreSame(b, Choose(2.6f, 4.2f));
+            Assert.AreSame(b, Choose(4.2f, 2.6f));
+            Assert.IsNull(Choose(2.6f, 15f));
+        }
+
         [Test]
         public void UsesBothFrustaAndRejectsChangedProjectionAndClipRange()
         {
