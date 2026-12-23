@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import io
 import json
+import math
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
@@ -10,6 +11,7 @@ import re
 import stat
 import sys
 import tempfile
+from typing import NamedTuple
 import warnings
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 from zlib import error as ZlibError
@@ -149,7 +151,74 @@ def texture(read, name, channels, count, max_texels, *, shape=None, width=None):
     return pixels.reshape(-1, channels)[:count], image_size
 
 
-def layers(meta, read, n, max_texels):
+def camera_position(value):
+    if value is None:
+        return None
+    message = "Expected three finite SOG coordinates for --sh-camera X Y Z."
+    require(isinstance(value, (list, tuple, np.ndarray)) and np.ndim(value) == 1 and len(value) == 3 and
+            all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) for v in value),
+            message)
+    with np.errstate(over="ignore"):
+        camera = np.array(value, dtype="f8")
+    require(np.isfinite(camera).all(), message)
+    return camera
+
+
+def dc_basis(unit, count):
+    """Yield real SH basis values divided by Y00, ordered by degree then m."""
+    x, y, z = unit.T
+    yield -math.sqrt(3) * y
+    yield math.sqrt(3) * z
+    yield -math.sqrt(3) * x
+    if count == 3:
+        return
+    xy = x*y
+    xx, yy, zz = x*x, y*y, z*z
+    yield math.sqrt(15) * xy
+    yield -math.sqrt(15) * y*z
+    yield math.sqrt(5) / 2 * (3*zz - 1)
+    yield -math.sqrt(15) * x*z
+    yield math.sqrt(15) / 2 * (xx - yy)
+    if count == 8:
+        return
+    yield -math.sqrt(35/8) * y * (3*xx - yy)
+    yield math.sqrt(105) * xy*z
+    yield -math.sqrt(21/8) * y * (5*zz - 1)
+    yield math.sqrt(7) / 2 * z * (5*zz - 3)
+    yield -math.sqrt(21/8) * x * (5*zz - 1)
+    yield math.sqrt(105) / 2 * z * (xx - yy)
+    yield -math.sqrt(35/8) * x * (xx - 3*yy)
+
+
+class ShProfile(NamedTuple):
+    camera: np.ndarray
+    codebook: np.ndarray
+    centroids: np.ndarray
+    labels: np.ndarray
+
+    def bake(self, rows, start):
+        # File-space ray from the perspective eye to each gaussian, before any Unity transform.
+        ray = rows[:, :3] - self.camera
+        scale = np.max(np.abs(ray), axis=1)
+        if (scale == 0).any():
+            index = start + np.flatnonzero(scale == 0)[0]
+            raise ValueError(f"SH camera coincides with splat {index}. Choose a different position.")
+        ray /= scale[:, None]
+        ray /= np.sqrt(np.sum(ray*ray, axis=1))[:, None]
+        # Store the evaluated gamma-space color in the existing DC fields. Fetch
+        # one coefficient at a time instead of expanding a per-splat SH tensor.
+        dc = rows[:, 3:6].astype("f8")
+        labels = self.labels[start:start + len(rows)]
+        for j, weight in enumerate(dc_basis(ray, self.centroids.shape[1])):
+            dc += weight[:, None] * self.codebook[self.centroids[labels, j]]
+        # RGB = 0.5 + Y00 * dc. Apply the zero floor only after summing all bands.
+        np.maximum(dc, -math.sqrt(math.pi), out=dc)
+        require(np.isfinite(dc).all() and dc.max() <= np.finfo("f4").max,
+                f"SH color outside float32 range in batch starting at {start}.")
+        rows[:, 3:6] = dc
+
+
+def layers(meta, read, n, max_texels, sh_camera=None):
     model = meta.get("model", "default")
     require(model != "2dgs", "Unsupported 2dgs model. This converter expects 3D Gaussian splats.")
     require(model in ("default", "antialiased"), f"Unsupported SOG model: {model!r}.")
@@ -159,6 +228,8 @@ def layers(meta, read, n, max_texels):
     names = {}
     seen = set()
     has_sh = meta.get("shN") is not None
+    require(sh_camera is None or has_sh, "--sh-camera requires higher-order SH data (shN).")
+    profile = None
     groups = {"means": 2, "scales": 1, "quats": 1, "sh0": 1}
     if has_sh:
         groups["shN"] = 2
@@ -189,26 +260,37 @@ def layers(meta, read, n, max_texels):
         bands, entries = extra.get("bands"), extra.get("count")
         require(type(bands) is int and bands in (1, 2, 3) and type(entries) is int and 0 < entries <= 65536,
                 "Invalid higher-order SH description.")
-        numbers(extra, "codebook", 256, "<f4")
-        width = 64 * (0, 3, 8, 15)[bands]
+        book = numbers(extra, "codebook", 256, "<f4")
+        coeffs = (0, 3, 8, 15)[bands]
+        width = 64 * coeffs
         rows = (entries + 63) // 64
-        texture(read, names["shN"][0], 3, width * rows, max_texels, width=width)
+        table, _ = texture(read, names["shN"][0], 3, width * rows, max_texels, width=width)
+        if sh_camera is not None:
+            # Copy out the used palette and release any large texture padding.
+            centroids = table[:entries * coeffs].reshape(entries, coeffs, 3).copy()
+            profile = ShProfile(sh_camera, book, centroids, np.empty(n, dtype="u2"))
+        del table
         labels, _ = texture(read, names["shN"][1], 3, n, max_texels, shape=shape)
         # The first n texels hold little-endian 16-bit labels in red and green.
         # Padding is arbitrary and every possible label fits a full 65536-entry palette.
-        if entries < 65536:
+        if entries < 65536 or profile is not None:
             for start in range(0, n, 65536):
                 block = labels[start:start + 65536]
                 ids = block[:, 0] | (block[:, 1].astype("u2") << 8)
-                require((ids < entries).all(), "SH label refers to a missing palette entry.")
+                if entries < 65536:
+                    require((ids < entries).all(), "SH label refers to a missing palette entry.")
+                if profile is not None:
+                    profile.labels[start:start + len(ids)] = ids
+            del block
         del labels
-        warnings.warn(f"Skipping {bands} higher-order spherical harmonic (SH) bands. "
-                      "Output retains DC color only.", UserWarning, stacklevel=3)
+        if profile is None:
+            warnings.warn(f"Skipping {bands} higher-order spherical harmonic (SH) bands. "
+                          "Output retains DC color only.", UserWarning, stacklevel=3)
     upper, _ = texture(read, names["means"][1], 3, n, max_texels, shape=shape)
     scales, _ = texture(read, names["scales"][0], 3, n, max_texels, shape=shape)
     sh, _ = texture(read, names["sh0"][0], 4, n, max_texels, shape=shape)
     rotations, _ = texture(read, names["quats"][0], 4, n, max_texels, shape=shape)
-    return lo, hi, levels, palette, lower, upper, scales, sh, rotations
+    return lo, hi, levels, palette, lower, upper, scales, sh, rotations, profile
 
 
 def quaternion(q, start):
@@ -228,20 +310,22 @@ def quaternion(q, start):
     return result
 
 
-def header(n, credits):
+def header(n, credits, sh_camera=None):
     lines = ["ply", "format binary_little_endian 1.0"]
     for credit in credits:
         require(isinstance(credit, str) and credit.isprintable(), "Credits must be single printable lines.")
         lines.append("comment " + credit.replace("\u2014", "-"))
-    lines += ["comment SOG v2 to PLY for SplatXR. Original positions, DC colors only.",
-              f"element vertex {n}"]
+    colors = "DC colors only"
+    if sh_camera is not None:
+        colors = "SH baked to DC at SOG camera " + " ".join(format(v, ".17g") for v in sh_camera)
+    lines += [f"comment SOG v2 to PLY for SplatXR. Original positions, {colors}.", f"element vertex {n}"]
     lines += ["property float " + name for name in PROPERTIES]
     data = "\n".join(lines + ["end_header", ""]).encode("ascii", "backslashreplace")
     require(len(data) <= 65536, "Credits exceed SplatXR's 64 KiB PLY header limit.")
     return data
 
 
-def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rotations):
+def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rotations, profile=None):
     for start in range(0, n, 65536):
         sl = slice(start, min(n, start + 65536))
         encoded = (upper[sl].astype("u2") << 8) | lower[sl]
@@ -249,6 +333,8 @@ def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rot
         rows = np.empty((len(coord), len(PROPERTIES)), dtype="<f4")
         rows[:, :3] = np.sign(coord) * np.expm1(np.abs(coord))
         rows[:, 3:6] = palette[sh[sl, :3]]
+        if profile is not None:
+            profile.bake(rows, start)
         a = sh[sl, 3].astype("f8")
         # Standard PLY uses logits. Byte endpoints 0 and 255 map to signed infinities.
         with np.errstate(divide="ignore"):
@@ -260,7 +346,8 @@ def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rot
         rows.tofile(output)
 
 
-def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DEFAULT_MAX_TEXELS, credits=()):
+def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DEFAULT_MAX_TEXELS,
+            credits=(), sh_camera=None):
     """Convert one local archive/manifest/directory. Return the number of PLY vertices."""
     target = Path(destination)
     require(target.suffix.lower() == ".ply", "Output filename must end in .ply.")
@@ -270,6 +357,7 @@ def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DE
     require(target.parent.is_dir(), f"Output directory does not exist: {target.parent}")
     require(type(max_splats) is int and 0 < max_splats <= 2147483647, "Invalid splat limit.")
     require(type(max_texels) is int and 0 < max_texels <= 16384**2, "Invalid WebP texel limit.")
+    sh_camera = camera_position(sh_camera)
     with source_files(source) as (read, manifest):
         meta = json.loads(read(manifest, 1 << 20).decode("utf-8-sig"), object_pairs_hook=unique_keys)
         require(isinstance(meta, dict) and type(meta.get("version")) is int and meta["version"] == 2,
@@ -279,8 +367,8 @@ def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DE
         require(n <= max_texels, f"{n} splats cannot fit the {max_texels} texel limit.")
         notice = read("ATTRIBUTION.txt", 65536, optional=True)
         lines = notice.decode("utf-8-sig").splitlines()[:2] if notice else []
-        preamble = header(n, lines + list(credits))
-        arrays = layers(meta, read, n, max_texels)
+        preamble = header(n, lines + list(credits), sh_camera)
+        arrays = layers(meta, read, n, max_texels, sh_camera)
 
     # Publish only a complete file. Never replace a target created during conversion.
     temp = None
@@ -308,10 +396,12 @@ def main(argv=None):
     parser.add_argument("--max-texels", type=int, default=DEFAULT_MAX_TEXELS,
                         help="maximum pixels per texture including padding (default %(default)s)")
     parser.add_argument("--credit", action="append", default=[], help="add one PLY credit comment, repeat as needed")
+    parser.add_argument("--sh-camera", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                        help="bake higher SH bands to fixed colors from a camera in native SOG coordinates")
     args = parser.parse_args(argv)
     try:
         count = convert(args.source, args.destination, max_splats=args.max_splats,
-                        max_texels=args.max_texels, credits=args.credit)
+                        max_texels=args.max_texels, credits=args.credit, sh_camera=args.sh_camera)
     except (ValueError, OSError, BadZipFile, ZlibError, EOFError, OverflowError, RecursionError,
             MemoryError, Image.DecompressionBombError) as exc:
         print(f"Conversion failed: {exc or type(exc).__name__}", file=sys.stderr)

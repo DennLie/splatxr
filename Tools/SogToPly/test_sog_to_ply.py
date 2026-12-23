@@ -1,18 +1,40 @@
 """Local synthetic SOG v2 fixtures. No downloaded data or network access."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import stat
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 import numpy as np
 from PIL import Image
 
 import sog_to_ply as sog
+
+
+def reference_basis(unit, bands):
+    """Construct normalized real harmonics independently from derivatives of P_l."""
+    x, y, z = unit.T
+    phi = np.arctan2(y, x)
+    result = []
+    for degree in range(1, bands + 1):
+        legendre = np.polynomial.Legendre.basis(degree)
+        for m in range(-degree, degree + 1):
+            k = abs(m)
+            d = legendre.deriv(k)(z) * (-np.hypot(x, y))**k
+            amplitude = math.sqrt((2*degree + 1) * math.factorial(degree-k) /
+                                  (4 * math.pi * math.factorial(degree+k)))
+            if m:
+                trig = np.cos if m > 0 else np.sin
+                d *= math.sqrt(2) * trig(k * phi)
+            result.append(amplitude * d)
+    return np.column_stack(result)
 
 
 class ConversionTests(unittest.TestCase):
@@ -57,6 +79,21 @@ class ConversionTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         self.assertFalse(list(self.root.glob("*.part")))
 
+    def profile(self, bands=1, count=1, labels=(0, 0, 0, 0)):
+        self.info["means"].update(mins=[0]*3, maxs=[0]*3)
+        self.info["shN"] = {"bands": bands, "count": count, "codebook": [i / 64 for i in range(256)],
+                            "files": ["centroids.webp", "labels.webp"]}
+        self.meta()
+        self.layer("c", [[32, 32, 32, a] for a in (1, 128, 255, 0)])
+        self.layer("labels", [[i % 256, i // 256, 91] for i in labels])
+        table = np.zeros(((count+63)//64, 64*((bands+1)**2 - 1), 3), "u1")
+        self.layer("centroids", table)
+        return table
+
+    def read_rows(self):
+        payload = self.out.read_bytes().split(b"end_header\n", 1)[1]
+        return np.frombuffer(payload, "<f4").reshape(-1, 14)
+
     def test_manifest_directory_and_zip_match(self):
         (self.src / "ATTRIBUTION.txt").write_text("Author \u2014 Source\nLicense\n", encoding="utf-8")
         self.archive()
@@ -93,6 +130,160 @@ class ConversionTests(unittest.TestCase):
             sog.convert(self.bundle, self.out)
         self.assertEqual(len(caught.warnings), 1)
         self.assertNotIn(b"f_rest", self.out.read_bytes())
+        # Golden file from the original converter, including all header bytes.
+        self.assertEqual(hashlib.sha256(self.out.read_bytes()).hexdigest(),
+                         "d8fde7eb952ff49b4fe3f8423f2e3d74370c055ecb05d53b9cd36448b82ce7de")
+
+    def test_sh_basis_all_orders_against_legendre_derivatives(self):
+        rays = np.vstack((np.eye(3), -np.eye(3), np.random.default_rng(42).standard_normal((64, 3))))
+        unit = rays / np.linalg.norm(rays, axis=1, keepdims=True)
+        for bands, k in enumerate((3, 8, 15), 1):
+            with self.subTest(bands=bands):
+                actual = np.column_stack(list(sog.dc_basis(unit, k))) / math.sqrt(4*math.pi)
+                np.testing.assert_allclose(actual, reference_basis(unit, bands), atol=2e-15, rtol=2e-14)
+
+    def test_sh_native_camera_direction_color_floor_and_highlights(self):
+        table = self.profile()
+        # All centers are zero. With the eye on +X, basis index 2 is positive.
+        table[0, 2] = [32, 64, 128]
+        self.layer("centroids", table)
+        # Red starts below the color floor but receives a positive SH contribution.
+        self.layer("c", [[0, 32, 32, a] for a in (0, 1, 128, 255)])
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                sog.convert(self.src, self.out, sh_camera=(sign, 0, 0))
+                dc = self.read_rows()[:, 3:6]
+                expected = np.array([-2., 0, 0]) + sign * math.sqrt(3) * np.array([.5, 1, 2])
+                np.testing.assert_allclose(dc, np.tile(np.maximum(-math.sqrt(math.pi), expected), (4, 1)),
+                                           rtol=1e-6)
+                self.out.unlink()
+
+    def test_sh_labels_include_last_16bit_entry_and_every_band(self):
+        ids = [63, 64, 256, 65535]
+        camera = np.array([2., -4., 1.])
+        unit = -camera[None, :] / np.linalg.norm(camera)
+        for bands in (1, 2, 3):
+            with self.subTest(bands=bands):
+                table = self.profile(bands, 65536, ids)
+                # Interleaved RGB coefficients, different for every entry and band.
+                count = (bands+1)**2 - 1
+                codes = np.random.default_rng(bands).integers(0, 16, (4, count, 3), dtype="u1")
+                for i, index in enumerate(ids):
+                    base = index % 64 * count
+                    table[index // 64, base:base+count] = codes[i]
+                self.layer("centroids", table)
+                sog.convert(self.src, self.out, sh_camera=camera)
+                ref = reference_basis(unit, bands)[0] @ (codes / 64.) * math.sqrt(4*math.pi)
+                np.testing.assert_allclose(self.read_rows()[:, 3:6], ref, atol=1e-7)
+                self.out.unlink()
+
+    def test_sh_cli_matches_api_and_preserves_every_other_field(self):
+        table = self.profile(2)
+        table[0, 7] = [22, 32, 45]
+        self.layer("centroids", table)
+        self.archive()
+        with self.assertWarnsRegex(UserWarning, "higher-order"):
+            sog.convert(self.src, self.out)
+        baseline = self.read_rows()
+        self.out.unlink()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            sog.convert(self.manifest, self.out, sh_camera=[-2, 0, 1])
+        first = self.out.read_bytes()
+        self.assertIn(b"SH baked to DC at SOG camera -2 0 1", first)
+        rows = self.read_rows()
+        self.assertFalse(np.array_equal(rows[:, 3:6], baseline[:, 3:6]))
+        for section in (slice(3), slice(6, None)):
+            self.assertEqual(rows[:, section].tobytes(), baseline[:, section].tobytes())
+        self.out.unlink()
+        with redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(sog.main([str(self.bundle), str(self.out), "--sh-camera", "-2", "0", "1"]), 0)
+        self.assertIn("Wrote 4 splats", log.getvalue())
+        self.assertEqual(self.out.read_bytes(), first)
+        self.bundle.unlink()  # Closed even on Windows.
+        self.out.unlink()
+        self.clean()
+
+    def test_sh_missing_invalid_or_nonfinite_camera(self):
+        with self.assertRaisesRegex(ValueError, "requires higher-order"):
+            sog.convert(self.src, self.out, sh_camera=(0, 0, 1))
+        self.profile()
+        for eye in [(1, 0), [True, 1., 0], [1, 0, np.inf], (1., np.nan, 0), "000", np.zeros((3, 1))]:
+            with self.subTest(eye=eye), self.assertRaisesRegex(ValueError, "finite SOG coordinates"):
+                sog.convert(self.src, self.out, sh_camera=eye)
+            self.clean()
+        cli = [str(self.src), str(self.out), "--sh-camera"]
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(sog.main(cli + ["0", "nan", "-2"]), 1)
+            self.assertIn("finite SOG coordinates", err.getvalue())
+            with self.assertRaises(SystemExit) as exc:
+                sog.main(cli + ["1", "0"])
+            self.assertEqual(exc.exception.code, 2)
+        self.clean()
+
+    def test_sh_rejects_bad_metadata_and_textures_even_when_requested(self):
+        self.profile()
+        block = self.info["shN"]
+        for key, bad in [("count", True), ("count", 65537), ("bands", 4), ("bands", 1.0),
+                         ("codebook", [0.]*255), ("codebook", [float("nan")]*256),
+                         ("codebook", [1e100]*256), ("files", ["c.webp", "labels.webp"])]:
+            corrupt = {**self.info, "shN": {**block, key: bad}}
+            self.manifest.write_text(json.dumps(corrupt), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                sog.convert(self.src, self.out, sh_camera=(1., 2., 3.))
+            self.clean()
+        self.meta()
+        for name, count, lossless in [("centroids", 191, True), ("centroids", 192, False),
+                                      ("labels", 5, True), ("labels", 4, False)]:
+            self.profile()
+            self.layer(name, [[0, 0, 0]] * count, lossless=lossless)
+            with self.subTest(layer=name, count=count), self.assertRaises(ValueError):
+                sog.convert(self.src, self.out, sh_camera=(1., 2., 3.))
+            self.clean()
+
+    def test_sh_invalid_label_padding_and_zip_handles(self):
+        self.profile(count=2, labels=[0, 0, 1, 2])
+        self.archive()
+        with self.assertRaisesRegex(ValueError, "SH label"):
+            sog.convert(self.bundle, self.out, sh_camera=(1., 0, 0))
+        self.bundle.unlink()
+        self.clean()
+        self.info["count"] = 3  # Same out-of-bounds label is now unused padding.
+        self.meta()
+        self.assertEqual(sog.convert(self.src, self.out, sh_camera=(1., 0, 0)), 3)
+
+    def test_sh_overflow_or_undefined_direction_discards_partial_output(self):
+        self.profile()
+        self.info["shN"]["codebook"] = [3.e38] * 256
+        self.meta()
+        with self.assertRaisesRegex(ValueError, "SH color outside"):
+            sog.convert(self.src, self.out, sh_camera=(0., 0., -1.))
+        self.clean()
+        table = self.profile(count=2)
+        table[0, 5, 1] = 32
+        self.layer("centroids", table)
+        self.info["count"] = 65537
+        self.info["means"]["maxs"] = [1., 0., 0.]
+        self.meta()
+        pixels = np.zeros((257, 256, 4), "u1")
+        pixels[:, :, 3] = 252
+        for name in ("high", "s"):
+            self.layer(name, pixels)
+        self.layer("q", np.full_like(pixels, [128, 128, 128, 252]))
+        pixels[256, 0, 0] = 1
+        self.layer("labels", pixels)
+        pixels[:, :, :3] = 32
+        self.layer("c", pixels)
+        pixels[:, :, 0] = 1
+        pixels[256, 0, 0] = 0
+        self.layer("low", pixels)
+        with self.assertRaisesRegex(ValueError, "coincides with splat 65536"):
+            sog.convert(self.src, self.out, sh_camera=(0., 0., 0.))
+        self.clean()
+        pixels[256, 0, 0] = 1
+        self.layer("low", pixels)
+        sog.convert(self.src, self.out, sh_camera=(0., 0., 0.))
+        np.testing.assert_allclose(self.read_rows()[-2:, 4], [0., -.5*math.sqrt(3)], atol=1e-7)
 
     def test_require_known_patched_webp_before_open(self):
         for version in (None, "unknown", "1.3.0", "1.3.1", "1.3.2-rc1"):
