@@ -26,6 +26,34 @@ namespace SplatXR.Tests
         });
 
         [Test]
+        public void NearbyOrderToleranceUsesWorldDistanceAndLocalEyeSeparation()
+        {
+            var view = View(new[] { 0 });
+            Assert.IsTrue(view.CanHoldOrder(.0079f * Vector3.up, 1, .039));
+            Assert.IsFalse(view.CanHoldOrder(.0081f * Vector3.up, 1, 0));
+            Assert.IsFalse(view.CanHoldOrder(.0081f * Vector3.up, 10, 0));
+            Assert.IsTrue(view.CanHoldOrder(.0039f * Vector3.up, .5f, 0));
+            Assert.IsFalse(view.CanHoldOrder(.0041f * Vector3.up, .5f, 0));
+            Assert.IsFalse(view.CanHoldOrder(new Vector3(.006f, .006f, 0), 1, 0));
+            var narrow = View(new[] { 0 }, radius: .01f);
+            Assert.IsTrue(narrow.CanHoldOrder(.002f * Vector3.forward, 1, 0));
+            Assert.IsFalse(narrow.CanHoldOrder(.003f * Vector3.forward, 1, 0));
+        }
+
+        [Test]
+        public void NearbyOrderRequiresARecentRequestAndValidInputs()
+        {
+            var view = View(new[] { 0 });
+            var step = .001f * Vector3.right;
+            Assert.IsFalse(view.CanHoldOrder(step, 1, .04));
+            Assert.IsFalse(view.CanHoldOrder(step, 1, -.001));
+            Assert.IsFalse(view.CanHoldOrder(step, 1, double.NaN));
+            Assert.IsFalse(view.CanHoldOrder(step, 0, .001));
+            Assert.IsFalse(view.CanHoldOrder(step, float.PositiveInfinity, 0));
+            Assert.IsFalse(view.CanHoldOrder(float.NaN * Vector3.up, 1, .001));
+        }
+
+        [Test]
         public void PresortChoosesOneFittingLevelAndKeepsTheSpatialListsIntact()
         {
             var top = View(new[] { 0, 1, 2, 3 });

@@ -681,6 +681,56 @@ namespace SplatXR.Tests
         public IEnumerator FinishedStepCanReplaceAnExpiredPreparedView() => FinishCrossing(false);
 
         [UnityTest]
+        public IEnumerator NearbyOrderTracksTotalMovementAndExpiresEvenAfterStopping()
+        {
+            AddViews(red, red, true, true, 5f);
+            Assert.IsFalse(library.reuseNearbyDetailOrder);
+            library.reuseNearbyDetailOrder = true;
+            library.preSortDetailTransitions = true;
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            Assert.IsTrue(active.ReuseNearbyDetailOrder);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic;
+            var pending = typeof(QuestSplatRenderer).GetField("pending", flags);
+            var started = typeof(QuestSplatRenderer).GetField("startedAt", flags);
+            void Move(float x, float yaw = 0)
+            {
+                camera.transform.SetPositionAndRotation(x * Vector3.right, Quaternion.Euler(0, yaw, 0));
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, submit: false);
+            }
+            Move(0);
+            Assert.IsNull(pending.GetValue(active));
+            started.SetValue(active, Time.realtimeSinceStartupAsDouble);
+            Move(.003f);
+            Move(.006f);
+            Assert.IsNull(pending.GetValue(active), "tiny shifts started a sort");
+            Move(.009f);
+            FinishSelection(active);
+            Move(.009f);
+            Assert.IsNull(pending.GetValue(active));
+
+            // Subthreshold movement followed by a stop must still settle.
+            started.SetValue(active, Time.realtimeSinceStartupAsDouble - .05);
+            Move(.01f);
+            FinishSelection(active);
+            Move(.01f);
+            Assert.IsNull(pending.GetValue(active));
+            started.SetValue(active, Time.realtimeSinceStartupAsDouble);
+            Move(.011f, 6);
+            FinishSelection(active);
+            Move(.011f, 6);
+            Assert.AreEqual(2000f, active.EstimatedPixels, "must switch lists on a turn");
+
+            active.ReuseNearbyDetailOrder = false;
+            Move(.0111f, 6);
+            FinishSelection(active);
+        }
+
+        [UnityTest]
         public IEnumerator FastTurnCanUsePresortedDetailBeforeTheWorkerFinishes()
         {
             AddViews(red, red, true, true, 5f);

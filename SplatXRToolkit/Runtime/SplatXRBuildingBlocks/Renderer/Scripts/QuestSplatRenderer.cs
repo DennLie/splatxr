@@ -115,6 +115,7 @@ namespace SplatXR
         private bool baseShader;
         private Shader detailEffect;
         internal bool AllowDetailViews { get; set; }
+        internal bool ReuseNearbyDetailOrder { get; set; }
         internal int DetailViewCount => detailViews?.Items.Length ?? 0;
         internal bool UsingDetailView => displayedDetail != null && !hideOrder;
         private Upload upload;
@@ -594,9 +595,10 @@ namespace SplatXR
 
             // Both current frusta have already been checked. Turning in
             // place and cap changes that select the same IDs leave sort keys intact.
-            public bool SamePrepared(in View other) =>
-                Detail != null && Detail == other.Detail &&
-                Matrix.Equals(other.Matrix) && Eye.Equals(other.Eye);
+            public bool SamePrepared(in View other, bool allowHold, double elapsed) =>
+                Detail != null && Detail == other.Detail && Matrix.Equals(other.Matrix) &&
+                (Eye.Equals(other.Eye) || (allowHold &&
+                    Detail.CanHoldOrder(Eye - other.Eye, ((Vector3)Matrix.GetColumn(0)).magnitude, elapsed)));
 
             // The previously published live fallback is for a small step only.
             // Check both eyes relative to the camera, including clip and offsets.
@@ -926,9 +928,11 @@ namespace SplatXR
                 AppliedSplatBudget = view.Lod.SplatBudget;
 
             double now = Time.realtimeSinceStartupAsDouble;
+            double elapsed = now - startedAt;
+            bool allowHold = ReuseNearbyDetailOrder && displayedDetail != null && displayedDetail == view.Detail;
             if (pending == null && (view.Detail != null || reserve == null) &&
                 (!hasView || view.Detail != lastView.Detail || !motion.Matches(lastView.Motion) ||
-                (now - startedAt >= interval && !view.SamePrepared(lastView) && !view.Matches(lastView))))
+                (elapsed >= interval && !view.SamePrepared(lastView, allowHold, elapsed) && !view.Matches(lastView))))
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
                 // The worker never touches a camera, material, mesh or graphics buffer.

@@ -96,6 +96,15 @@ namespace SplatXR
         // Only lists made for the exact same camera and validity envelope
         // can share the outcome of the per-eye checks. Unity's == operators
         // on vectors and rotations use a tolerance.
+        // The last requested eye stays the reference. Small steps accumulate
+        // until they cross the distance bound or a fresh sort is due.
+        internal bool CanHoldOrder(Vector3 shift, float scale, double elapsed)
+        {
+            if (!(elapsed >= 0 && elapsed < .04 && scale > 0f && scale < float.PositiveInfinity)) return false;
+            float limit = Mathf.Min(.008f, Mathf.Min(EyeDistance * .125f, Radius * .25f) * scale);
+            return shift.sqrMagnitude <= limit * limit;
+        }
+
         internal bool SameCapture(QuestDetailView other) =>
             other != null && OriginalCount == other.OriginalCount &&
             Position.Equals(other.Position) && Rotation.Equals(other.Rotation) &&

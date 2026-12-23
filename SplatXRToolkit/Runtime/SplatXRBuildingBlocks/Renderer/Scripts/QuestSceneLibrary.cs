@@ -20,6 +20,8 @@ namespace SplatXR
         public bool usePreparedDetailViews;
         [Tooltip("On load, sort one level per prepared pose at the current splat budget. Adds up to 16 MiB of IDs per scene to cover fast turns while the exact order is computed.")]
         public bool preSortDetailTransitions;
+        [Tooltip("Reuse the order of the same prepared list for small head shifts, up to 8 mm at meter scale and less than 40 ms since the last sort request. Projection still follows each eye. Check translucent edges while moving.")]
+        public bool reuseNearbyDetailOrder;
         public int PreparedDetailViewCount => Current?.DetailViewCount ?? 0;
         public bool UsingPreparedDetailView => Current?.UsingDetailView ?? false;
         public bool UsingTemporaryCoverage => Current?.TemporaryCoverage ?? false;
@@ -311,6 +313,7 @@ namespace SplatXR
                     {
                         if (candidate.SplatShader != shader) candidate.SplatShader = shader;
                         candidate.AllowDetailViews = usePreparedDetailViews;
+                        candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                     }
                 }
@@ -341,6 +344,7 @@ namespace SplatXR
             {
                 if (Current.SplatShader != shader) Current.SplatShader = shader;
                 Current.AllowDetailViews = usePreparedDetailViews;
+                Current.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                 owner.DrawQuest(Current, camera, source, left, right);
             }
             catch (Exception error)
