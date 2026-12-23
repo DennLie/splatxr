@@ -8,6 +8,7 @@ namespace SplatXR
     {
         internal const int CellSize = 256;
         private const int LargestGroup = 64;
+        private const int MaxMembers = 2 * LargestGroup;
 
         public static QuestLodTree Build(QuestSplatData[] originals)
         {
@@ -28,8 +29,14 @@ namespace SplatXR
                 cells[i] = new QuestLodCell(start, end - start, next);
                 // Fit each level to the originals, avoiding compounded alpha and covariance errors.
                 for (int size = 4; size <= LargestGroup; size *= 4)
+                {
                     for (int j = start; j < end; j += size)
+                    {
                         proxies[next++] = merger.Merge(originals, ids, j, Math.Min(size, end - j));
+                        if (j <= end - size && (j - start + size) % (4 * size) == 0)
+                            merger.Refine(originals, ids, j - 3 * size, size, proxies, next - 4);
+                    }
+                }
             }
             return new QuestLodTree(ids, cells, proxies);
         }
@@ -111,9 +118,85 @@ namespace SplatXR
         // Reuse a single group of scratch storage for the entire build.
         private sealed class Merger
         {
-            private readonly QuestSplatData[] group = new QuestSplatData[LargestGroup];
-            private readonly double[] areas = new double[LargestGroup];
-            private readonly int[] queue = new int[LargestGroup];
+            private readonly QuestSplatData[] group = new QuestSplatData[MaxMembers];
+            private readonly double[] areas = new double[MaxMembers];
+            private readonly int[] queue = new int[MaxMembers];
+
+            // Four original bins can exchange members, keeping the proxy count and
+            // spatial record order fixed. Scratch storage is shared by the whole bake.
+            private readonly int[] local = new int[4 * MaxMembers];
+            private readonly int[] countByGroup = new int[4];
+            private readonly QuestSplatData[] proposals = new QuestSplatData[4];
+
+            // Dimensionless assignment cost. Normalize squared displacement by
+            // source variance and nominal group size. The color and opacity
+            // weights favor material boundaries without joining distant layers.
+            private static double Cost(in QuestSplatData x, in QuestSplatData y, int size)
+            {
+                Vector3 dp = x.CenterOpacity - y.CenterOpacity;
+                Vector3 dc = x.Color - y.Color;
+                double trace = Math.Max(1e-24, x.CovA.x + x.CovB.x + x.CovB.z);
+                double delta = x.CenterOpacity.w - y.CenterOpacity.w;
+                return dp.sqrMagnitude / (size * trace) + 10 * dc.sqrMagnitude + .4 * delta * delta;
+            }
+
+            public void Refine(QuestSplatData[] source, int[] ids, int start, int size, QuestSplatData[] output, int first)
+            {
+                // One reassignment against the original four proxies. Keep ties in
+                // their existing bins, then refit only if every bin is populated.
+                Array.Clear(countByGroup, 0, 4);
+                double oldCost = 0, newCost = 0, oldArea = 0, newArea = 0;
+                double lostBefore = 0, lostAfter = 0;
+                int moved = 0;
+                for (int i = 0; i < 4 * size; ++i)
+                {
+                    int id = ids[start + i];
+                    ref readonly var d = ref source[id];
+                    if (!(d.CenterOpacity.w > 0)) return;
+                    int chosen = i / size;
+                    ref readonly var prior = ref output[first + chosen];
+                    double w = Area(d.CovA, d.CovB) * d.CenterOpacity.w;
+                    double best = Cost(d, prior, size);
+                    oldCost += w * best;
+                    if (!Overlaps(d, prior)) lostBefore += w;
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        if (j == i / size) continue;
+                        double value = Cost(d, output[first + j], size);
+                        if (value < best)
+                        {
+                            best = value;
+                            chosen = j;
+                        }
+                    }
+                    if (chosen != i / size) ++moved;
+                    if (countByGroup[chosen] >= 2 * size) return;
+                    local[chosen * MaxMembers + countByGroup[chosen]++] = id;
+                }
+                if (moved == 0 || !double.IsFinite(oldCost)) return;
+                for (int j = 0; j < 4; ++j)
+                    if (countByGroup[j] == 0) return;
+                for (int j = 0; j < 4; ++j)
+                {
+                    int k = j * MaxMembers, count = countByGroup[j];
+                    ref readonly var prior = ref output[first + j];
+                    var proxy = Merge(source, local, k, count);
+                    proposals[j] = proxy;
+                    oldArea += Area(prior.CovA, prior.CovB);
+                    newArea += Area(proxy.CovA, proxy.CovB);
+                    for (int i = 0; i < count; ++i)
+                    {
+                        ref readonly var d = ref source[local[k + i]];
+                        double w = Area(d.CovA, d.CovB) * d.CenterOpacity.w;
+                        if (!Overlaps(d, proxy)) lostAfter += w;
+                        newCost += w * Cost(d, proxy, size);
+                    }
+                }
+                // Keep a 2% improvement margin. Do not increase the weighted
+                // mass outside proxy support. Limit total RMS area growth to 15%.
+                if (lostAfter <= lostBefore && newCost < .98 * oldCost && newArea <= 1.15 * oldArea)
+                    Array.Copy(proposals, 0, output, first, 4);
+            }
 
             public QuestSplatData Merge(QuestSplatData[] data, int[] ids, int start, int count)
             {

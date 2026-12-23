@@ -3,8 +3,8 @@ using UnityEngine;
 
 namespace SplatXR
 {
-    // Bake one priority per refinement step. Measure color variation inside each
-    // group that a proxy replaces, using the builder's exact spatial permutation.
+    // Estimate detail in the original spatial bins before local proxy refinement.
+    // Reassigning members between adjacent bins never changes this priority.
     // The player only needs the three resulting floats per cell.
     internal static class QuestLodDetail
     {
