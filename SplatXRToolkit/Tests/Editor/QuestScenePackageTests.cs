@@ -54,6 +54,29 @@ namespace SplatXR.Tests
             return File.ReadAllBytes(path);
         }
 
+        [Test]
+        public void BalancedPackagePreservesGeometryColorsAndSourceIds()
+        {
+            var input = Raw(768);
+            var legacy = Export(input);
+            var alternate = FileName("balanced.sxrq");
+            QuestSceneBaker.Bake(input, alternate, Quaternion.identity, 1, Vector3.zero, null, null,
+                balanceCellSize: true);
+            var bytes = File.ReadAllBytes(alternate);
+            Assert.AreEqual(legacy.Length, bytes.Length);
+            var previous = QuestScenePackage.Read(new MemoryStream(legacy));
+            var current = QuestScenePackage.Read(new MemoryStream(bytes));
+            Assert.AreNotEqual(previous.ContentId, current.ContentId);
+            CollectionAssert.AreEqual(previous.SourceIds, current.SourceIds);
+            CollectionAssert.AreEqual(previous.Records, current.Records);
+            CollectionAssert.AreEqual(previous.Centers, current.Centers);
+            int first = 32 + 4 * current.OriginalCount;
+            int last = first + 12 * 3;
+            Assert.IsTrue(legacy.AsSpan(0, first).SequenceEqual(bytes.AsSpan(0, first)));
+            Assert.IsTrue(legacy.AsSpan(last, bytes.Length - last - 32)
+                .SequenceEqual(bytes.AsSpan(last, bytes.Length - last - 32)));
+        }
+
         private sealed class ShortReads : MemoryStream
         {
             public ShortReads(byte[] bytes) : base(bytes) { }

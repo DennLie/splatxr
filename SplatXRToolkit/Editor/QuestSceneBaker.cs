@@ -7,7 +7,8 @@ namespace SplatXR
     internal static class QuestSceneBaker
     {
         internal static string Bake(string inputPath, string destinationPath, Quaternion rotation,
-            float scale, Vector3 translation, Action<string> warning, Action<string, float> progress)
+            float scale, Vector3 translation, Action<string> warning, Action<string, float> progress,
+            bool balanceCellSize = false)
         {
             if (!string.Equals(Path.GetExtension(destinationPath), ".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Expected a .sxrq destination.", nameof(destinationPath));
@@ -18,7 +19,7 @@ namespace SplatXR
             progress?.Invoke("Building spatial levels", .35f);
             var tree = QuestLodBuilder.Build(splats);
             progress?.Invoke("Measuring local detail", .60f);
-            var detail = QuestLodDetail.Bake(splats, tree);
+            var detail = QuestLodDetail.Bake(splats, tree, balanceCellSize);
             string temp = Path.Combine(Path.GetDirectoryName(destination), Guid.NewGuid().ToString("N") + ".part");
             bool created = false;
             long length;

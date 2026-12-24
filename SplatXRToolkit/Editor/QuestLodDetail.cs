@@ -8,12 +8,14 @@ namespace SplatXR
     // The player only needs the three resulting floats per cell.
     internal static class QuestLodDetail
     {
-        internal static float[] Bake(QuestSplatData[] source, QuestLodTree tree)
+        internal static float[] Bake(QuestSplatData[] source, QuestLodTree tree, bool balanceCellSize = false)
         {
+            double[] extents = balanceCellSize ? new double[tree.Cells.Length] : null;
+            double median = balanceCellSize ? MedianSizeSquared(source, tree, extents) : 0;
             var result = new float[checked(3 * tree.Cells.Length)];
             for (int i = 0; i < tree.Cells.Length; ++i)
             {
-                Vector3 v = Factors(source, tree.OriginalIds, tree.Cells[i]);
+                Vector3 v = Factors(source, tree.OriginalIds, tree.Cells[i], median, extents?[i] ?? 0);
                 result[3 * i] = v.x;
                 result[3 * i + 1] = v.y;
                 result[3 * i + 2] = v.z;
@@ -54,9 +56,43 @@ namespace SplatXR
             public double Half => (high - low) * 0.5;
         }
 
-        private static bool Unit(float value) => value >= 0 && value <= 1.00001f;
+        // Use the same spatial centers as the runtime planner. An outlying
+        // splat can make a group of 256 cover a large, mostly empty box.
+        private static double CenterSizeSquared(QuestSplatData[] source, int[] ids, QuestLodCell cell)
+        {
+            Axis x = default, y = default, z = default;
+            for (int i = 0; i < cell.Count; ++i)
+            {
+                var p = source[ids[cell.Start + i]].CenterOpacity;
+                x.Add(p.x, 0, i == 0);
+                y.Add(p.y, 0, i == 0);
+                z.Add(p.z, 0, i == 0);
+            }
+            return x.Half * x.Half + y.Half * y.Half + z.Half * z.Half;
+        }
 
-        internal static Vector3 Factors(QuestSplatData[] source, int[] ids, QuestLodCell cell)
+        private static double MedianSizeSquared(QuestSplatData[] source, QuestLodTree tree, double[] extents)
+        {
+            var sizes = new double[tree.Cells.Length];
+            int n = 0;
+            for (int i = 0; i < tree.Cells.Length; ++i)
+            {
+                var cell = tree.Cells[i];
+                if (cell.Count != QuestLodBuilder.CellSize) continue;
+                double size = CenterSizeSquared(source, tree.OriginalIds, cell);
+                if (size > 0 && double.IsFinite(size))
+                {
+                    extents[i] = size;
+                    sizes[n++] = size;
+                }
+            }
+            if (n == 0) return 0;
+            Array.Sort(sizes, 0, n);
+            return .5 * (sizes[(n - 1) / 2] + sizes[n / 2]);
+        }
+
+        internal static Vector3 Factors(QuestSplatData[] source, int[] ids, QuestLodCell cell,
+            double median = 0, double extent2 = 0)
         {
             // The final partial cell has groups of different sizes.
             if (cell.Count != QuestLodBuilder.CellSize) return Vector3.one;
@@ -68,8 +104,13 @@ namespace SplatXR
                 ref readonly var d = ref source[ids[cell.Start + i]];
                 var p = d.CenterOpacity;
                 var c = d.Color;
-                if (!(p.w >= 0 && p.w <= 1) || !Unit(c.x) || !Unit(c.y) || !Unit(c.z))
+                if (!(p.w >= 0 && p.w <= 1) || !float.IsFinite(c.x) || !float.IsFinite(c.y) || !float.IsFinite(c.z))
                     return Vector3.one;
+                // Projected SH colors can contain highlights or tiny negative
+                // values from rounding. Bound only the contrast measurement.
+                c.x = Mathf.Clamp01(c.x);
+                c.y = Mathf.Clamp01(c.y);
+                c.z = Mathf.Clamp01(c.z);
                 double xx = d.CovA.x, xy = d.CovA.y, xz = d.CovA.z;
                 double yy = d.CovB.x, yz = d.CovB.y, zz = d.CovB.z;
                 if (!double.IsFinite(xx + xy + xz + yy + yz + zz)) return Vector3.one;
@@ -86,6 +127,20 @@ namespace SplatXR
             }
             double size2 = x.Half*x.Half + y.Half*y.Half + z.Half*z.Half;
             if (!double.IsFinite(size2)) return Vector3.one;
+            if (median > 0 && extent2 > 0)
+            {
+                // The runtime score already grows with the squared radius of
+                // the centers. Limit the advantage of very wide cells. Use
+                // relative size so changing import units preserves priority.
+                double size = Math.Clamp(Math.Sqrt(Math.Sqrt(median / extent2)), .04, 10);
+                // Normalize summed projected area by center extent. Bound
+                // the gain for coincident centers and sparse outliers.
+                double fill = Math.Sqrt(Math.Clamp(area / extent2 / .32, .025, 20));
+                double weight = size * fill;
+                return new Vector3(Mathf.Clamp(four.Factor(weight), .5f, 25f),
+                    Mathf.Clamp(sixteen.Factor(weight), .5f, 25f),
+                    Mathf.Clamp(sixtyFour.Factor(weight), .5f, 25f));
+            }
             // Relative projected area avoids spending most of the budget on
             // large, sparse cells. Favor lower mean opacity where merging can
             // lose overlapping layers. Neither term changes the pixel estimate.

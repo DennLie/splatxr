@@ -50,6 +50,163 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void OutOfRangeRgbDoesNotDisableAnEntireCell()
+        {
+            var input = new QuestSplatData[256];
+            for (int i = 0; i < input.Length; ++i)
+                input[i] = Splat(Vector3.zero, (i & 1) == 0 ? Vector3.zero : Vector3.one, .75f);
+            var tree = QuestLodBuilder.Build(input);
+            var expected = QuestLodDetail.Bake(input, tree);
+            Assert.Greater(expected[0], 1f);
+            input[0] = Splat(Vector3.zero, new Vector3(-5.9604645e-8f, 0, 0), .75f);
+            input[1] = Splat(Vector3.zero, new Vector3(1, 4.2f, 1), .75f);
+            var original = (QuestSplatData[])input.Clone();
+            CollectionAssert.AreEqual(expected, QuestLodDetail.Bake(input, tree));
+            CollectionAssert.AreEqual(original, input);
+        }
+
+        [Test]
+        public void HdrContrastIsBoundedForScoringOnly()
+        {
+            var data = new QuestSplatData[256];
+            for (int i = 0; i < data.Length; ++i)
+                data[i] = Splat(Vector3.zero, new Vector3(1, .02f * (i % 3), 0), .5f);
+            var tree = QuestLodBuilder.Build(data);
+            var control = QuestLodDetail.Bake(data, tree);
+            for (int i = 0; i < data.Length; i += 4)
+                data[i] = Splat(Vector3.zero, new Vector3(float.MaxValue, .02f * (i % 3), float.MinValue), .5f);
+            var actual = QuestLodDetail.Bake(data, tree);
+            Assert.IsTrue(QuestLodAsset.ValidDetail(tree.Cells, actual));
+            CollectionAssert.AreEqual(control, actual);
+            Assert.AreEqual(float.MaxValue, data[0].Color.x);
+            Assert.AreEqual(float.MinValue, data[0].Color.z);
+        }
+
+        [Test]
+        public void NonFiniteColorRemainsNeutralEvenAlongsideHdr()
+        {
+            var data = new QuestSplatData[256];
+            for (int i = 0; i < data.Length; ++i)
+                data[i] = Splat(Vector3.zero, new Vector3(.9f, -1e-7f, 3f), .5f);
+            var tree = QuestLodBuilder.Build(data);
+            foreach (float invalid in new[] { float.NaN, float.NegativeInfinity, float.PositiveInfinity })
+            for (int channel = 0; channel < 3; channel++)
+            {
+                var rgb = new Vector3(.2f, .8f, 1.5f);
+                rgb[channel] = invalid;
+                data[253] = Splat(Vector3.zero, rgb, .5f);
+                CollectionAssert.AreEqual(new[] { 1f, 1f, 1f }, QuestLodDetail.Bake(data, tree));
+            }
+        }
+
+        [Test]
+        public void OutOfRangeOpacityStillRejectsDetail()
+        {
+            var data = new QuestSplatData[256];
+            for (int i = 0; i < data.Length; ++i)
+                data[i] = Splat(Vector3.zero, new Vector3(.7f, .2f, 2f), .5f);
+            var tree = QuestLodBuilder.Build(data);
+            foreach (float a in new[] { -.01f, 1.1f, float.NaN, float.PositiveInfinity })
+            {
+                data[255] = Splat(Vector3.zero, new Vector3(.1f, .3f, 2f), a);
+                CollectionAssert.AreEqual(new[] { 1f, 1f, 1f }, QuestLodDetail.Bake(data, tree));
+            }
+        }
+
+        [Test]
+        public void HdrCellsKeepIndependentPrioritiesAndNeutralPartialTail()
+        {
+            var data = new QuestSplatData[513];
+            for (int i = 0; i < data.Length; ++i)
+                data[i] = Splat(Vector3.zero, Vector3.one * 1.5f, .5f);
+            var tree = QuestLodBuilder.Build(data);
+            for (int i = 0; i < 256; i += 2)
+                data[tree.OriginalIds[i]] = Splat(Vector3.zero, Vector3.zero, .5f);
+            var actual = QuestLodDetail.Bake(data, tree);
+            Assert.IsTrue(QuestLodAsset.ValidDetail(tree.Cells, actual));
+            for (int i = 0; i < 3; ++i)
+            {
+                Assert.Greater(actual[i], actual[3 + i]);
+                Assert.AreEqual(1f, actual[6 + i]);
+            }
+        }
+
+        private static QuestSplatData[] Graded(float units)
+        {
+            var data = new QuestSplatData[768];
+            for (int i = 0; i < data.Length; ++i)
+            {
+                float extent = 1 << (i / 256);
+                float x = 20 * (i / 256) + (i % 256 < 128 ? -extent : extent);
+                data[i] = Splat(new Vector3(x * units, 0, 0),
+                    Vector3.one * ((i & 1) == 0 ? 1.4f : -.01f), .5f,
+                    units * units * extent * extent / 1024f);
+            }
+            return data;
+        }
+
+        [Test]
+        public void BalancedCellsOffsetTheRadiusAdvantageWithoutReordering()
+        {
+            var data = Graded(1);
+            var tree = QuestLodBuilder.Build(data);
+            var order = (int[])tree.OriginalIds.Clone();
+            var scores = QuestLodDetail.Bake(data, tree, true);
+            Assert.IsTrue(QuestLodAsset.ValidDetail(tree.Cells, scores));
+            CollectionAssert.AreEqual(order, tree.OriginalIds);
+            for (int group = 0; group < 3; group++)
+                Assert.AreEqual(group, order[256 * group] / 256);
+            for (int i = 0; i < 3; ++i)
+            {
+                Assert.Greater(scores[i], scores[3 + i]);
+                Assert.Greater(scores[3 + i], scores[6 + i]);
+            }
+        }
+
+        [Test]
+        public void BalancedCellsUseRelativeScale()
+        {
+            var unit = Graded(1);
+            var tree = QuestLodBuilder.Build(unit);
+            var scores = QuestLodDetail.Bake(unit, tree, true);
+            foreach (float factor in new[] { .0001220703125f, .125f, 256f })
+            {
+                var current = QuestLodDetail.Bake(Graded(factor), tree, true);
+                for (int i = 0; i < scores.Length; ++i)
+                    Assert.AreEqual(scores[i], current[i], 1e-5f);
+            }
+        }
+
+        [Test]
+        public void ZeroExtentAndPartialCellsRetainFallback()
+        {
+            var data = new QuestSplatData[514];
+            for (int i = 0; i < data.Length; ++i)
+                data[i] = Splat(Vector3.zero, new Vector3(.1f, 1.4f, -1), .75f);
+            var tree = QuestLodBuilder.Build(data);
+            var prior = QuestLodDetail.Bake(data, tree);
+            var actual = QuestLodDetail.Bake(data, tree, true);
+            CollectionAssert.AreEqual(prior, actual);
+            Assert.IsTrue(QuestLodAsset.ValidDetail(tree.Cells, actual));
+            for (int j = 6; j < 9; ++j) Assert.AreEqual(1, actual[j]);
+        }
+
+        [Test]
+        public void BalancedCellsBoundExtremeRatiosAndRejectNonFiniteInputs()
+        {
+            var data = Graded(1);
+            var tree = QuestLodBuilder.Build(data);
+            for (int i = 0; i < 256; ++i)
+                data[i] = Splat(Vector3.right * (i % 2 == 0 ? 1e-12f : 0), Vector3.zero, .5f);
+            data[257] = Splat(Vector3.right * 20, Vector3.up * float.NaN, .5f);
+            data[767] = Splat(Vector3.right * 1e8f, Vector3.one, .5f);
+            var actual = QuestLodDetail.Bake(data, tree, true);
+            Assert.IsTrue(QuestLodAsset.ValidDetail(tree.Cells, actual));
+            for (int j = 3; j < 6; ++j) Assert.AreEqual(1, actual[j]);
+            Assert.Greater(actual[0], actual[6]);
+        }
+
+        [Test]
         public void PartitionsShuffledCentersIntoNestedGroupsWithExactTail()
         {
             var input = new QuestSplatData[513];

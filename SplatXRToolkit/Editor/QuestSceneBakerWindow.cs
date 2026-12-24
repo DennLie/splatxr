@@ -14,6 +14,7 @@ namespace SplatXR
         [SerializeField] private string output = "";
         [SerializeField] private int up;
         [SerializeField] private float scale = 1f;
+        [SerializeField] private bool balanceCellSize;
         [SerializeField] private Vector3 offset;
         private Vector2 scroll;
         private readonly List<(string text, MessageType type)> results = new List<(string, MessageType)>();
@@ -58,6 +59,9 @@ namespace SplatXR
             scale = EditorGUILayout.FloatField("Scale", scale);
             offset = EditorGUILayout.Vector3Field("Offset", offset);
             EditorGUILayout.HelpBox("The same transform applies to every source before the usual X reflection. Many COLMAP scenes use Y-down.", MessageType.Info);
+            balanceCellSize = EditorGUILayout.Toggle(new GUIContent("Balance Cell Size",
+                "Reduce the priority of large, sparse cells when baking local detail. Rebuild matching views after a change."),
+                balanceCellSize);
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Output Folder", GUILayout.Width(110)))
             {
@@ -174,7 +178,7 @@ namespace SplatXR
                         string summary = QuestSceneBaker.Bake(input, path, rotation, scale, offset,
                             warnings.Add,
                             (step, fraction) => EditorUtility.DisplayProgressBar(title, step,
-                                (i + Mathf.Clamp01(fraction)) / inputs.Count));
+                                (i + Mathf.Clamp01(fraction)) / inputs.Count), balanceCellSize);
                         results.Add(($"{Path.GetFileName(input)} → {Path.GetFileName(path)}\n{summary}", MessageType.Info));
                         if (warnings.Count != 0)
                             results.Add((title + "\n" + string.Join("\n", warnings), MessageType.Warning));
