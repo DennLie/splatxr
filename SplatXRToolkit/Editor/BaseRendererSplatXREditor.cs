@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questDenseProxies", "questTurnMode",
+            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -391,6 +391,8 @@ namespace SplatXR
                 new GUIContent("Skip Pixel Estimate", "Save CPU time on live LoD when Pixel Budget is zero. Prepared views retain their baked estimate."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questPeripheralPriority"),
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questStabilizeLod"),
+                new GUIContent("Stabilize Live LoD", "Reduce changes between nearby camera poses. Compare moving and stationary views."));
             var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");
             EditorGUILayout.PropertyField(detail, new GUIContent("Prioritize Local Detail",
                 "Use baked color variation, density and opacity to choose which cells to refine first."));

@@ -65,6 +65,8 @@ namespace SplatXR
         public float questPeripheralPriority = 1f;
         [Tooltip("Prefer detail where merging splats loses local color and coverage. Requires a recent Quest LoD bake. Compare image stability and GPU time at your target budget.")]
         public bool questPrioritizeLocalDetail;
+        [Tooltip("Keep similar live LoD choices across head turns and taper priority near the edge. This may delay refinement of new detail.")]
+        public bool questStabilizeLod;
         [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
         public bool questDenseProxies;
 
@@ -446,7 +448,7 @@ namespace SplatXR
                     questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
                     questPrioritizeLocalDetail, submit,
                     questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
-                    questSkipPixelEstimate, questFilterThinSplats);
+                    questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod);
         }
 
         private void Update()

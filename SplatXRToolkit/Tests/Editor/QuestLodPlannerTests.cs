@@ -12,9 +12,98 @@ namespace SplatXR.Tests
 
         [TestCase(511, 1)]
         [TestCase(512, 1)]
+        [TestCase(1025, 65)]
+        public void StableRefinementMatchesExactHeapAcrossViews(int count, int tail) =>
+            CompareHeaps(count, tail, true);
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void StableRefinementRetainsCloseChoicesAndReleasesStaleOnes(bool skip)
+        {
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var view = new QuestLodView
+            {
+                Near = .05f, Far = 100f, HalfSize = new Vector2(32f, 32f), SplatBudget = 5,
+                StabilizeLod = true, SkipPixelEstimate = skip, Left = new QuestLodEye(clip, Matrix4x4.identity)
+            };
+            var planner = new QuestLodPlanner(Cells, 128, new Vector4[2]);
+            void Check(float first, int expected)
+            {
+                planner.Begin(view, Matrix4x4.identity);
+                planner.Consider(0, new Bounds(new Vector3(0, 0, first), .05f * Vector3.one), Matrix4x4.identity, true, false);
+                planner.Consider(1, new Bounds(Vector3.forward, .05f * Vector3.one), Matrix4x4.identity, true, false);
+                planner.Refine();
+                Assert.IsTrue(planner.Range(0, out _, out int a, out _));
+                Assert.IsTrue(planner.Range(1, out _, out int b, out _));
+                Assert.AreEqual(expected, a);
+                Assert.AreEqual(5 - a, b);
+                Assert.IsFalse(planner.OverBudget);
+            }
+
+            Check(.9f, 4);
+            Check(1.18f, 4);
+            Check(3f, 1);
+            Check(.9f, 1);
+            view.StabilizeLod = false;
+            Check(.97f, 4);
+            Check(1.18f, 1);
+            view.StabilizeLod = true;
+            Check(.97f, 4);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void StableRefinementTapersContinuouslyAtThePaddedEdge(bool vertical)
+        {
+            var clip = Matrix4x4.identity;
+            var eye = new QuestLodEye(clip, Matrix4x4.identity);
+            var view = new QuestLodView { Near = .05f, Far = 100f, HalfSize = new Vector2(50f, 50f) };
+            foreach (float sign in new[] { -1f, 1f })
+            {
+                float last = 1f;
+                for (int i = 0; i <= 160; ++i)
+                {
+                    float d = .01f * i;
+                    Vector3 center = Vector3.forward + (vertical ? Vector3.up : Vector3.right) * (d * sign);
+                    view.StabilizeLod = false;
+                    var plain = eye.Project(center, .05f, view);
+                    view.StabilizeLod = true;
+                    var stable = eye.Project(center, .05f, view);
+                    Assert.AreEqual(plain.VisibleArea(.01f, 4, view.HalfSize),
+                        stable.VisibleArea(.01f, 4, view.HalfSize));
+                    float weight = stable.AngularScale * (1f + d * d) / 2500f;
+                    Assert.That(weight, Is.InRange(last - .06f, last + .00001f));
+                    if (i <= 25) Assert.AreEqual(1f, weight, .0001f);
+                    last = weight;
+                }
+                Assert.That(last, Is.InRange(.01f, .65f));
+            }
+        }
+
+        [Test]
+        public void StableRefinementDoesNotDivideByZeroAtCameraOrigin()
+        {
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var eye = new QuestLodEye(clip, Matrix4x4.identity);
+            var view = new QuestLodView
+            {
+                Near = 0f, Far = 100f, HalfSize = new Vector2(32f, 32f),
+                SkipPixelEstimate = true, StabilizeLod = true
+            };
+            var projection = eye.Project(Vector3.zero, 0f, view);
+            Assert.IsTrue(float.IsFinite(projection.AngularScale));
+        }
+
+        [TestCase(511, 1)]
+        [TestCase(512, 1)]
         [TestCase(512, 7)]
         [TestCase(1025, 65)]
-        public void CountRefinementMatchesExactHeapAcrossViews(int count, int tail)
+        public void CountRefinementMatchesExactHeapAcrossViews(int count, int tail) =>
+            CompareHeaps(count, tail, false);
+
+        private static void CompareHeaps(int count, int tail, bool stabilize)
         {
             int originals = (count - 1) * 256 + tail;
             var cells = new QuestLodCell[count];
@@ -40,7 +129,7 @@ namespace SplatXR.Tests
                 var view = new QuestLodView
                 {
                     Near = .05f, Far = 100f, HalfSize = new Vector2(505, 528),
-                    SplatBudget = budget, PeripheralReduction = .7f,
+                    SplatBudget = budget, PeripheralReduction = .7f, StabilizeLod = stabilize,
                     PrioritizeLocalDetail = frame >= 2 && frame < 7,
                     Left = new QuestLodEye(clip, Matrix4x4.identity)
                 };

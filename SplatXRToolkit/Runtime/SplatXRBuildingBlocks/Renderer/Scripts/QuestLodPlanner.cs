@@ -9,6 +9,7 @@ namespace SplatXR
         public float PixelBudget;
         public float PeripheralReduction;
         public bool PrioritizeLocalDetail;
+        public bool StabilizeLod;
         public bool SkipPixelEstimate;
         public Vector2 HalfSize;
         public float Near, Far;
@@ -38,9 +39,29 @@ namespace SplatXR
             float distance2 = point.w * point.w + u * u + v * v;
             // Frustum padding protects fast head turns. Keep most of the detail
             // budget for cells actually in view, including the other eye's view.
-            float priority = point.w >= view.Near &&
-                point.x >= detail.x * point.w && point.x <= detail.y * point.w &&
-                point.y >= detail.z * point.w && point.y <= detail.w * point.w ? 1f : 0.05f;
+            float priority;
+            if (view.StabilizeLod)
+            {
+                // A hard step in priority swaps entire cells near the padded
+                // edge. Taper around it in clip space. Give a cell that still
+                // reaches into the image a wider transition than a small cell.
+                priority = 0.1f;
+                if (point.w >= view.Near && point.w > 0f)
+                {
+                    float margin = Math.Min(Math.Min(point.x - detail.x * point.w, detail.y * point.w - point.x),
+                        Math.Min(point.y - detail.z * point.w, detail.w * point.w - point.y));
+                    float extra = 1.5f * extent * Math.Max(fx, fy);
+                    float a = Mathf.Clamp01((margin + 0.13f * point.w + extra) /
+                        (0.4f * point.w + 1.5f * extra));
+                    priority += (1f - 0.1f) * a * a * (3f - 2f * a);
+                }
+            }
+            else
+            {
+                priority = point.w >= view.Near &&
+                    point.x >= detail.x * point.w && point.x <= detail.y * point.w &&
+                    point.y >= detail.z * point.w && point.y <= detail.w * point.w ? 1f : 0.05f;
+            }
             if (view.PeripheralReduction > 0f && point.w > view.Near)
             {
                 // Screen center differs from the optical axis for asymmetric eyes.
@@ -183,13 +204,14 @@ namespace SplatXR
             // callers that pass individual bounds retain eager evaluation.
             centerBounds = centers;
             toWorld = matrix;
+            bool policyChanged = this.view.StabilizeLod != view.StabilizeLod;
             this.view = view;
             // A pixel limit must always see the full stereo cost, including
             // when the limit is enabled between successive sorts.
             this.view.SkipPixelEstimate &= view.PixelBudget <= 0f;
             var nextDetail = view.PrioritizeLocalDetail ? bakedDetail : null;
-            // A live toggle must not inherit the previous mode's 15% retention bonus.
-            if (nextDetail != detail) ResetLevels();
+            // Switching scoring policies must discard the previous policy's retention bonus.
+            if (policyChanged || nextDetail != detail) ResetLevels();
             detail = nextDetail;
             scaleSquared = (matrix.GetColumn(0).sqrMagnitude + matrix.GetColumn(1).sqrMagnitude +
                 matrix.GetColumn(2).sqrMagnitude) / 3f;
@@ -428,7 +450,10 @@ namespace SplatXR
             // Score is called only for levels 1..3. Preserve pixel cost and coverage.
             float priority = c.Priority;
             if (detail != null) priority *= detail[3 * cell + c.Level - 1];
-            return priority * (c.Previous >= 0 && c.Previous < c.Level ? 1.15f : 1f) / cells[cell].Size(c.Level);
+            // The bonus applies only to steps restoring a previously held
+            // level, so the scores within a cell are still non-increasing.
+            float retention = view.StabilizeLod ? 2.15f : 1.15f;
+            return priority * (c.Previous >= 0 && c.Previous < c.Level ? retention : 1f) / cells[cell].Size(c.Level);
         }
 
         private void Heapify()

@@ -22,7 +22,14 @@ namespace SplatXR.Tests
         private const string Outside = "200,0,2,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
 
         [UnityTest]
-        public IEnumerator LocalDetailSwitchUpdatesStationaryViewAndRestoresOriginalChoice()
+        public IEnumerator LocalDetailSwitchUpdatesStationaryViewAndRestoresOriginalChoice() =>
+            CheckStationaryChoice(false);
+
+        [UnityTest]
+        public IEnumerator StabilitySwitchUpdatesStationaryViewAndRestoresOriginalChoice() =>
+            CheckStationaryChoice(true);
+
+        private static IEnumerator CheckStationaryChoice(bool stability)
         {
             if (!QuestSplatRenderer.IsSupported || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
                 GraphicsSettings.currentRenderPipeline != null)
@@ -41,7 +48,11 @@ namespace SplatXR.Tests
             var input = new TextAsset("Detail test");
             try
             {
-                // Both cells occupy the same space. The coarse proxies are transparent.
+                // For the stability toggle, make the red cell larger and place its
+                // original centers near the view edge. Both sets of proxies still
+                // mark the winning choice at image center. Coarse proxies are clear.
+                camera.fieldOfView = 60f;
+                camera.aspect = 1f;
                 // With a budget of 20 only one cell can switch from 4 to 16 proxies.
                 var ids = new int[512];
                 var positions = new Vector3[512];
@@ -52,7 +63,9 @@ namespace SplatXR.Tests
                 for (int i = 0; i < ids.Length; ++i)
                 {
                     ids[i] = i;
-                    positions[i] = new Vector3(i % 2 == 0 ? -.05f : .05f, 0, 3);
+                    float sign = i % 2 == 0 ? -1f : 1f;
+                    float x = stability && i < 256 ? 1.84f + sign * .07f : sign * .05f;
+                    positions[i] = new Vector3(x, 0, 3);
                     colors[i] = i < 256 ? Vector3.right : Vector3.up;
                     alpha[i] = 1;
                     covA[i] = new Vector3(.01f, 0, 0);
@@ -73,14 +86,14 @@ namespace SplatXR.Tests
                     for (int frame = 0; frame < 60; ++frame)
                     {
                         renderer.Render(camera, source, scene.transform, 0, 0, false, default, default, default,
-                            20, 0, prioritizeLocalDetail: on);
+                            20, 0, prioritizeLocalDetail: !stability && on, stabilizeLod: stability && on);
                         camera.Render();
                         Color c = ReadCenter(target, pixel);
                         matched = on ? c.g > .95f && c.r < .01f : c.r > .95f && c.g < .01f;
                         if (matched) break;
                         yield return null;
                     }
-                    Assert.IsTrue(matched, $"Local detail enabled={on}");
+                    Assert.IsTrue(matched, $"Stability test={stability}, option enabled={on}");
                     Assert.AreEqual(20, renderer.SubmittedCount);
                     Assert.AreEqual(20, renderer.ProxyCount);
                     Assert.IsFalse(renderer.OverBudget);

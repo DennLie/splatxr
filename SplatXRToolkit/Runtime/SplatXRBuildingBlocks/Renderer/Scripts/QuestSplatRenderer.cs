@@ -652,6 +652,7 @@ namespace SplatXR
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
                 Lod.PrioritizeLocalDetail == other.Lod.PrioritizeLocalDetail &&
+                Lod.StabilizeLod == other.Lod.StabilizeLod &&
                 Lod.SkipPixelEstimate == other.Lod.SkipPixelEstimate &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
@@ -662,7 +663,8 @@ namespace SplatXR
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
-            QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false)
+            QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
+            bool stabilizeLod = false)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -764,6 +766,7 @@ namespace SplatXR
                 view.Lod.PixelBudget = pixelBudget;
                 view.Lod.SkipPixelEstimate = skipPixelEstimate && pixelBudget <= 0f;
                 view.Lod.PrioritizeLocalDetail = prioritizeLocalDetail;
+                view.Lod.StabilizeLod = stabilizeLod;
                 if (!camera.orthographic && peripheralPriority >= 0.1f && peripheralPriority < 1f)
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }
