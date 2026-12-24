@@ -18,6 +18,24 @@ namespace SplatXR
         private readonly Bounds[] blocks;
         private readonly Bounds[] centerBounds;
         private readonly BlockMasks[] blockMasks;
+        // Each run of adjacent spatial cells shares a conservative plane test.
+        private const int GroupSize = 32;
+        private readonly BlockGroup[] groups;
+
+        // Preserve the actual center and extent values used by ClipBlock. An
+        // aggregate AABB reconstructed from its corners can shrink by rounding.
+        private struct BlockGroup
+        {
+            public Vector3 Low, High, Extents;
+
+            public void Include(Bounds block, bool first)
+            {
+                Low = first ? block.center : Vector3.Min(Low, block.center);
+                High = first ? block.center : Vector3.Max(High, block.center);
+                Extents = first ? block.extents : Vector3.Max(Extents, block.extents);
+            }
+        }
+
         private struct BlockMasks
         {
             public int Left, Right;
@@ -65,6 +83,7 @@ namespace SplatXR
                 blocks = new Bounds[cells.Length];
                 centerBounds = new Bounds[cells.Length];
                 blockMasks = new BlockMasks[cells.Length];
+                groups = new BlockGroup[(cells.Length + GroupSize - 1) / GroupSize];
             }
             else
             {
@@ -119,6 +138,7 @@ namespace SplatXR
                 var min = new Vector3(x.Min, y.Min, z.Min);
                 var max = new Vector3(x.Max, y.Max, z.Max);
                 blocks[i] = Support(min, max);
+                if (groups != null) groups[i / GroupSize].Include(blocks[i], i % GroupSize == 0);
                 low = Vector3.Min(low, min);
                 high = Vector3.Max(high, max);
             }
@@ -198,8 +218,17 @@ namespace SplatXR
             if (planner != null)
             {
                 planner.Begin(lodView, localToWorld, centerBounds);
+                int leftPlanes = 0, rightPlanes = -1;
                 for (int i = 0; i < blocks.Length; ++i)
                 {
+                    // Only the undecided planes need a per-block test. Keep separate
+                    // masks for asymmetric eyes and preserve the original cell order.
+                    if (cull && i % GroupSize == 0)
+                    {
+                        ref readonly BlockGroup group = ref groups[i / GroupSize];
+                        leftPlanes = leftEye.ClipGroup(group);
+                        if (stereo) rightPlanes = rightEye.ClipGroup(group);
+                    }
                     Bounds block = blocks[i];
                     bool outside = false;
                     if (crop)
@@ -212,8 +241,8 @@ namespace SplatXR
                     // Retain which planes intersect each cell. The selected level
                     // is contained by the same conservative bounds.
                     ref BlockMasks masks = ref blockMasks[i];
-                    masks.Left = outside ? -1 : cull ? leftEye.ClipBlock(block) : 0;
-                    masks.Right = outside || !stereo ? -1 : rightEye.ClipBlock(block);
+                    masks.Left = outside ? -1 : leftPlanes <= 0 ? leftPlanes : leftEye.ClipBlock(block, leftPlanes);
+                    masks.Right = outside ? -1 : rightPlanes <= 0 ? rightPlanes : rightEye.ClipBlock(block, rightPlanes);
                     planner.Consider(i, centerBounds[i], localToWorld, masks.Left >= 0, masks.Right >= 0);
                 }
                 planner.Refine();
@@ -480,16 +509,30 @@ namespace SplatXR
 
             // Negative means outside, zero means fully inside. A positive mask
             // identifies the planes still requiring per-splat tests.
-            public int ClipBlock(Bounds block)
+            public int ClipBlock(Bounds block, int remaining = -1)
             {
+                if (remaining < 0) remaining = (1 << planeCount) - 1;
                 int mask = 0;
-                for (int i = 0; i < planeCount; ++i)
+                for (int i = 0; remaining != 0; ++i, remaining >>= 1)
                 {
+                    if ((remaining & 1) == 0) continue;
                     ref readonly LocalPlane plane = ref planes[i];
                     float center = plane.At(block.center);
                     float extent = Vector3.Dot(plane.AbsoluteNormal, block.extents) * supportScale;
                     if (center < -extent) return -1;
                     if (center < extent) mask |= 1 << i;
+                }
+                return mask;
+            }
+
+            public int ClipGroup(in BlockGroup group)
+            {
+                int mask = 0;
+                for (int i = 0; i < planeCount; ++i)
+                {
+                    int bit = planes[i].Mask(group, supportScale, 1 << i);
+                    if (bit < 0) return -1;
+                    mask |= bit;
                 }
                 return mask;
             }
@@ -542,6 +585,20 @@ namespace SplatXR
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public float At(Vector3 center) =>
                 normal.x * center.x + normal.y * center.y + normal.z * center.z + distance;
+
+            // Bound the extrema of the same plane equation and projected
+            // extent used in ClipBlock. A larger support scale remains safe.
+            public int Mask(in BlockGroup group, float scale, int bit)
+            {
+                Vector3 low = group.Low, high = group.High;
+                float extent = Vector3.Dot(AbsoluteNormal, group.Extents) * scale;
+                Vector3 minimum = new Vector3(normal.x >= 0 ? low.x : high.x, normal.y >= 0 ? low.y : high.y,
+                    normal.z >= 0 ? low.z : high.z);
+                if (At(minimum) >= extent) return 0;
+                Vector3 maximum = new Vector3(normal.x >= 0 ? high.x : low.x, normal.y >= 0 ? high.y : low.y,
+                    normal.z >= 0 ? high.z : low.z);
+                return At(maximum) < -extent ? -1 : bit;
+            }
 
             // Evaluate the minimum corner with the very same plane equation
             // used by Intersects. Radius can only expand the visible interval.

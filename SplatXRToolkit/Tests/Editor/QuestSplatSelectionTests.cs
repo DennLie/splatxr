@@ -20,6 +20,103 @@ namespace SplatXR.Tests
                 Assert.That(selection.Order[i], Is.EqualTo(expected[i]), $"Draw slot {i}");
         }
 
+        [TestCase(31, false)]
+        [TestCase(32, true)]
+        [TestCase(33, false)]
+        [TestCase(65, true)]
+        public void GroupedCellsMatchOrdinaryBlocksAcrossBothEyes(int fullCells, bool shear)
+        {
+            int n = fullCells * 256 + 3;
+            var cells = new QuestLodCell[fullCells + 1];
+            for (int i = 0; i <= fullCells; ++i)
+                cells[i] = new QuestLodCell(i * 256, i < fullCells ? 256 : 3, i * 84);
+            var positions = new Vector3[n + fullCells * 84 + 3];
+            var radii = new float[positions.Length];
+            for (int i = 0; i < positions.Length; ++i)
+            {
+                int cell = i < n ? i / 256 : (i - n) / 84;
+                float x = cell < 32 ? -8f : cell < 64 ? 16f : .25f;
+                positions[i] = new Vector3(x + (i % 5) * .125f, cell % 7 - 3, (i % 11) * .0625f);
+                radii[i] = i % 23 == 0 ? .25f : .0625f;
+            }
+            // Put a large support at a group boundary, distant from the minimum center.
+            radii[31 * 256 - 1] = 2f;
+            var grouped = new QuestSplatSelection(positions, radii, n, cells, new Vector4[cells.Length], null, true);
+            Assert.IsFalse(grouped.BuildBounds(7));
+            while (!grouped.BuildBounds(13)) { }
+            var originals = new Vector3[n];
+            var support = new float[n];
+            Array.Copy(positions, originals, n);
+            Array.Copy(radii, support, n);
+            var flat = new QuestSplatSelection(originals, support);
+            var matrix = Matrix4x4.identity;
+            if (shear)
+            {
+                matrix.m00 = -1.5f;
+                matrix.m01 = .375f;
+                matrix.m12 = .25f;
+                matrix.m03 = -.5f;
+            }
+            Plane[] Side(Vector3 normal, float distance) => new[]
+            {
+                new Plane(Vector3.up, 2.125f), new Plane(Vector3.down, 2),
+                new Plane(Vector3.forward, 1), new Plane(Vector3.back, 1),
+                new Plane(normal, distance), new Plane(-normal, 64f)
+            };
+            var left = Side(Vector3.left, -6);
+            var right = Side(Vector3.right, -9);
+            var reject = new[] { new Plane(Vector3.up, -50) };
+            void Compare(Plane[] l, Plane[] r, float scale, bool crop)
+            {
+                int Query(QuestSplatSelection s) => s.Select(matrix, Vector3.up, l, r, .125f,
+                    crop, new Vector3(-32, -2, -.125f), new Vector3(32, 3, 1), Quaternion.identity,
+                    new QuestLodView { SplatBudget = n, SkipPixelEstimate = true }, true, scale);
+                int count = Query(flat);
+                Assert.AreEqual(count, Query(grouped));
+                Assert.AreEqual(0, grouped.ProxyCount);
+                for (int i = 0; i < count; ++i)
+                    if (flat.Order[i] != grouped.Order[i])
+                        Assert.Fail($"Changed order at {i} of {count}.");
+            }
+
+            Compare(left, right, 1, false);
+            Compare(reject, left, 4, true);
+            Compare(right, reject, 1, false);
+            Compare(reject, reject, 1, false);
+            Compare(null, null, 1, false);
+            Compare(right, null, 3.5f, true);
+            Compare(left, right, 1, false);
+        }
+
+        [Test]
+        public void CoarseRangesKeepProxyOnlyCoverageThroughTheLastGroup()
+        {
+            const int count = 65, n = count * 256;
+            var cells = new QuestLodCell[count];
+            var positions = new Vector3[n + count * 84];
+            var radii = new float[positions.Length];
+            var expected = new int[count];
+            for (int i = 0; i < count; ++i)
+            {
+                cells[i] = new QuestLodCell(i * 256, 256, i * 84);
+                int slot = n + cells[i].Offset(3) + i % 4;
+                // Only this proxy's support touches the plane at x = 1.
+                positions[slot] = .5f * Vector3.right;
+                radii[slot] = .25f;
+                expected[i] = slot;
+            }
+            var selection = new QuestSplatSelection(positions, radii, n, cells, new Vector4[count], null, false);
+            var left = new[] { new Plane(Vector3.left, -10) };
+            var right = new[] { new Plane(Vector3.right, -1) };
+            int Query(float scale) => selection.Select(Matrix4x4.identity, Vector3.zero, left, right, 0,
+                false, Vector3.zero, Vector3.zero, Quaternion.identity,
+                new QuestLodView { SplatBudget = count * 4, SkipPixelEstimate = true }, true, scale);
+            Assert.AreEqual(0, Query(1));
+            AssertOrder(selection, Query(2), expected);
+            Assert.AreEqual(count, selection.ProxyCount);
+            Assert.AreEqual(0, Query(1));
+        }
+
         [TestCase(1f, 1f, 1f)]
         [TestCase(-1.5f, .5f, 2f)]
         [TestCase(.75f, 1.25f, -.5f)]
