@@ -139,6 +139,63 @@ namespace SplatXR
             return contentId;
         }
 
+#if UNITY_EDITOR
+        // Colors never enter the spatial bounds, cell priorities, opacity or raster weights.
+        // Stream the verified v1 source into a new package and replace only proxy RGB.
+        internal string CopyWithProxyColors(Stream source, Stream destination, ReadOnlySpan<ushort> colors,
+            CancellationToken token)
+        {
+            int n = OriginalCount, count = Records.Length - n;
+            if (source == destination || !source.CanRead || !source.CanSeek || source.Length != ByteLength(n) ||
+                !destination.CanWrite || !destination.CanSeek || destination.Length != 0 ||
+                destination.Position != 0 || colors.Length != 3 * count)
+                throw new ArgumentException("Expected a matching scene, proxy palette and empty output.");
+            source.Position = 0;
+            using var input = new Transfer(source, false, token);
+            using var output = new Transfer(destination, true, token);
+            var buffer = new byte[256 * 1024];
+            void Copy(int length)
+            {
+                while (length > 0)
+                {
+                    int take = Math.Min(buffer.Length, length);
+                    var bytes = buffer.AsSpan(0, take);
+                    input.Move(bytes);
+                    output.Move(bytes);
+                    length -= take;
+                }
+            }
+
+            int cells = Groups(n, CellSize);
+            Copy(HeaderSize + 4 * n + 12 * cells + 32 * n);
+            for (int first = 0; first < count;)
+            {
+                int take = Math.Min(count - first, buffer.Length / 32);
+                var bytes = buffer.AsSpan(0, 32 * take);
+                input.Move(bytes);
+                var half = MemoryMarshal.Cast<byte, ushort>(bytes);
+                for (int i = 0; i < take; ++i)
+                {
+                    for (int j = 0; j < 3; ++j)
+                    {
+                        ushort code = colors[3 * (first + i) + j];
+                        if ((code & 0x7c00) == 0x7c00)
+                            throw new InvalidDataException("A proxy color is not finite.");
+                        half[16 * i + 6 + j] = code;
+                    }
+                }
+                output.Move(bytes);
+                first += take;
+            }
+            Copy(4 * Records.Length + 16 * cells);
+            if (input.Finish() != ContentId)
+                throw new InvalidDataException("The selected source changed during calibration.");
+            var id = output.Finish();
+            if (destination.Position != source.Length) throw new IOException("Incomplete calibrated package.");
+            return id;
+        }
+#endif
+
         // This method may run on a worker. It never uses a material, camera or GPU handle.
         internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
             int recordLimit = MaxRecords)

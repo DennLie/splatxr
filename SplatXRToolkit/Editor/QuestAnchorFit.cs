@@ -7,7 +7,7 @@ using System.Threading;
 
 namespace SplatXR
 {
-    internal static class QuestAnchorFit
+    internal static partial class QuestAnchorFit
     {
         public const string ProfileId = "spatial-blocks-v4";
         internal const string VisibilityProfile = "visibility";
@@ -473,15 +473,15 @@ namespace SplatXR
             Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
             CancellationToken token, Span<Candidate> pool = default, bool[] chosen = null, CoveragePixel[] coverage = null,
             ChildPixel[] child = null, bool score = false, bool protectChild = false,
-            Span<CoveragePixel> local = default, VisibilityProbe visibility = null)
+            Span<CoveragePixel> local = default, VisibilityProbe visibility = null, ColorProbe colorFit = null)
         {
             bool inspect = coverage != null;
             // Use the full lattice for the main eyes on both passes. Shift a
             // half-resolution lattice for the additional positions, revisiting
             // exactly the same rays during weak-layer recovery.
             int probeIndex = visibility == null ? viewIndex : viewIndex % views;
-            int grid = inspect || (visibility != null && probeIndex < 2) ? 1 : Step;
-            int offset = (probeIndex + 1) % grid;
+            int grid = colorFit?.Grid ?? (inspect || (visibility != null && probeIndex < 2) ? 1 : Step);
+            int offset = colorFit?.Shift ?? (probeIndex + 1) % grid;
             float shift = offset + .5f;
             int width = (cfg.Width + grid - 1 - offset) / grid;
             int height = (cfg.Height + grid - 1 - offset) / grid;
@@ -552,7 +552,7 @@ namespace SplatXR
                     energy = color * (color * (color * .305306011f + .682171111f) + .012522878f);
                     if (!chosen[i] && energy * alpha < .006f) continue;
                 }
-                Vector3 linear = child == null ? default : new Vector3(
+                Vector3 linear = colorFit != null ? FitColor(a) : child == null ? default : new Vector3(
                     Linear(Half[a.R]), Linear(Half[a.G]), Linear(Half[a.B]));
                 int quad = 0, disk = 0;
                 float visible = 0, peak = 0, mass = 0;
@@ -597,7 +597,15 @@ namespace SplatXR
                         if (rho > maxRho) continue;
                         ++disk;
                         if (clipped || (viewIndex < 2 && visibility != null && trans[p] < visibility.Cutoff[ray])) continue;
+                        if (colorFit != null && trans[p] < 1e-7f) continue;
                         float opacity = alpha * MathF.Min(1, boost * MathF.Exp(-4 * rho));
+                        if (colorFit != null)
+                        {
+                            float weight = trans[p] * opacity;
+                            trans[p] -= weight;
+                            colorFit.Add(i, p, id >= n, weight, linear);
+                            continue;
+                        }
                         if (inspect)
                         {
                             ref CoveragePixel pixel = ref coverage[p];
@@ -660,7 +668,7 @@ namespace SplatXR
                         mass += opacity;
                     }
                 }
-                if (inspect) continue;
+                if (inspect || colorFit != null) continue;
                 if (child != null)
                 {
                     if (score) pool[order[i]].Value += visible * scaleWeight + (2f / views) * peak;
@@ -677,7 +685,7 @@ namespace SplatXR
                 sample.Peak = MathF.Max(sample.Peak, peak);
                 sample.Mass += mass * scaleWeight;
             }
-            if (inspect || child != null) return 0;
+            if (inspect || child != null || colorFit != null) return 0;
             double sum = 0;
             for (int i = 0; i < count; ++i) sum += 1 - trans[i];
             return sum / count;

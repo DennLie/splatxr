@@ -175,14 +175,20 @@ namespace SplatXR
         public readonly string ContentId;
         public readonly int OriginalCount;
 
-        public QuestDetailViews(string contentId, int originalCount, QuestDetailView[] items)
+        static void ValidateId(string contentId)
         {
-            if (string.IsNullOrEmpty(contentId) || contentId.Length != 64 || items == null ||
-                items.Length == 0 || items.Length > MaxViews)
-                throw new InvalidDataException("Invalid Quest detail view header.");
+            if (string.IsNullOrEmpty(contentId) || contentId.Length != 64)
+                throw new InvalidDataException("Invalid Quest content ID.");
             foreach (char c in contentId)
                 if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f'))
                     throw new InvalidDataException("Invalid Quest content ID.");
+        }
+
+        public QuestDetailViews(string contentId, int originalCount, QuestDetailView[] items)
+        {
+            ValidateId(contentId);
+            if (items == null || items.Length == 0 || items.Length > MaxViews)
+                throw new InvalidDataException("Invalid Quest detail view header.");
             int total = 0;
             QuestScenePackage.RecordCount(originalCount);
             QuestDetailView previous = null;
@@ -255,6 +261,14 @@ namespace SplatXR
                 ? transitionOrders[slot] : null;
         }
 
+        static void WritePayload(Stream destination, byte[] data, int size)
+        {
+            using var sha = SHA256.Create();
+            byte[] digest = sha.ComputeHash(data, 0, size);
+            destination.Write(data, 0, size);
+            destination.Write(digest, 0, digest.Length);
+        }
+
         internal void Write(Stream destination)
         {
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian required.");
@@ -287,16 +301,31 @@ namespace SplatXR
                 writer.Flush();
                 buffer.Write(MemoryMarshal.AsBytes(v.Storage.AsSpan()));
             }
-            using var sha = SHA256.Create();
-            int size = (int)buffer.Length;
-            byte[] data = buffer.GetBuffer();
-            byte[] digest = sha.ComputeHash(data, 0, size);
-            destination.Write(data, 0, size);
-            destination.Write(digest, 0, digest.Length);
+            WritePayload(destination, buffer.GetBuffer(), (int)buffer.Length);
         }
 
-        internal static QuestDetailViews Read(Stream source, string contentId, int originalCount,
-            CancellationToken cancellation = default)
+#if UNITY_EDITOR
+        // The source is the companion already read for this calibration. Rewriting
+        // from parsed views would normalize stored camera quaternions a second time.
+        internal void CopyWithSceneId(Stream source, Stream destination, string newId, CancellationToken token)
+        {
+            if (source == destination || !source.CanSeek || !source.CanRead || !destination.CanWrite ||
+                !destination.CanSeek || destination.Length != 0 || destination.Position != 0)
+                throw new ArgumentException("Expected a readable companion and empty output.");
+            ValidateId(newId);
+            source.Position = 0;
+            var bytes = VerifiedBytes(source, token);
+            int size = bytes.Length - Digest;
+            const int offset = Header - 64;
+            if (System.Text.Encoding.ASCII.GetString(bytes, offset, 64) != ContentId)
+                throw new InvalidDataException("Mismatched Quest scene.");
+            System.Text.Encoding.ASCII.GetBytes(newId, 0, 64, bytes, offset);
+            token.ThrowIfCancellationRequested();
+            WritePayload(destination, bytes, size);
+        }
+#endif
+
+        static byte[] VerifiedBytes(Stream source, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian required.");
@@ -316,6 +345,14 @@ namespace SplatXR
             using var sha = SHA256.Create();
             if (source.Length != bytes.Length || !bytes.AsSpan(size).SequenceEqual(sha.ComputeHash(bytes, 0, size)))
                 throw new InvalidDataException("Quest detail view integrity check failed.");
+            return bytes;
+        }
+
+        internal static QuestDetailViews Read(Stream source, string contentId, int originalCount,
+            CancellationToken cancellation = default)
+        {
+            byte[] bytes = VerifiedBytes(source, cancellation);
+            int size = bytes.Length - Digest;
             using var buffer = new MemoryStream(bytes, 0, size, false);
             using var reader = new BinaryReader(buffer);
             int magic = reader.ReadInt32(), format = reader.ReadInt32();

@@ -77,6 +77,212 @@ namespace SplatXR.Tests
             };
 
         [Test]
+        public void ColorFitKeepsOriginalsAndOutOfRangeChannelsUntouched()
+        {
+            const int count = 8;
+            var raw = ProbeRecords(count);
+            for (int i = 0; i < 4; ++i) SetProbe(raw, i, 0, 2, .22f, .42f);
+            SetProbe(raw, count, 0, 2, .22f, .85f);
+            SetProbe(raw, count + 1, 0, -2, .22f, .85f);
+            var bits = MemoryMarshal.Cast<byte, ushort>(raw.AsSpan(32 * count));
+            bits[6] = Mathf.FloatToHalf(.48f);
+            bits[7] = Mathf.FloatToHalf(-.1f);
+            bits[8] = Mathf.FloatToHalf(1.5f);
+            var pristine = (byte[])raw.Clone();
+            int[] slots = { count, count + 1 };
+            var fit = QuestAnchorFit.RefineColors(raw, count, slots, ProbeSettings(), .12f, 5);
+            Assert.AreEqual(6, fit.Poses);
+            Assert.AreEqual(1, fit.Changed);
+            Assert.Less(fit.After, fit.Before);
+            Assert.That(Mathf.HalfToFloat(fit.Rgb[0]), Is.InRange(.49f, .681f));
+            Assert.AreEqual(bits[7], fit.Rgb[1]);
+            Assert.AreEqual(bits[8], fit.Rgb[2]);
+            Assert.Zero(fit.Support[1]);
+            for (int j = 0; j < 3; ++j) Assert.AreEqual(bits[16 + 6 + j], fit.Rgb[3 + j]);
+            var exact = QuestAnchorFit.RefineColors(raw, count, Enumerable.Range(0, count).ToArray(),
+                ProbeSettings(), 0, 0);
+            Assert.Zero(exact.Changed);
+            Assert.AreEqual(2, exact.Poses);
+            CollectionAssert.AreEqual(pristine, raw);
+        }
+
+        [Test]
+        public void ColorFitRejectsOverlapsAndHonorsCancellationAndMemoryLimits()
+        {
+            var raw = ProbeRecords(8);
+            var cfg = ProbeSettings();
+            cfg.Width = 129;
+            cfg.Height = 125;
+            int[] slots = { 8, 9 };
+            Assert.Throws<InvalidDataException>(() =>
+                QuestAnchorFit.RefineColors(raw, 8, new[] { 8, 1 }, cfg, .1f, 4));
+            Assert.Throws<InvalidDataException>(() =>
+                QuestAnchorFit.RefineColors(raw.AsSpan(1), 8, slots, cfg, .1f, 4));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                QuestAnchorFit.RefineColors(raw, 8, slots, cfg, .1f, float.NaN));
+            using var cancel = new CancellationTokenSource();
+            Assert.Throws<OperationCanceledException>(() =>
+                QuestAnchorFit.RefineColors(raw, 8, slots, cfg, .1f, 4,
+                    (_, f) => { if (f > .2f) cancel.Cancel(); }, cancel.Token));
+            cfg.MaxScratchMiB = 1;
+            Assert.Throws<InvalidOperationException>(() =>
+                QuestAnchorFit.RefineColors(raw, 8, slots, cfg, .1f, 4));
+        }
+
+        [Test]
+        public void ColorCopyChecksTheSourceDigestAndThePalette()
+        {
+            QuestScenePackage original;
+            var raw = File.ReadAllBytes(package);
+            using (var stream = new MemoryStream(raw)) original = QuestScenePackage.Read(stream);
+            var palette = new ushort[3 * (original.Records.Length - N)];
+            using var input = new MemoryStream(raw);
+            using var buffer = new MemoryStream();
+            Assert.Throws<ArgumentException>(() => original.CopyWithProxyColors(input, input, palette, default));
+            Assert.Throws<ArgumentException>(() => original.CopyWithProxyColors(input, buffer, new ushort[1], default));
+            palette[2] = 0x7c00;
+            Assert.Throws<InvalidDataException>(() => original.CopyWithProxyColors(input, buffer, palette, default));
+            palette[2] = 0;
+            raw[raw.Length - 1] ^= 128;
+            using var invalid = new MemoryStream();
+            Assert.Throws<InvalidDataException>(() => original.CopyWithProxyColors(input, invalid, palette, default));
+        }
+
+        [Test]
+        public void ColorExportRetainsCompactMasksAndCameraBytes()
+        {
+            var result = QuestDetailViewBaker.Export(package, new[] { Inputs() }, false, keepCompleteGroups: true)[0];
+            var ids = result.SpatialIds;
+            Assert.Greater(result.ProxyCount, 1);
+            QuestDetailView Item(int[] slots, QuestDetailView parent = null) =>
+                new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 256, 256, .064f, .05f, 500, .12f, 5, 0,
+                    N, slots, parent);
+            var root = Item(ids);
+            var child = Item(ids.Take(ids.Length - 1).ToArray(), root);
+            using (var stream = File.Create(output))
+                new QuestDetailViews(id, N, new[] { root, child }).Write(stream);
+            string destination = Path.Combine(folder, "new");
+            var before = File.ReadAllBytes(output);
+            // Simulate an exporter whose unit quaternion is within the allowed
+            // tolerance. Loading for display normalizes it, copying must not.
+            int w = 80 + 6 * sizeof(float);
+            BitConverter.GetBytes(1.00002f).CopyTo(before, w);
+            BitConverter.GetBytes(1.00002f).CopyTo(before, w + 68 + ids.Length * sizeof(int));
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                sha.ComputeHash(before, 0, before.Length - 32).CopyTo(before, before.Length - 32);
+            File.WriteAllBytes(output, before);
+            try
+            {
+                var fit = QuestProxyColorBaker.Export(package, destination, 720, false);
+                Assert.AreEqual(1, fit.Views);
+                Assert.Greater(fit.Changed, 0);
+                var after = File.ReadAllBytes(Path.ChangeExtension(fit.File, ".sxrv"));
+                Assert.AreEqual(before.Length, after.Length);
+                Assert.AreEqual(2, BitConverter.ToInt32(after, 4));
+                // Only the package reference and trailing file checksum may change.
+                Assert.IsTrue(before.AsSpan(0, 16).SequenceEqual(after.AsSpan(0, 16)));
+                Assert.IsFalse(before.AsSpan(16, 64).SequenceEqual(after.AsSpan(16, 64)));
+                int length = before.Length - 80 - 32;
+                Assert.IsTrue(before.AsSpan(80, length).SequenceEqual(after.AsSpan(80, length)));
+            }
+            finally
+            {
+                RemoveColorCopy(destination);
+            }
+        }
+
+        private void RemoveColorCopy(string path)
+        {
+            if (!Directory.Exists(path)) return;
+            File.Delete(Path.Combine(path, "scene.sxrq"));
+            File.Delete(Path.Combine(path, "scene.sxrv"));
+            Directory.Delete(path);
+        }
+
+        [TestCase(true, 2)]
+        [TestCase(false, 1)]
+        public void ColorExportMatchesTheNewSceneAndPreservesAllLists(bool all, int views)
+        {
+            QuestDetailViewBaker.Export(package, new[] { Inputs(), Inputs(.04f, 2) }, false,
+                lowerBudgets: new[] { 400 }, keepCompleteGroups: true);
+            string destination = Path.Combine(folder, "new");
+            var sceneBytes = File.ReadAllBytes(package);
+            var detailBytes = File.ReadAllBytes(output);
+            try
+            {
+                float last = -1;
+                var fit = QuestProxyColorBaker.Export(package, destination, 400, all,
+                    (_, f) => { Assert.That(f, Is.InRange(last, 1f)); last = f; });
+                Assert.AreEqual(views, fit.Views);
+                Assert.Greater(fit.Changed, 0);
+                Assert.AreEqual(Path.Combine(destination, "scene.sxrq"), fit.File);
+                Assert.AreEqual(1f, last);
+                QuestScenePackage before, after;
+                using (var stream = File.OpenRead(package)) before = QuestScenePackage.Read(stream);
+                using (var stream = File.OpenRead(fit.File)) after = QuestScenePackage.Read(stream);
+                Assert.AreNotEqual(before.ContentId, after.ContentId);
+                CollectionAssert.AreEqual(before.SourceIds, after.SourceIds);
+                var a = MemoryMarshal.AsBytes(before.Records.AsSpan());
+                var b = MemoryMarshal.AsBytes(after.Records.AsSpan());
+                int changed = 0;
+                for (int i = 0; i < before.Records.Length; ++i)
+                {
+                    if (a.Slice(32 * i, 32).SequenceEqual(b.Slice(32 * i, 32))) continue;
+                    Assert.GreaterOrEqual(i, N);
+                    Assert.IsTrue(a.Slice(32 * i, 12).SequenceEqual(b.Slice(32 * i, 12)));
+                    Assert.IsTrue(a.Slice(32 * i + 18, 14).SequenceEqual(b.Slice(32 * i + 18, 14)));
+                    ++changed;
+                }
+                Assert.AreEqual(fit.Changed, changed);
+                using var original = File.OpenRead(output);
+                using var refined = File.OpenRead(Path.ChangeExtension(fit.File, ".sxrv"));
+                var oldViews = QuestDetailViews.Read(original, id, N);
+                var newViews = QuestDetailViews.Read(refined, after.ContentId, N);
+                Assert.AreEqual(4, oldViews.Items.Length);
+                Assert.AreEqual(oldViews.Items.Length, newViews.Items.Length);
+                for (int i = 0; i < oldViews.Items.Length; ++i)
+                {
+                    Assert.IsTrue(oldViews.Items[i].SameCapture(newViews.Items[i]));
+                    CollectionAssert.AreEqual(oldViews.Items[i].SpatialIds(), newViews.Items[i].SpatialIds());
+                }
+                Assert.Throws<IOException>(() => QuestProxyColorBaker.Export(package, destination, 400, all));
+            }
+            finally
+            {
+                RemoveColorCopy(destination);
+            }
+            CollectionAssert.AreEqual(sceneBytes, File.ReadAllBytes(package));
+            CollectionAssert.AreEqual(detailBytes, File.ReadAllBytes(output));
+        }
+
+        [Test]
+        public void ColorExportAbortsWithoutPublishingPartialFiles()
+        {
+            QuestDetailViewBaker.Export(package, new[] { Inputs() }, false, keepCompleteGroups: true);
+            string destination = Path.Combine(folder, "new");
+            using var cancel = new CancellationTokenSource();
+            try
+            {
+                Assert.Throws<ArgumentOutOfRangeException>(() => QuestProxyColorBaker.Export(package, destination, 0, false));
+                Assert.Throws<InvalidOperationException>(() => QuestProxyColorBaker.Export(package, destination, 1, false));
+                Assert.Throws<OperationCanceledException>(() =>
+                    QuestProxyColorBaker.Export(package, destination, 720, true,
+                        (_, f) => { if (f >= .95f) cancel.Cancel(); }, cancel.Token));
+                Assert.IsFalse(Directory.Exists(destination));
+                Assert.IsEmpty(Directory.GetDirectories(folder));
+                var bytes = File.ReadAllBytes(output);
+                bytes[bytes.Length - 1] ^= 128;
+                File.WriteAllBytes(output, bytes);
+                Assert.Throws<InvalidDataException>(() => QuestProxyColorBaker.Export(package, destination, 720, true));
+                Assert.IsFalse(Directory.Exists(destination));
+            }
+            finally
+            {
+                RemoveColorCopy(destination);
+            }
+        }
+
+        [Test]
         public void VisibilityUsesBothEyesAndCanRevealARearSplatAfterMoving()
         {
             var options = ProbeSettings();
