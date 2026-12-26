@@ -101,6 +101,8 @@ namespace SplatXR
         public bool QuestInitializing => (Library != null && Library.IsLoading) ||
             (questRenderer != null && !questRenderer.Ready);
         public bool QuestRendererActive => ActiveRenderer != null && ActiveRenderer.Ready;
+        // Read after LateUpdate. A retained order may be available even when no draw was queued.
+        public QuestSubmission QuestLastSubmission => ActiveRenderer?.LastSubmission ?? default;
         public int QuestSubmittedCount => ActiveRenderer != null && meshRenderer != null &&
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? ActiveRenderer.SubmittedCount : 0;
         public float QuestSelectionMs => ActiveRenderer?.SelectionMs ?? 0;

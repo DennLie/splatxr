@@ -128,72 +128,223 @@ namespace SplatXR
                 return;
             }
 
-            string usplatDirectory = Path.GetDirectoryName(usplatCsvPath);
-            string usplatFileName = Path.GetFileNameWithoutExtension(usplatCsvPath);
-            string plyPath = Path.Combine(usplatDirectory, usplatFileName + "_converted.ply");
+            if (SplatXRMeshingTool.FindExecutable() == null)
+            {
+                Debug.LogError(SplatXRMeshingTool.MissingMessage);
+                return;
+            }
 
+            MeshBake job = null;
+            bool handedOff = false;
             try
             {
-                UsplatToPlyConverter.Convert(usplatCsvPath, plyPath, flipY: false);
+                job = new MeshBake(usplatCsvPath);
+                UsplatToPlyConverter.Convert(usplatCsvPath, job.Ply, flipY: false);
+                handedOff = ApplyPhysicsToSplat(targetSplat, usplatCsvPath, job, parameters);
+                if (!handedOff) Debug.LogError($"Mesh generation did not start for {targetSplat.name}.");
             }
             catch (System.Exception ex)
             {
-                Debug.LogError($"Failed to convert USplat to PLY: {ex.Message}");
-                return;
+                Debug.LogError($"Could not prepare physics mesh: {ex.Message}");
             }
-
-            ApplyPhysicsToSplat(targetSplat, usplatCsvPath, plyPath, parameters);
+            finally
+            {
+                if (!handedOff) job?.Dispose();
+            }
         }
 
-        private void ApplyPhysicsToSplat(GameObject targetSplat, string sourceSplatPath, string plyPath, Dictionary<string, object> parameters)
+        // Give the external mesher private input and output paths. The old
+        // collider can point at an asset shared by other scenes or objects.
+        internal sealed class MeshBake : System.IDisposable
+        {
+            private readonly string stem, sourcePath, sourceDigest;
+            private string published;
+            internal readonly string DirectoryPath, Ply, Result;
+            private bool disposed;
+
+            internal MeshBake(string source)
+            {
+                sourcePath = Path.GetFullPath(source);
+                sourceDigest = Digest(sourcePath);
+                stem = Path.GetFileNameWithoutExtension(source) + "_converted_mesh";
+                DirectoryPath = Path.Combine(Path.GetTempPath(), "SplatXRMesh-" + System.Guid.NewGuid().ToString("N"));
+                Ply = Path.Combine(DirectoryPath, "input.ply");
+                Result = Path.Combine(DirectoryPath, "input_mesh.obj");
+                Directory.CreateDirectory(DirectoryPath);
+            }
+
+            private static string Digest(string path)
+            {
+                using var input = File.OpenRead(path);
+                using var hash = System.Security.Cryptography.SHA256.Create();
+                return System.Convert.ToBase64String(hash.ComputeHash(input));
+            }
+
+            internal bool Matches(string current) =>
+                !disposed && !string.IsNullOrEmpty(current) && Path.GetFullPath(current) == sourcePath &&
+                File.Exists(current) && Digest(current) == sourceDigest;
+
+            // Probe the largest face. A successful import can still contain only
+            // points, lines, or collapsed triangles. Never cook these on the target.
+            private static bool TryFace(Mesh mesh, out Vector3 center, out Vector3 normal)
+            {
+                center = normal = default;
+                if (mesh == null || mesh.vertexCount < 3 || mesh.subMeshCount == 0) return false;
+                for (int i = 0; i < mesh.subMeshCount; ++i)
+                    if (mesh.GetIndexCount(i) != 0 && (mesh.GetTopology(i) != MeshTopology.Triangles ||
+                        mesh.GetIndexCount(i) % 3 != 0)) return false;
+
+                var points = mesh.vertices;
+                var indices = mesh.triangles;
+                float largest = 0;
+                for (int i = 0; i < indices.Length; i += 3)
+                {
+                    Vector3 a = points[indices[i]], b = points[indices[i + 1]], c = points[indices[i + 2]];
+                    Vector3 cross = Vector3.Cross(b - a, c - a);
+                    float area = cross.sqrMagnitude;
+                    if (!float.IsFinite(area)) return false;
+                    if (area <= largest) continue;
+                    largest = area;
+                    normal = cross;
+                    center = (a + b + c) / 3;
+                }
+                if (largest <= 0 || !float.IsFinite(center.sqrMagnitude)) return false;
+                normal /= Mathf.Sqrt(largest);
+                return true;
+            }
+
+            internal static bool IsTriangleMesh(Mesh mesh) => TryFace(mesh, out _, out _);
+
+            internal static bool CanCollide(Mesh mesh, bool convex, MeshCollider existing = null)
+            {
+                if (!TryFace(mesh, out var center, out var normal)) return false;
+                float distance = mesh.bounds.size.magnitude + 1;
+                if (!float.IsFinite(distance)) return false;
+                var probe = new GameObject("SplatXR collider check") { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    var collider = probe.AddComponent<MeshCollider>();
+                    if (existing != null) collider.cookingOptions = existing.cookingOptions;
+                    collider.convex = convex;
+                    collider.sharedMesh = mesh;
+                    return collider.sharedMesh == mesh &&
+                        (collider.Raycast(new Ray(center + normal * distance, -normal), out _, 2 * distance) ||
+                         collider.Raycast(new Ray(center - normal * distance, normal), out _, 2 * distance));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(probe);
+                }
+            }
+
+            internal bool Owns(string path)
+            {
+                return !disposed && published == path && File.Exists(Result) && File.Exists(path) &&
+                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 && Digest(path) == Digest(Result);
+            }
+
+            internal string Publish(string folder)
+            {
+                if (disposed) throw new System.ObjectDisposedException(nameof(MeshBake));
+                var source = new FileInfo(Result);
+                if (!source.Exists) throw new FileNotFoundException("No generated OBJ.", Result);
+                if ((source.Attributes & FileAttributes.ReparsePoint) != 0 || source.Length == 0)
+                    throw new InvalidDataException("Expected a regular, nonempty generated OBJ.");
+                Directory.CreateDirectory(folder);
+                for (int i = 1; i <= 10000; ++i)
+                {
+                    string name = i == 1 ? stem : stem + "_" + i;
+                    string path = Path.Combine(folder, name + ".obj");
+                    if (File.Exists(path) || Directory.Exists(path) || File.Exists(path + ".meta")) continue;
+                    // Copy without overwriting even if the destination appeared
+                    // after the check. Unity assigns a fresh GUID on import.
+                    File.Copy(Result, path, false);
+                    published = path;
+                    return path;
+                }
+                throw new IOException("No free filename for the physics mesh.");
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                try
+                {
+                    if (!Directory.Exists(DirectoryPath) ||
+                        (File.GetAttributes(DirectoryPath) & FileAttributes.ReparsePoint) != 0) return;
+                    File.Delete(Ply);
+                    File.Delete(Result);
+                    if (Directory.GetFileSystemEntries(DirectoryPath).Length == 0)
+                        Directory.Delete(DirectoryPath);
+                }
+                catch (System.Exception e) when (e is IOException || e is System.UnauthorizedAccessException)
+                {
+                    Debug.LogWarning($"Temporary meshing files remain at {DirectoryPath}: {e.Message}");
+                }
+            }
+        }
+
+        private bool ApplyPhysicsToSplat(GameObject targetSplat, string sourceSplatPath, MeshBake job, Dictionary<string, object> parameters)
         {
             int splatType = GetParameterValue(parameters, "Splat Type", 0);
-
-            string meshFileName = Path.GetFileNameWithoutExtension(plyPath) + "_mesh.obj";
-            string meshAssetPath = $"Assets/ImportedSplats/{meshFileName}";
-            string meshOutputPath = Path.Combine(Application.dataPath, "ImportedSplats");
-            string fullPath = Path.Combine(meshOutputPath, meshFileName);
-
-            if (File.Exists(fullPath))
-            {
-                File.Delete(fullPath);
-            }
-
             var meshingParameters = new Dictionary<string, object>(parameters);
             string targetName = targetSplat.name;
-
-            bool started = CreatePhysicsSplatMesh(plyPath, splatType, meshingParameters, meshOutputPath, targetName, success =>
+            return CreatePhysicsSplatMesh(job.Ply, splatType, meshingParameters, job.DirectoryPath, targetName, success =>
             {
-                if (!success)
+                try
                 {
-                    Debug.LogError($"Mesh generation failed, physics was not added to {targetName}.");
-                    return;
+                    if (!success)
+                    {
+                        Debug.LogError($"Mesh generation failed, physics was not added to {targetName}.");
+                        return;
+                    }
+                    if (targetSplat == null)
+                    {
+                        Debug.LogWarning($"{targetName} was deleted while its physics mesh was being generated.");
+                        return;
+                    }
+
+                    if (HasSplatRenderer(targetSplat) || !job.Matches(GetUsplatCsvPathFromSplat(targetSplat)))
+                    {
+                        Debug.LogWarning($"The source of {targetName} changed. Its collider was left intact.");
+                        return;
+                    }
+
+                    string fullPath = job.Publish(Path.Combine(Application.dataPath, "ImportedSplats"));
+                    string meshAssetPath = "Assets/ImportedSplats/" + Path.GetFileName(fullPath);
+                    bool accepted = false;
+                    try
+                    {
+                        accepted = AddPhysicsComponents(targetSplat, sourceSplatPath, meshAssetPath,
+                            fullPath, splatType, meshingParameters, job);
+                    }
+                    finally
+                    {
+                        if (!accepted && job.Owns(fullPath) && !AssetDatabase.DeleteAsset(meshAssetPath))
+                            Debug.LogWarning($"Inspect the unused mesh at {meshAssetPath}.");
+                    }
                 }
-                if (targetSplat == null)
+                catch (System.Exception ex)
                 {
-                    Debug.LogWarning($"{targetName} was deleted while its physics mesh was being generated, so physics was not added.");
-                    return;
+                    Debug.LogError($"Could not import physics mesh for {targetName}: {ex.Message}");
                 }
-                AddPhysicsComponents(targetSplat, sourceSplatPath, meshAssetPath, fullPath, splatType, meshingParameters);
+                finally
+                {
+                    job.Dispose();
+                }
             });
-
-            if (!started)
-            {
-                Debug.LogError($"Mesh generation failed, physics was not added to {targetName}.");
-            }
         }
 
-        private void AddPhysicsComponents(GameObject targetSplat, string sourceSplatPath, string meshAssetPath, string fullPath, int splatType, Dictionary<string, object> parameters)
+        private bool AddPhysicsComponents(GameObject targetSplat, string sourceSplatPath, string meshAssetPath, string fullPath, int splatType, Dictionary<string, object> parameters, MeshBake job)
         {
-            AssetDatabase.Refresh();
-
             if (!File.Exists(fullPath))
             {
                 Debug.LogError($"Mesh file does not exist at: {fullPath}");
-                return;
+                return false;
             }
 
-            AssetDatabase.ImportAsset(meshAssetPath, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.ImportAsset(meshAssetPath, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
 
             Mesh generatedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(meshAssetPath);
             if (generatedMesh == null)
@@ -208,23 +359,17 @@ namespace SplatXR
                 }
             }
 
-            if (generatedMesh == null)
+            if (targetSplat == null || HasSplatRenderer(targetSplat) ||
+                !job.Matches(GetUsplatCsvPathFromSplat(targetSplat)) || !job.Owns(fullPath))
             {
-                Debug.LogError($"Could not load mesh from: {meshAssetPath}");
-                return;
+                Debug.LogWarning("Splat source or generated mesh changed during import.");
+                return false;
             }
 
-            MeshFilter meshFilter = targetSplat.GetComponent<MeshFilter>();
-            if (meshFilter == null)
+            if (!MeshBake.CanCollide(generatedMesh, splatType == 0, targetSplat.GetComponent<MeshCollider>()))
             {
-                meshFilter = targetSplat.AddComponent<MeshFilter>();
-            }
-            meshFilter.sharedMesh = generatedMesh;
-
-            MeshRenderer meshRenderer = targetSplat.GetComponent<MeshRenderer>();
-            if (meshRenderer == null)
-            {
-                meshRenderer = targetSplat.AddComponent<MeshRenderer>();
+                Debug.LogError($"No usable triangle mesh in {meshAssetPath}.");
+                return false;
             }
 
             string materialPath = SplatXRPackagePaths.GetAssetPath("Runtime/SplatXRBuildingBlocks/Renderer/Materials/InvisibleSplatMesh.mat");
@@ -271,49 +416,10 @@ namespace SplatXR
                 else
                 {
                     Debug.LogError("Could not find any suitable shader for invisible material.");
+                    return false;
                 }
             }
 
-            if (invisibleMaterial != null)
-            {
-                meshRenderer.sharedMaterial = invisibleMaterial;
-            }
-            else
-            {
-                Debug.LogError($"Could not create or load InvisibleSplatMesh material.");
-            }
-
-            Rigidbody rb = targetSplat.GetComponent<Rigidbody>();
-            if (rb == null)
-            {
-                rb = targetSplat.AddComponent<Rigidbody>();
-            }
-
-            rb.isKinematic = true;
-            rb.useGravity = false;
-            rb.mass = 1.0f;
-    #if UNITY_6000_0_OR_NEWER
-            rb.linearDamping = 0.0f;
-            rb.angularDamping = 0.05f;
-    #else
-            rb.drag = 0.0f;
-            rb.angularDrag = 0.05f;
-    #endif
-
-            MeshCollider meshCollider = targetSplat.GetComponent<MeshCollider>();
-            if (meshCollider == null)
-            {
-                meshCollider = targetSplat.AddComponent<MeshCollider>();
-            }
-
-            meshCollider.convex = splatType == 0;
-            meshCollider.sharedMesh = generatedMesh;
-
-            SplatPhysicsBuildingBlock splatPhysicsComponent = targetSplat.GetComponent<SplatPhysicsBuildingBlock>();
-            if (splatPhysicsComponent == null)
-            {
-                splatPhysicsComponent = targetSplat.AddComponent<SplatPhysicsBuildingBlock>();
-            }
             var settings = new SplatPhysicsBuildingBlock.MeshGenerationSettings
             {
                 splatType = splatType,
@@ -323,10 +429,59 @@ namespace SplatXR
                 flattenPercentage = GetParameterValue(parameters, "Flatten Percentage", DefaultFlattenPercentage),
                 flattenAxis = GetParameterValue(parameters, "Flatten Axis", 4)
             };
-            splatPhysicsComponent.SetMeshGenerationInfo(BuildMeshGenerationInfo(sourceSplatPath, meshAssetPath, generatedMesh, splatType, parameters), settings);
-            EditorUtility.SetDirty(splatPhysicsComponent);
-
+            string info = BuildMeshGenerationInfo(sourceSplatPath, meshAssetPath, generatedMesh, splatType, parameters);
+            BindCollider(targetSplat, generatedMesh, invisibleMaterial, settings, info);
             Debug.Log($"Added Splat Physics to {targetSplat.name}");
+            return true;
+        }
+
+        // Keep the entire scene edit undoable as one step, even after an
+        // asynchronous external bake. Do not change another object's material.
+        internal static void BindCollider(GameObject target, Mesh mesh, Material invisible,
+            SplatPhysicsBuildingBlock.MeshGenerationSettings settings, string info)
+        {
+            const string action = "Apply Splat Physics";
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName(action);
+            T Edit<T>() where T : Component
+            {
+                var old = target.GetComponent<T>();
+                if (old == null) return Undo.AddComponent<T>(target);
+                Undo.RegisterCompleteObjectUndo(old, action);
+                return old;
+            }
+
+            try
+            {
+                var body = Edit<Rigidbody>();
+                body.isKinematic = true;
+                body.useGravity = false;
+                var collider = Edit<MeshCollider>();
+                collider.sharedMesh = null;
+                collider.convex = settings.splatType == 0;
+                collider.sharedMesh = mesh;
+                if (collider.sharedMesh != mesh || collider.convex != (settings.splatType == 0))
+                    throw new System.InvalidOperationException("The generated collider could not be assigned.");
+
+                var filter = Edit<MeshFilter>();
+                var renderer = Edit<MeshRenderer>();
+                var block = Edit<SplatPhysicsBuildingBlock>();
+                filter.sharedMesh = mesh;
+                renderer.sharedMaterial = invisible;
+                block.SetMeshGenerationInfo(info, settings);
+                foreach (var component in new Component[] { body, collider, filter, renderer, block })
+                {
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(component);
+                    EditorUtility.SetDirty(component);
+                }
+                Undo.CollapseUndoOperations(group);
+            }
+            catch
+            {
+                Undo.RevertAllDownToGroup(group);
+                throw;
+            }
         }
 
         private string BuildMeshGenerationInfo(string sourceSplatPath, string meshAssetPath, Mesh mesh, int splatType, Dictionary<string, object> parameters)

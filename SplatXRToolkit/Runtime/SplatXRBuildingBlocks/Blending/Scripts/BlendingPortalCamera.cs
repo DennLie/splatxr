@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.XR;
@@ -10,11 +9,25 @@ namespace SplatXR
     {
         public Camera.StereoscopicEye targetStereoscopicEye;
 
+        [Tooltip("In XR, follow the pose and projection of the selected eye. Requires a rigid, unscaled rig.")]
+        public bool matchHeadsetView;
+        [Tooltip("In XR, size this portal target to the current eye texture instead of 1680 x 1760.")]
+        public bool matchEyeTextureSize;
+
+        private Quaternion initialRotation;
+        private bool followingEye, wasInXR;
         private RenderTexture camouflageTexture;
         private MaterialLibrary materialLibrary;
         private Camera centerEyeAnchorCamera;
 
         private float halfIPD = 0.03f;
+
+        private void DisableUnboundCamera()
+        {
+            var eye = GetComponent<Camera>();
+            if (eye != null && eye.targetTexture == null) eye.enabled = false;
+            enabled = false;
+        }
 
         void Start()
         {
@@ -22,7 +35,7 @@ namespace SplatXR
             if (materialLibrary == null || materialLibrary.portalMaterial == null)
             {
                 Debug.LogError($"[BlendingPortalCamera] {name}: no MaterialLibrary with a portalMaterial found in the scene. Add the SplatBlendingPortal prefab.", this);
-                enabled = false;
+                DisableUnboundCamera();
                 return;
             }
 
@@ -31,54 +44,66 @@ namespace SplatXR
             if (centerEyeAnchorCamera == null)
             {
                 Debug.LogError($"[BlendingPortalCamera] {name}: no XR camera found. Parent this object under the CenterEyeAnchor camera.", this);
-                enabled = false;
+                DisableUnboundCamera();
                 return;
             }
 
+            initialRotation = transform.localRotation;
             setEyePosition();
-
-            camouflageTexture = makeRenderTexture();
-
-            camouflageTexture.antiAliasing = Mathf.Max(1, QualitySettings.antiAliasing);
-            if (targetStereoscopicEye == Camera.StereoscopicEye.Left)
+            var camera = GetComponent<Camera>();
+            if (camera == null || !EnsureTarget(camera))
             {
-                materialLibrary.portalMaterial.SetTexture("_LeftEyeTex", camouflageTexture);
+                Debug.LogError($"[BlendingPortalCamera] {name}: cannot initialize the portal camera target.", this);
+                DisableUnboundCamera();
+                return;
             }
-            else if (targetStereoscopicEye == Camera.StereoscopicEye.Right)
-            {
-                materialLibrary.portalMaterial.SetTexture("_RightEyeTex", camouflageTexture);
-            }
-            else
-            {
-                throw new InvalidOperationException();
-            }
-
-            if (!XRSettings.enabled)
-            {
-                GetComponent<Camera>().projectionMatrix = centerEyeAnchorCamera.projectionMatrix;
-            }
-            else if (TryGetEyeProjection(out Matrix4x4 projection))
-            {
-                GetComponent<Camera>().projectionMatrix = projection;
-            }
-            GetComponent<Camera>().targetTexture = camouflageTexture;
+            wasInXR = XRSettings.enabled;
+            if (!wasInXR) camera.projectionMatrix = centerEyeAnchorCamera.projectionMatrix;
         }
 
-        private RenderTexture makeRenderTexture()
+        internal static Vector2Int TargetSize(bool xr, bool match, int width, int height)
         {
-            RenderTexture renderTexture;
-            if (XRSettings.enabled)
+            if (!xr) return new Vector2Int(488, 512);
+            if (match && width > 0 && height > 0) return new Vector2Int(width, height);
+            return new Vector2Int(1680, 1760);
+        }
+
+        private string EyeSlot => targetStereoscopicEye == Camera.StereoscopicEye.Left
+            ? "_LeftEyeTex" : "_RightEyeTex";
+
+        private bool EnsureTarget(Camera camera)
+        {
+            bool xr = XRSettings.enabled;
+            bool match = xr && matchEyeTextureSize;
+            var size = TargetSize(xr, match, match ? XRSettings.eyeTextureWidth : 0,
+                match ? XRSettings.eyeTextureHeight : 0);
+            var prior = camouflageTexture;
+            if (prior != null && prior.width == size.x && prior.height == size.y)
             {
-                var d = XRSettings.eyeTextureDesc;
-          
-                renderTexture = new RenderTexture(1680, 1760, 24); 
-            }
-            else
-            {
-                renderTexture = new RenderTexture(488, 512, 24);
+                if (PortalMaterial.GetTexture(EyeSlot) != prior)
+                    PortalMaterial.SetTexture(EyeSlot, prior);
+                return true;
             }
 
-            return renderTexture;
+            var next = new RenderTexture(size.x, size.y, 24)
+            {
+                antiAliasing = Mathf.Max(1, QualitySettings.antiAliasing),
+                name = "SplatXR portal " + targetStereoscopicEye
+            };
+            if (!next.Create())
+            {
+                Destroy(next);
+                return false;
+            }
+            camera.targetTexture = next;
+            PortalMaterial.SetTexture(EyeSlot, next);
+            camouflageTexture = next;
+            if (prior != null)
+            {
+                prior.Release();
+                Destroy(prior);
+            }
+            return true;
         }
 
         private int preparedFrame = -1;
@@ -92,17 +117,28 @@ namespace SplatXR
         {
             if (preparedFrame == Time.frameCount || camouflageTexture == null || PortalMaterial == null) return;
             preparedFrame = Time.frameCount;
-            string slot = targetStereoscopicEye == Camera.StereoscopicEye.Left ? "_LeftEyeTex" : "_RightEyeTex";
-            if (PortalMaterial.GetTexture(slot) != camouflageTexture)
-                PortalMaterial.SetTexture(slot, camouflageTexture);
-
+            projectionReady = false;
             var camera = GetComponent<Camera>();
-            projectionReady = !XRSettings.enabled;
-            if (XRSettings.enabled && TryGetEyeProjection(out Matrix4x4 projection))
+            if (camera == null || camera.targetTexture != camouflageTexture || !EnsureTarget(camera)) return;
+            if (centerEyeAnchorCamera == null) return;
+            bool xr = XRSettings.enabled;
+            if (wasInXR && !xr) camera.projectionMatrix = centerEyeAnchorCamera.projectionMatrix;
+            wasInXR = xr;
+            if (!xr || !matchHeadsetView)
             {
-                camera.projectionMatrix = projection;
-                projectionReady = true;
+                if (followingEye)
+                {
+                    transform.localRotation = initialRotation;
+                    setEyePosition();
+                    followingEye = false;
+                }
             }
+            if (xr)
+            {
+                if (!TryGetEyeProjection(out Matrix4x4 projection)) return;
+                camera.projectionMatrix = projection;
+            }
+            projectionReady = true;
             camera.aspect = (float)camouflageTexture.width / camouflageTexture.height;
         }
 
@@ -145,31 +181,69 @@ namespace SplatXR
                 pass.GetRenderParameter(centerEyeAnchorCamera, paramIndex, out XRDisplaySubsystem.XRRenderParameter parameter);
 
                 projection = parameter.projection;
-                if (IsValidProjection(projection)) return true;
+                if (IsValidProjection(projection) && (!matchHeadsetView || FollowEye(parameter.view)))
+                    return true;
             }
 
             if (centerEyeAnchorCamera.stereoEnabled)
             {
                 projection = centerEyeAnchorCamera.GetStereoProjectionMatrix(targetStereoscopicEye);
-                if (IsValidProjection(projection)) return true;
+                if (IsValidProjection(projection) && (!matchHeadsetView ||
+                    FollowEye(centerEyeAnchorCamera.GetStereoViewMatrix(targetStereoscopicEye)))) return true;
             }
 
             projection = default;
             return false;
         }
 
+        private bool FollowEye(Matrix4x4 view)
+        {
+            if (!TryEyePose(view, out var position, out var rotation)) return false;
+            transform.SetPositionAndRotation(position, rotation);
+            followingEye = true;
+            return true;
+        }
+
+        internal static bool TryEyePose(Matrix4x4 view, out Vector3 position, out Quaternion rotation)
+        {
+            position = default;
+            rotation = Quaternion.identity;
+            for (int i = 0; i < 16; ++i)
+                if (!float.IsFinite(view[i])) return false;
+            // A Unity camera looks down -Z in view space. Reject tracking data with scale,
+            // shear or the wrong handedness rather than inventing a stereo offset.
+            const float epsilon = .001f;
+            if (Mathf.Abs(view.m30) > 1e-6f || Mathf.Abs(view.m31) > 1e-6f ||
+                Mathf.Abs(view.m32) > 1e-6f || Mathf.Abs(1f - view.m33) > 1e-6f) return false;
+            Vector3 right = view.GetRow(0);
+            Vector3 up = view.GetRow(1);
+            Vector3 forward = -view.GetRow(2);
+            if (Mathf.Abs(right.sqrMagnitude - 1f) > epsilon ||
+                Mathf.Abs(up.sqrMagnitude - 1f) > epsilon ||
+                Mathf.Abs(Vector3.Dot(right, up)) > epsilon ||
+                (Vector3.Cross(right, up) - forward).sqrMagnitude > epsilon * epsilon) return false;
+            var origin = new Vector3(-view.m03, -view.m13, -view.m23);
+            position = origin.x * right + origin.y * up - origin.z * forward;
+            if (!float.IsFinite(position.x) || !float.IsFinite(position.y) || !float.IsFinite(position.z))
+                return false;
+            rotation = Quaternion.LookRotation(forward, up);
+            return true;
+        }
+
         private static bool IsValidProjection(Matrix4x4 m)
         {
-            return m.m00 != 0f && m.m11 != 0f && float.IsFinite(m.m00) && float.IsFinite(m.m11);
+            for (int i = 0; i < 16; ++i)
+                if (!float.IsFinite(m[i])) return false;
+            return m.m00 != 0f && m.m11 != 0f;
         }
 
         void OnDisable()
         {
             preparedFrame = -1;
-            if (materialLibrary == null || materialLibrary.portalMaterial == null) return;
-
-            string eyeTexProperty = targetStereoscopicEye == Camera.StereoscopicEye.Left ? "_LeftEyeTex" : "_RightEyeTex";
-            materialLibrary.portalMaterial.SetTexture(eyeTexProperty, null);
+            projectionReady = false;
+            if (PortalMaterial != null && camouflageTexture != null &&
+                PortalMaterial.GetTexture(EyeSlot) == camouflageTexture)
+                PortalMaterial.SetTexture(EyeSlot, null);
         }
 
         void OnDestroy()
@@ -179,6 +253,7 @@ namespace SplatXR
             Camera portalCamera = GetComponent<Camera>();
             if (portalCamera != null && portalCamera.targetTexture == camouflageTexture)
             {
+                portalCamera.enabled = false;
                 portalCamera.targetTexture = null;
             }
 

@@ -140,6 +140,51 @@ The companion has 160 bytes of header and checksum, 16 bytes per pair of origina
 
 Validation uses Unity Edit Mode, Play Mode on desktop Vulkan and D3D11, Android Vulkan compilation and fixed-view captures. No additional runtime package is required. Measure GPU time, frame delivery and memory in your application on the headset before enabling this in production.
 
+## Quest portal cameras and draw reports
+
+For Built-in stereo portals, keep both cameras as direct children of the
+tracked main camera. Use one mono camera for each eye, ordered before the
+main camera. Include the scan layer on both portal cameras and exclude it
+from the main camera. Keep the portal surface out of its own capture.
+Assign both eyes and enable the buffered portal pair on the renderer.
+
+- On both `BlendingPortalCamera` components, enable `matchHeadsetView` to
+  pair each XR projection with the corresponding eye pose. Use an unscaled
+  camera rig. A missing or non-rigid eye transform suppresses the buffered
+  pair. With this option off, the existing +/- 3 cm eye offsets are used.
+- Enable `matchEyeTextureSize` on both cameras to follow the current XR eye
+  texture dimensions. The default XR size stays at 1680 by 1760. Desktop
+  controls stay at 488 by 512. Changing XR resolution can reallocate the
+  targets. Avoid changing it continuously during a session.
+- The vignette material accepts straight alpha by default. For splats drawn
+  over transparent black, clear both cameras to solid `Color.clear` and turn
+  on **Premultiplied Eye Textures**. All sources in these targets must use
+  compatible alpha. A softness of zero gives the aperture a hard edge.
+  Use a separate material instance for this pair.
+- Attach `QuestPortalSurface` to the aperture's MeshRenderer and assign the
+  buffered source for that pair. It hides the aperture unless both cameras
+  completed their offscreen passes this frame. It owns `forceRenderingOff`
+  and keeps the surface hidden when disabled. This guard targets one source
+  per pair. Its render callbacks require the Built-in pipeline.
+
+After the renderer's LateUpdate, inspect `QuestLastSubmission` on
+`BaseRendererSplatXR`. Check `InFrame(Time.frameCount)` before counting a
+draw. `Splats` counts the shared list once, `Budget` is the applied splat
+limit, and `Order` identifies the published order within this renderer.
+`Passes` is two for two portal draws and one for an instanced stereo draw
+or a queued scan pass. `ScanPass` identifies the latter. An order can stay
+available through `QuestSubmittedCount` when drawing is suspended. Commands
+can still be culled or dropped. Use headset telemetry for delivered frames.
+
+The optional editor mesher now runs in an isolated temporary folder.
+A new mesh gets a fresh OBJ name when a previous OBJ or its metadata exists.
+The editor checks the source again after the external job. It tests a
+representative ray against a temporary collider before applying changes
+as one undoable step. This catches empty or collapsed meshes, but cannot
+verify every surface or the scene's transform. Inspect collisions and the
+resulting shadow separately in your scene.
+No mesher executable or new license is included.
+
 ## License
 
 The SplatXR Toolkit is released under the [MIT License](LICENSE.md).

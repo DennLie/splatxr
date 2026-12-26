@@ -1293,6 +1293,9 @@ namespace SplatXR.Tests
             yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
             Assert.AreEqual(2, renderer.LoadedSplatCount);
             Assert.AreEqual(2, renderer.QuestSubmittedCount);
+            Assert.AreEqual(1, renderer.QuestLastSubmission.Passes);
+            Assert.AreEqual(2, renderer.QuestLastSubmission.Splats);
+            Assert.IsTrue(renderer.QuestLastSubmission.InFrame(Time.frameCount));
             Assert.IsTrue(renderer.QuestLodActive);
             Assert.IsTrue(library.TryGetSourceIndex(0, out int id));
             Assert.AreEqual(1, id);
@@ -1319,6 +1322,9 @@ namespace SplatXR.Tests
                 Color c = Sample();
                 Assert.Greater(Mathf.Max(c.r, c.g), .9f, "No blank frame during the handoff.");
                 Assert.Less(Mathf.Min(c.r, c.g), .05f, "Only one dataset should draw.");
+                Assert.IsTrue(renderer.QuestLastSubmission.InFrame(Time.frameCount));
+                Assert.AreEqual(1, renderer.QuestLastSubmission.Passes);
+                Assert.AreEqual(2, renderer.QuestLastSubmission.Splats);
             }
             Assert.AreEqual(green, library.CurrentFile, library.LastError);
             yield return null;
@@ -1347,11 +1353,15 @@ namespace SplatXR.Tests
             Assert.IsNull(library.LastError);
             Assert.AreEqual(0, renderer.QuestSubmittedCount);
             Assert.Less(Sample().maxColorComponent, .01f);
+            Assert.IsFalse(renderer.QuestLastSubmission.InFrame(Time.frameCount));
             mesh.forceRenderingOff = false;
             yield return WaitFor(() => renderer.QuestSubmittedCount == 2 && Sample().g > .9f);
+            Assert.IsTrue(renderer.QuestLastSubmission.InFrame(Time.frameCount));
+            Assert.AreEqual(1, renderer.QuestLastSubmission.Passes);
             renderer.enabled = false;
             Assert.IsNull(library.CurrentFile);
             Assert.AreEqual(0, renderer.LoadedSplatCount);
+            Assert.IsFalse(renderer.QuestLastSubmission.InFrame(Time.frameCount));
             renderer.enabled = true;
             library.LoadScene(red);
             yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);

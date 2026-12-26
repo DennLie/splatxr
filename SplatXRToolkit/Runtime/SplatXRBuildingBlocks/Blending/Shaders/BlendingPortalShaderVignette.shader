@@ -5,6 +5,7 @@ Shader "SplatXR/BlendingPortalShaderVignette"
         _LeftEyeTex("Left Eye Texture", 2D) = "white" {}
         _RightEyeTex("Right Eye Texture", 2D) = "white" {}
         _EdgeSoftness("Edge Softness", Range(0.0, 0.5)) = 0.1
+        [ToggleUI] _PortalPremultiplied("Premultiplied Eye Textures", Float) = 0
     }
     SubShader
     {
@@ -12,7 +13,7 @@ Shader "SplatXR/BlendingPortalShaderVignette"
 
         Pass
         {
-            Blend SrcAlpha OneMinusSrcAlpha
+            Blend One OneMinusSrcAlpha
             ZWrite Off 
 
             CGPROGRAM
@@ -24,6 +25,7 @@ Shader "SplatXR/BlendingPortalShaderVignette"
             sampler2D _LeftEyeTex;
             sampler2D _RightEyeTex;
             float _EdgeSoftness;
+            float _PortalPremultiplied;
 
             struct appdata {
                 float4 vertex : POSITION;
@@ -52,20 +54,19 @@ Shader "SplatXR/BlendingPortalShaderVignette"
                 return o;
             }
 
-            fixed4 frag(v2f i) : SV_Target
+            half4 frag(v2f i) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
 
                 float2 screenUV = i.xy.xy / i.xy.w;
-                fixed4 col = (unity_StereoEyeIndex == 0) ? tex2D(_LeftEyeTex, screenUV) : tex2D(_RightEyeTex, screenUV);
+                half4 col = (unity_StereoEyeIndex == 0) ? tex2D(_LeftEyeTex, screenUV) : tex2D(_RightEyeTex, screenUV);
 
-                float horizMask = smoothstep(0.0, _EdgeSoftness, i.uv.x) * smoothstep(1.0, 1.0 - _EdgeSoftness, i.uv.x);
-                float vertMask = smoothstep(0.0, _EdgeSoftness, i.uv.y) * smoothstep(1.0, 1.0 - _EdgeSoftness, i.uv.y);
-                
-                float finalMask = horizMask * vertMask;
-
-                col.a *= finalMask;
-                return col;
+                // The splat pass already multiplies RGB by coverage. Straight
+                // inputs need it once. Fade both RGB and A at the aperture.
+                if (_PortalPremultiplied < 0.5) col.rgb *= col.a;
+                float2 edge = min(i.uv, 1.0 - i.uv);
+                float2 mask = smoothstep(0.0, max(1e-6, _EdgeSoftness), edge);
+                return _EdgeSoftness > 0.0 ? col * (mask.x * mask.y) : col;
             }
             ENDCG
         }

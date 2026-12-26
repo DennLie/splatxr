@@ -118,6 +118,11 @@ namespace SplatXR.Tests
                         yield return null;
                     }
                     Assert.AreEqual(2, renderer.SubmittedCount);
+                    Assert.IsTrue(renderer.LastSubmission.InFrame(Time.frameCount));
+                    Assert.AreEqual(1, renderer.LastSubmission.Passes);
+                    Assert.AreEqual(2, renderer.LastSubmission.Splats);
+                    Assert.AreEqual(renderer.AppliedSplatBudget, renderer.LastSubmission.Budget);
+                    Assert.IsFalse(renderer.LastSubmission.ScanPass);
                     Commands(0);
                     var baseline = Pixel();
                     if (opaque) Assert.Greater(baseline.g, .98f);
@@ -131,6 +136,9 @@ namespace SplatXR.Tests
                     Assert.IsTrue(composite.isSupported);
                     Submit(composite);
                     Commands(packed ? 1 : 0);
+                    Assert.AreEqual(packed, renderer.LastSubmission.ScanPass);
+                    Assert.AreEqual(1, renderer.LastSubmission.Passes);
+                    Assert.IsTrue(renderer.LastSubmission.InFrame(Time.frameCount));
                     if (check == Check.Mask)
                     {
                         camera.cullingMask = 0;
@@ -234,6 +242,14 @@ namespace SplatXR.Tests
                             Assert.IsEmpty(right.GetCommandBuffers(CameraEvent.BeforeForwardAlpha));
                             Assert.AreEqual(.5f, Pixel().r, .01f);
                             Assert.AreEqual(.5f, Pixel(right).r, .01f);
+                            Assert.IsTrue(renderer.LastSubmission.InFrame(Time.frameCount));
+                            Assert.AreEqual(2, renderer.LastSubmission.Passes);
+                            Assert.AreEqual(renderer.SubmittedCount, renderer.LastSubmission.Splats);
+                            Assert.IsFalse(renderer.LastSubmission.ScanPass);
+                            int last = renderer.LastSubmission.Order;
+                            yield return null;
+                            Assert.IsFalse(renderer.LastSubmission.InFrame(Time.frameCount));
+                            Assert.AreEqual(last, renderer.LastSubmission.Order);
                         }
                         finally
                         {

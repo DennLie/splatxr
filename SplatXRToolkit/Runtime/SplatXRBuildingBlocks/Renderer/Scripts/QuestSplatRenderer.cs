@@ -37,6 +37,29 @@ namespace SplatXR
         public float Radius => Mathf.Sqrt(8f * Mathf.Max(0f, CovA.x + CovB.x + CovB.z));
     }
 
+    /// <summary>
+    /// Last draw queued by one renderer. Passes counts API draws (or one queued scan pass).
+    /// A stereo instanced draw counts once. A portal pair counts twice and shares one list.
+    /// This does not imply that either eye was visible, rendered or presented.
+    /// </summary>
+    public readonly struct QuestSubmission
+    {
+        public readonly int Frame, Passes, Splats, Order, Budget;
+        public readonly bool ScanPass;
+
+        internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass)
+        {
+            Frame = frame;
+            Passes = passes;
+            Splats = splats;
+            Order = order;
+            Budget = budget;
+            ScanPass = scanPass;
+        }
+
+        public bool InFrame(int frame) => Passes > 0 && Frame == frame;
+    }
+
     internal sealed class QuestSplatRenderer : IDisposable
     {
         private static readonly int DataId = Shader.PropertyToID("_SplatData");
@@ -185,7 +208,8 @@ namespace SplatXR
         public bool PixelEstimateSkipped { get; private set; }
         public bool OverBudget { get; private set; }
         private QuestAdaptiveBudget feedback;
-        private int lastSubmittedFrame;
+        private int orderVersion;
+        public QuestSubmission LastSubmission { get; private set; }
         public float LastAppGpuMs => feedback.GpuMs;
         public float RefreshHz => feedback.RefreshHz;
         public float BudgetScale => feedback.Scale;
@@ -770,7 +794,8 @@ namespace SplatXR
                 if (timing.Enabled && (splatBudget > 0 || pixelBudget > 0))
                 {
                     int frame = Time.frameCount;
-                    bool matchingDraw = HasOrder && !TemporaryCoverage && lastSubmittedFrame == unchecked(frame - 1) &&
+                    bool matchingDraw = HasOrder && !TemporaryCoverage && LastSubmission.InFrame(unchecked(frame - 1)) &&
+                        LastSubmission.Order == orderVersion &&
                         AppliedSplatBudget == feedback.Limit(splatBudget) &&
                         AppliedPixelBudget == feedback.LimitPixels(pixelBudget);
                     feedback.Sample(frame, timing.GpuSeconds, timing.RefreshHz, matchingDraw);
@@ -1002,7 +1027,6 @@ namespace SplatXR
                 scanPass?.Detach();
                 return;
             }
-            lastSubmittedFrame = Time.frameCount;
             using (DrawMarker.Auto())
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
@@ -1079,16 +1103,27 @@ namespace SplatXR
                 {
                     scanPass ??= new QuestScanPass();
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties, instances))
+                    {
+                        RecordSubmission(1, true);
                         return;
+                    }
                 }
                 scanPass?.Detach();
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
+                RecordSubmission(1, false);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
+                    RecordSubmission(2, false);
                 }
             }
+        }
+
+        private void RecordSubmission(int passes, bool scanPass)
+        {
+            LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
+                AppliedSplatBudget, scanPass);
         }
 
         private void ClearOrder()
@@ -1147,6 +1182,7 @@ namespace SplatXR
                     properties.SetBuffer(OrderId, orders[front]);
                 }
             }
+            orderVersion = unchecked(orderVersion + 1);
             HasOrder = true;
         }
 

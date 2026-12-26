@@ -1788,6 +1788,10 @@ namespace SplatXR.Tests
                 Assert.IsFalse(renderer.QuestOverBudget);
                 Assert.AreSame(lc.targetTexture, portal.GetTexture("_LeftEyeTex"));
                 Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
+                Assert.IsTrue(renderer.QuestLastSubmission.InFrame(capture));
+                Assert.AreEqual(2, renderer.QuestLastSubmission.Passes);
+                Assert.AreEqual(2, renderer.QuestLastSubmission.Splats);
+                Assert.AreEqual(lod ? 2 : 0, renderer.QuestLastSubmission.Budget);
                 Assert.AreEqual(0, filter.sharedMesh.vertexCount);
                 Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
 
@@ -1877,6 +1881,7 @@ namespace SplatXR.Tests
                     yield return null;
                     yield return null;
                     Assert.Greater(capture, prior);
+                    Assert.IsFalse(renderer.QuestLastSubmission.InFrame(capture));
                     Assert.Less(greenEye.g, 0.1f);
                     Assert.IsFalse(renderer.QuestRendererActive);
                     Assert.AreEqual(0, renderer.QuestSubmittedCount);
@@ -1884,6 +1889,73 @@ namespace SplatXR.Tests
                     Assert.Less(redEye.r, 0.1f);
                     Assert.Less(overlayPixel.r, 0.1f);
                 }
+
+                // A failed eye must not display white or stale content on the surface.
+                var screen = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                screen.transform.SetParent(root.transform, false);
+                screen.transform.position = new Vector3(0, 0, 2);
+                var mesh = screen.GetComponent<MeshRenderer>();
+                mesh.sharedMaterial = portal;
+                var gate = screen.AddComponent<QuestPortalSurface>();
+                gate.source = renderer;
+                Assert.IsTrue(mesh.forceRenderingOff);
+                yield return null;
+                yield return null;
+                Assert.IsFalse(mesh.forceRenderingOff);
+                Assert.IsTrue(gate.ReadyInFrame(capture));
+
+                Assert.Greater(centerPixel.r, .6f, "Left eye through the final aperture");
+                Assert.Less(centerPixel.g + centerPixel.b, .15f);
+
+                var wave = Shader.Find("SplatXR/SplatEffectRadialReveal");
+                Assert.IsNotNull(wave);
+                var normalShader = source.shader;
+                source.shader = wave;
+                source.SetFloat("_EffectActive", 1f);
+                source.SetFloat("_EffectTime", .15f);
+                yield return WaitFor(() => redEye.r < .3f && greenEye.g < .3f && centerPixel.r < .3f);
+                Assert.IsTrue(gate.ReadyInFrame(capture));
+                Assert.AreEqual(2, renderer.QuestLastSubmission.Passes);
+                source.SetFloat("_EffectTime", 1f);
+                yield return WaitFor(() => redEye.r > .6f && greenEye.g > .6f && centerPixel.r > .6f);
+                source.shader = normalShader;
+                yield return null;
+                yield return null;
+                Assert.Greater(centerPixel.r, .6f);
+
+                lc.enabled = false;
+                yield return null;
+                yield return null;
+                Assert.IsTrue(mesh.forceRenderingOff);
+                Assert.IsFalse(gate.ReadyInFrame(capture));
+                Assert.Less(centerPixel.maxColorComponent, .01f, "No stale or white portal");
+                Assert.IsFalse(renderer.QuestLastSubmission.InFrame(capture));
+                lc.enabled = true;
+                yield return WaitFor(() => !mesh.forceRenderingOff);
+                Assert.IsTrue(gate.ReadyInFrame(capture));
+
+                Assert.Greater(centerPixel.r, .6f);
+                r.enabled = false;
+                yield return null;
+                yield return null;
+                Assert.IsTrue(mesh.forceRenderingOff);
+                Assert.IsFalse(gate.ReadyInFrame(capture));
+                Assert.Less(centerPixel.maxColorComponent, .01f, "No stale or white portal");
+                Assert.IsFalse(renderer.QuestLastSubmission.InFrame(capture));
+                r.enabled = true;
+                yield return WaitFor(() => !mesh.forceRenderingOff);
+
+                portal.SetTexture("_RightEyeTex", Texture2D.blackTexture);
+                r.enabled = false;
+                Assert.AreSame(Texture2D.blackTexture, portal.GetTexture("_RightEyeTex"));
+                yield return null;
+                yield return null;
+                Assert.IsTrue(mesh.forceRenderingOff);
+                r.enabled = true;
+                yield return WaitFor(() => !mesh.forceRenderingOff);
+                Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
+                Assert.Greater(centerPixel.r, .6f);
+                screen.SetActive(false);
 
                 lc.depth = anchor.depth;
                 yield return Hidden();
