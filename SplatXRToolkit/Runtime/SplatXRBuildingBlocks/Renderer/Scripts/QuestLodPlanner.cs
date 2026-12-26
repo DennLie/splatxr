@@ -11,6 +11,8 @@ namespace SplatXR
         public bool PrioritizeLocalDetail;
         public bool StabilizeLod;
         public bool SkipPixelEstimate;
+        // Independent, offline views cannot retain the previous camera's levels.
+        public bool ResetHistory;
         public Vector2 HalfSize;
         public float Near, Far;
         public QuestLodEye Left, Right;
@@ -211,7 +213,7 @@ namespace SplatXR
             this.view.SkipPixelEstimate &= view.PixelBudget <= 0f;
             var nextDetail = view.PrioritizeLocalDetail ? bakedDetail : null;
             // Switching scoring policies must discard the previous policy's retention bonus.
-            if (policyChanged || nextDetail != detail) ResetLevels();
+            if (view.ResetHistory || policyChanged || nextDetail != detail) ResetLevels();
             detail = nextDetail;
             scaleSquared = (matrix.GetColumn(0).sqrMagnitude + matrix.GetColumn(1).sqrMagnitude +
                 matrix.GetColumn(2).sqrMagnitude) / 3f;

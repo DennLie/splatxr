@@ -48,6 +48,132 @@ namespace SplatXR.Tests
                 85, 256, 256, .064f, .05f, 500, .1f, .12f, 5, 720, 1400, cap);
 
         [Test]
+        public void CompleteGroupsRepresentEveryVisibleCellAtTheMinimumBudget()
+        {
+            // Eight full cells occupy four slots each at the coarsest level.
+            // One additional slot represents the last, one-point cell.
+            QuestDetailViewBaker.Export(package, new[] { Inputs() }, false, lowerBudgets: new[] { 33 },
+                keepCompleteGroups: true);
+
+            using var stream = File.OpenRead(output);
+            var views = QuestDetailViews.Read(stream, id, N);
+            Assert.AreEqual(2, views.Items.Length);
+            int[] slots = views.Items[1].SpatialIds();
+            Assert.AreEqual(33, slots.Length);
+            for (int cell = 0; cell < 8; ++cell)
+                for (int p = 0; p < 4; ++p)
+                    Assert.AreEqual(N + 84 * cell + 80 + p, slots[4 * cell + p],
+                        $"Missing coverage in cell {cell}, region {p}.");
+        }
+
+        [Test]
+        public void UnaffordableGroupsLeaveThePreviousCompanionIntact()
+        {
+            QuestDetailViewBaker.Export(package, new[] { Inputs() }, false);
+            var prior = File.ReadAllBytes(output);
+            var error = Assert.Throws<InvalidOperationException>(() =>
+                QuestDetailViewBaker.Export(package, new[] { Inputs() }, true,
+                    lowerBudgets: new[] { 32 }, keepCompleteGroups: true));
+            StringAssert.Contains("32", error.Message);
+            CollectionAssert.AreEqual(prior, File.ReadAllBytes(output));
+            Assert.AreEqual(2, Directory.GetFiles(folder).Length);
+        }
+
+        [Test]
+        public void CompleteGroupsDoNotInheritThePreviousCamera()
+        {
+            var a = Inputs();
+            var b = Inputs(.9f, -20);
+            var expected = QuestDetailViewBaker.Export(package, new[] { a }, false, keepCompleteGroups: true)[0];
+            var results = QuestDetailViewBaker.Export(package, new[] { b, a }, true, keepCompleteGroups: true);
+            Assert.AreEqual(2, results.Length);
+            var actual = results[1];
+            Assert.AreEqual(720, actual.RequestedBudget);
+            CollectionAssert.AreEqual(expected.SpatialIds, actual.SpatialIds);
+            Assert.AreEqual(expected.EstimatedQuadPixels, actual.EstimatedQuadPixels);
+            Assert.AreEqual(actual.Count, actual.OriginalCount + actual.ProxyCount);
+            var tiers = QuestDetailViewBaker.Export(package, new[] { b, a }, true,
+                lowerBudgets: new[] { 430, 230 }, keepCompleteGroups: true);
+            Assert.AreEqual(6, tiers.Length);
+            CollectionAssert.AreEqual(expected.SpatialIds, tiers[3].SpatialIds);
+        }
+
+        [Test]
+        public void CompleteGroupsStoreOneListWhenEverythingAlreadyFits()
+        {
+            var plan = new Plan(new Pose(), 85, 256, 256, .064f, .05f, 500, .1f, .12f, 5, 4000, 4000);
+            var results = QuestDetailViewBaker.Export(package, new[] { plan }, false,
+                lowerBudgets: new[] { 3000, N }, keepCompleteGroups: true);
+            using var stream = File.OpenRead(output);
+            var views = QuestDetailViews.Read(stream, id, N);
+            Assert.AreEqual(1, views.Items.Length);
+            Assert.AreEqual(1, results.Length);
+            Assert.AreEqual(N, results[0].OriginalCount);
+            Assert.Zero(results[0].ProxyCount);
+            CollectionAssert.AreEqual(Enumerable.Range(0, N), views.Items[0].SpatialIds());
+        }
+
+        [Test]
+        public void CompleteGroupsRejectIncompatibleControlsAndInvalidLimitsBeforeWriting()
+        {
+            void Invalid(Plan plan, bool pack, params int[] limits)
+            {
+                Assert.Throws<ArgumentException>(() => QuestDetailViewBaker.Export(package, new[] { plan },
+                    false, lowerBudgets: limits, compactSubsets: pack, keepCompleteGroups: true));
+                Assert.IsFalse(File.Exists(output));
+            }
+
+            Invalid(Inputs(), true, 430);
+            Invalid(Inputs(cap: 1e5), false);
+            Invalid(new Plan(new Pose(), 85, 256, 256, .064f, .05f, 500, .1f, .12f, 5,
+                720, 1400, temporaryParent: 900), false);
+            Invalid(Inputs(), false, 0);
+            Invalid(Inputs(), false, -1);
+            Invalid(Inputs(), false, 721);
+            Invalid(Inputs(), false, 720);
+            Invalid(Inputs(), false, 430, 430);
+        }
+
+        // The next whole selection contains 783 visible records. With a 720
+        // limit there is no intermediate level. With 790 the same jump fits.
+        [TestCase(720, 647)]
+        [TestCase(790, 783)]
+        public void CompleteGroupsRecoverOnlyAffordableCapacityAfterStereoClipping(int limit, int expected)
+        {
+            Plan Edge(int candidates) => new Plan(new Pose { Euler = Vector3.up * 38 },
+                85, 256, 256, .064f, .05f, 500, .1f, .12f, 5, limit, candidates);
+            var baseline = QuestDetailViewBaker.Export(package, new[] { Edge(limit) }, false, keepCompleteGroups: true)[0];
+            var plan = Edge(1440);
+            var improved = QuestDetailViewBaker.Export(package, new[] { plan }, true, keepCompleteGroups: true)[0];
+            Assert.AreEqual(647, baseline.Count);
+            Assert.AreEqual(expected, improved.Count);
+            Assert.LessOrEqual(improved.Count, limit);
+            Assert.AreEqual(improved.Count, improved.OriginalCount + improved.ProxyCount);
+            Assert.Greater(improved.EstimatedQuadPixels, 0);
+            using var stream = File.OpenRead(output);
+            var item = QuestDetailViews.Read(stream, id, N).Items.Single();
+            Assert.AreEqual(improved.ProxyCount, item.ProxyCount);
+            CollectionAssert.AreEqual(improved.SpatialIds, item.SpatialIds());
+        }
+
+        [Test]
+        public void EmptyAndCancelledGroupExportsDoNotReplaceAnExistingFile()
+        {
+            var plans = new[] { Inputs() };
+            QuestDetailViewBaker.Export(package, plans, false, keepCompleteGroups: true);
+            var prior = File.ReadAllBytes(output);
+            Assert.Throws<InvalidOperationException>(() => QuestDetailViewBaker.Export(package,
+                new[] { Inputs(0, 180f) }, true, keepCompleteGroups: true));
+
+            using var cancel = new CancellationTokenSource();
+            Assert.Catch<OperationCanceledException>(() => QuestDetailViewBaker.Export(package, plans, true,
+                (step, t) => { if (t > .15f && t < .9f) cancel.Cancel(); }, cancel.Token,
+                new[] { 230 }, keepCompleteGroups: true));
+            CollectionAssert.AreEqual(prior, File.ReadAllBytes(output));
+            Assert.AreEqual(2, Directory.GetFiles(folder).Length);
+        }
+
+        [Test]
         public void TwoViewsReadBackAndDoNotModifyTheSource()
         {
             byte[] initial = File.ReadAllBytes(package);

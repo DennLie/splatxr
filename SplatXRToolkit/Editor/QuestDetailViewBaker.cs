@@ -10,6 +10,8 @@ namespace SplatXR
 {
     internal static class QuestDetailViewBaker
     {
+        internal const string CompleteProfile = "complete-groups";
+
         [Serializable]
         public struct Pose
         {
@@ -156,9 +158,77 @@ namespace SplatXR
             return saved;
         }
 
+        // Fit each budget independently. Removing individual records from a
+        // richer view can leave entire surface patches without a representative.
+        private static QuestAnchorFit.Result[] CompleteGroups(QuestScenePackage scene, Plan plan,
+            int[] lowerBudgets, Action<string, float> progress, CancellationToken token)
+        {
+            var results = new List<QuestAnchorFit.Result>();
+            for (int i = 0; i <= lowerBudgets.Length; ++i)
+            {
+                int limit = i == 0 ? plan.Settings.Budget : lowerBudgets[i - 1];
+                if (results.Count != 0 && results[results.Count - 1].Count <= limit) continue;
+                progress?.Invoke($"Selecting complete groups for {limit:N0} splats", (float)i / (lowerBudgets.Length + 1));
+                results.Add(SelectGroups(scene, plan, limit, token));
+            }
+            return results.ToArray();
+        }
+
+        private static QuestAnchorFit.Result SelectGroups(QuestScenePackage scene, Plan plan, int limit,
+            CancellationToken token)
+        {
+            var picker = scene.Selection;
+            var view = plan.View;
+            view.StabilizeLod = true;
+            view.ResetHistory = true;
+            view.PeripheralReduction = .6f;
+
+            // Stereo clipping removes individual records after refinement. Try a
+            // larger pool to recover that capacity. Counts can jump either way
+            // when a proxy is refined, so retain the best feasible trial.
+            int low = Math.Min(limit, scene.OriginalCount);
+            int high = Math.Min(view.SplatBudget, Math.Min(scene.OriginalCount, 2 * limit));
+            int target = low;
+            var best = new QuestAnchorFit.Result { RequestedBudget = limit, Profile = CompleteProfile };
+            for (int trial = 0; trial < 12 && low <= high; ++trial)
+            {
+                token.ThrowIfCancellationRequested();
+                view.SplatBudget = target;
+                int count = picker.Select(Matrix4x4.identity, plan.Camera.Position, plan.Left, plan.Right, plan.Padding,
+                    false, default, default, Quaternion.identity, view, preciseDistance: true);
+                if (picker.OverBudget) break;
+                if (count <= limit)
+                {
+                    if (count > 0 && (best.SpatialIds == null || count > best.Count))
+                    {
+                        best.SpatialIds = picker.Order.AsSpan(0, count).ToArray();
+                        best.ProxyCount = picker.ProxyCount;
+                        best.OriginalCount = count - picker.ProxyCount;
+                        best.EstimatedQuadPixels = picker.EstimatedPixels;
+                    }
+                    if (count > 0 && limit - count < 16) break;
+                    low = target + 1;
+                }
+                else high = target - 1;
+
+                target = trial == 0 && count > 0
+                    ? (int)Math.Min(high, Math.Max(low, (long)limit * target / count))
+                    : low + (high - low) / 2;
+            }
+            if (best.SpatialIds == null)
+                throw new InvalidOperationException($"No complete selection fits {limit:N0} splats. Check the viewpoint or increase the limit.");
+
+            token.ThrowIfCancellationRequested();
+            var keys = new int[best.Count];
+            for (int k = 0; k < keys.Length; ++k)
+                keys[k] = QuestAnchorBlocks.Start(scene.OriginalCount, best.SpatialIds[k], out _, out _);
+            Array.Sort(keys, best.SpatialIds);
+            return best;
+        }
+
         internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
             Action<string, float> progress = null, CancellationToken token = default, int[] lowerBudgets = null,
-            bool compactSubsets = false)
+            bool compactSubsets = false, bool keepCompleteGroups = false)
         {
             if (string.IsNullOrEmpty(file) || !file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Select a prepared .sxrq scene.", nameof(file));
@@ -167,6 +237,22 @@ namespace SplatXR
             if (lowerBudgets != null && lowerBudgets.Length >= 32 / plans.Length)
                 throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
             var limits = lowerBudgets == null ? Array.Empty<int>() : (int[])lowerBudgets.Clone();
+            if (keepCompleteGroups)
+            {
+                foreach (var plan in plans)
+                {
+                    if (plan == null) throw new ArgumentNullException(nameof(plans));
+                    if (compactSubsets || plan.TemporaryParent != 0 || plan.Settings.MaxDiskPixels != 0)
+                        throw new ArgumentException("Complete groups require independent lists without masks, a temporary parent or a disk limit.");
+                    int previous = plan.Settings.Budget;
+                    foreach (int limit in limits)
+                    {
+                        if (limit <= 0 || limit >= previous)
+                            throw new ArgumentException("Additional splat limits must be positive and strictly decreasing.");
+                        previous = limit;
+                    }
+                }
+            }
             string source = Path.GetFullPath(file);
             string output = Path.ChangeExtension(source, ".sxrv");
             if (File.Exists(output) && (!replace ||
@@ -183,9 +269,11 @@ namespace SplatXR
             {
                 token.ThrowIfCancellationRequested();
                 int index = i;
-                var levels = Prepare(scene, plans[i], limits,
-                    (phase, t) => progress?.Invoke($"View {index + 1} of {plans.Length} · {phase}",
-                        .04f + .91f * (index + t) / plans.Length), token);
+                void Report(string phase, float t) => progress?.Invoke($"View {index + 1} of {plans.Length} · {phase}",
+                    .04f + .91f * (index + t) / plans.Length);
+                var levels = keepCompleteGroups
+                    ? CompleteGroups(scene, plans[i], limits, Report, token)
+                    : Prepare(scene, plans[i], limits, Report, token);
                 QuestDetailView previous = null;
                 foreach (var level in levels)
                 {

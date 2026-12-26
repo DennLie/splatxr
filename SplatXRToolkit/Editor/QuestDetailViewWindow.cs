@@ -20,7 +20,7 @@ namespace SplatXR
         [SerializeField] private float radius = .12f, degrees = 5f, padding = .1f;
         [SerializeField] private float diskMegapixels;
         [SerializeField] private int temporaryParent;
-        [SerializeField] private bool compactSubsets;
+        [SerializeField] private bool compactSubsets, keepCompleteGroups;
         [SerializeField] private Transform root;
         [SerializeField] private float scaleFactor = 1f;
         private Vector2 scroll;
@@ -95,26 +95,13 @@ namespace SplatXR
                 using (new EditorGUI.DisabledScope(previous < 2 || poses.Count * (2 + lowerBudgets.Count) > 32))
                     if (GUILayout.Button("Add lower limit"))
                         lowerBudgets.Add(Mathf.Max(1, (int)((long)previous * 3 / 4)));
-                if (lowerBudgets.Count != 0)
-                    EditorGUILayout.HelpBox("Use decreasing limits for each pose. Every lower list keeps a subset of its parent and scales its estimated fill with the count. The renderer picks the largest list that fits the current splat limit. Check coverage at the lowest level.", MessageType.Info);
-                if (lowerBudgets.Count != 0)
-                {
-                    compactSubsets = EditorGUILayout.Toggle("Pack lower levels (v2)", compactSubsets);
-                    if (compactSubsets)
-                        EditorGUILayout.HelpBox("Store smaller levels as bit masks in .sxrv version 2. Older players need the standard version 1 file. The .sxrq is unchanged.", MessageType.Info);
-                }
                 pool = EditorGUILayout.IntField("Candidate limit", pool);
-                temporaryParent = EditorGUILayout.IntField(new GUIContent("Temporary parent limit",
-                    "Zero disables this option. Prepare a larger list in the editor, then refine the first saved list using visible contrast."), temporaryParent);
-                if (temporaryParent != 0)
+                keepCompleteGroups = EditorGUILayout.Toggle("Keep complete LoD groups", keepCompleteGroups);
+                if (keepCompleteGroups)
                 {
-                    bool valid = temporaryParent > budget && temporaryParent <= pool && lowerBudgets.Count < 31;
-                    EditorGUILayout.HelpBox(valid
-                        ? $"Stereo fill applies to the temporary parent. Only lists of at most {budget:N0} splats are saved. Check the first list for lost detail."
-                        : "Choose a parent above the splat limit and at or below the candidate limit. Use at most 30 lower limits.",
-                        valid ? MessageType.Info : MessageType.Warning);
+                    EditorGUILayout.HelpBox("Choose one level per visible cell before stereo clipping. Each limit has an independent list of IDs (v1). This can preserve walls and other broad surfaces. Compare detail, file size and GPU cost. These lists have no stereo fill cap.", MessageType.Info);
                 }
-                diskMegapixels = EditorGUILayout.FloatField(new GUIContent("Stereo fill (MP)", "Estimated disk hits in both eyes. Zero estimates a target from the scene. The count limit still applies."), diskMegapixels);
+                else DrawSubsetOptions();
                 width = EditorGUILayout.IntField("Width per eye", width);
                 height = EditorGUILayout.IntField("Height per eye", height);
                 fov = EditorGUILayout.FloatField("Vertical FOV", fov);
@@ -135,6 +122,28 @@ namespace SplatXR
             }
             if (!string.IsNullOrEmpty(status)) EditorGUILayout.HelpBox(status, type);
             EditorGUILayout.EndScrollView();
+        }
+
+        private void DrawSubsetOptions()
+        {
+            if (lowerBudgets.Count != 0)
+            {
+                EditorGUILayout.HelpBox("Use decreasing limits for each pose. Every lower list keeps a subset of its parent and scales its estimated fill with the count. The renderer picks the largest list that fits the current splat limit. Check coverage at the lowest level.", MessageType.Info);
+                compactSubsets = EditorGUILayout.Toggle("Pack lower levels (v2)", compactSubsets);
+                if (compactSubsets)
+                    EditorGUILayout.HelpBox("Store smaller levels as bit masks in .sxrv version 2. Older players need the standard version 1 file. The .sxrq is unchanged.", MessageType.Info);
+            }
+            temporaryParent = EditorGUILayout.IntField(new GUIContent("Temporary parent limit",
+                "Zero disables this option. Prepare a larger list in the editor, then refine the first saved list using visible contrast."), temporaryParent);
+            if (temporaryParent != 0)
+            {
+                bool valid = temporaryParent > budget && temporaryParent <= pool && lowerBudgets.Count < 31;
+                EditorGUILayout.HelpBox(valid
+                    ? $"Stereo fill applies to the temporary parent. Only lists of at most {budget:N0} splats are saved. Check the first list for lost detail."
+                    : "Choose a parent above the splat limit and at or below the candidate limit. Use at most 30 lower limits.",
+                    valid ? MessageType.Info : MessageType.Warning);
+            }
+            diskMegapixels = EditorGUILayout.FloatField(new GUIContent("Stereo fill (MP)", "Estimated disk hits in both eyes. Zero estimates a target from the scene. The count limit still applies."), diskMegapixels);
         }
 
         private void Capture(ref Pose pose)
@@ -160,7 +169,10 @@ namespace SplatXR
                 if (string.IsNullOrEmpty(input) || !input.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase) || !File.Exists(input))
                     throw new ArgumentException("Choose a local .sxrq file.");
                 var limits = lowerBudgets.ToArray();
-                bool pack = compactSubsets && limits.Length > 0;
+                bool complete = keepCompleteGroups;
+                bool pack = !complete && compactSubsets && limits.Length > 0;
+                int parent = complete ? 0 : temporaryParent;
+                double fill = complete ? 0 : diskMegapixels * 1000000.0;
                 if (poses.Count * (1 + limits.Length) > 32)
                     throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
                 int previous = budget;
@@ -170,7 +182,7 @@ namespace SplatXR
                         throw new ArgumentException("Use positive limits in descending order.");
                     previous = limit;
                 }
-                if (temporaryParent != 0 && (temporaryParent <= budget || temporaryParent > pool || limits.Length >= 31))
+                if (parent != 0 && (parent <= budget || parent > pool || limits.Length >= 31))
                     throw new ArgumentException("Check the temporary parent limit and number of lower levels.");
                 string scene = Path.GetFullPath(input);
                 string dest = Path.ChangeExtension(scene, ".sxrv");
@@ -180,14 +192,14 @@ namespace SplatXR
                 var plans = new QuestDetailViewBaker.Plan[poses.Count];
                 for (int i = 0; i < poses.Count; ++i)
                     plans[i] = new QuestDetailViewBaker.Plan(poses[i], fov, width, height, eyeDistance,
-                        near, far, padding, radius, degrees, budget, pool, diskMegapixels * 1000000.0, temporaryParent);
+                        near, far, padding, radius, degrees, budget, pool, fill, parent);
                 status = null;
                 progress = 0;
                 phase = "Reading scene";
                 cancellation = new CancellationTokenSource();
                 var token = cancellation.Token;
                 pending = Task.Run(() => QuestDetailViewBaker.Export(scene, plans, replace,
-                    (text, value) => { phase = text; progress = value; }, token, limits, pack), token);
+                    (text, value) => { phase = text; progress = value; }, token, limits, pack, complete), token);
             }
             catch (Exception e)
             {
@@ -206,7 +218,12 @@ namespace SplatXR
                 var results = pending.GetAwaiter().GetResult();
                 var text = new StringBuilder("Saved ").AppendLine(Path.ChangeExtension(input, ".sxrv"));
                 foreach (var r in results)
-                    text.AppendLine($"Limit {r.RequestedBudget:N0} · {r.Count:N0} splats, {r.OriginalCount:N0} originals, {r.ProxyCount:N0} proxies. Estimated fill {r.EstimatedDiskPixels * .000001:F1} MP across both eyes.");
+                {
+                    text.Append($"Limit {r.RequestedBudget:N0} · {r.Count:N0} splats, {r.OriginalCount:N0} originals, {r.ProxyCount:N0} proxies. ");
+                    text.AppendLine(r.Profile == QuestDetailViewBaker.CompleteProfile
+                        ? $"Estimated quads before clipping {r.EstimatedQuadPixels * .000001:F1} MP across both eyes."
+                        : $"Estimated fill {r.EstimatedDiskPixels * .000001:F1} MP across both eyes.");
+                }
                 text.Append("Enable Use Prepared Detail Views before loading the scene. Use SplatShader, a positive splat limit, Trim Edges, Dense Proxies and Precise Room Sort. Set the pixel budget and backdrop start to zero.");
                 status = text.ToString();
                 type = MessageType.Info;
