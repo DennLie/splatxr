@@ -1407,6 +1407,31 @@ namespace SplatXR.Tests
                 Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_BUFFERED"));
                 Assert.AreSame(shader, material.shader);
 
+                // With a circular covariance the two axes must have the same variance.
+                // Keep the integrated opacity of the former ellipse, whose squared
+                // area factor was variance^2 - 0.1. The source material stays untouched.
+                Assert.IsFalse(renderer.questCorrectSplatShape);
+                renderer.questCorrectSplatShape = true;
+                yield return null;
+                var round = Grab();
+                if (packed)
+                {
+                    Assert.AreEqual(.5954f, round[center].r, .012f, "Circular footprint peak");
+                    Assert.AreEqual(.1672f, round[center + size].r, .012f);
+                    foreach (int i in new[] { -size, -1, 1, size })
+                        Assert.AreEqual(round[center + size].r, round[center + i].r, .002f);
+                    Assert.Greater(round[center - 26].g, .95f);
+                    renderer.questFilterThinSplats = true;
+                    yield return null;
+                    CollectionAssert.AreEqual(round, Grab());
+                    renderer.questFilterThinSplats = false;
+                }
+                else CollectionAssert.AreEqual(before, round);
+                Assert.AreEqual(2, renderer.QuestSubmittedCount);
+                renderer.questCorrectSplatShape = false;
+                yield return null;
+                CollectionAssert.AreEqual(before, Grab());
+
                 // A reference three times as tall brings the vertical variance of
                 // the red splat from about 0.710 to 0.162 in target pixels.
                 // Its center should stay in place, with the same peak opacity.
@@ -1431,6 +1456,7 @@ namespace SplatXR.Tests
                 CollectionAssert.AreEqual(before, Grab());
 
                 renderer.questFilterThinSplats = true;
+                renderer.questCorrectSplatShape = true;
                 renderer.questFilterReferenceHeight = size * 3;
                 material.shader = Shader.Find("SplatXR/SplatEffectRadialReveal");
                 material.SetFloat("_EffectActive", 0);
@@ -1438,6 +1464,7 @@ namespace SplatXR.Tests
                 yield return null;
                 var effect = Grab();
                 Assert.Greater(effect[center].r, .995f);
+                renderer.questCorrectSplatShape = false;
                 renderer.questFilterThinSplats = false;
                 renderer.questFilterReferenceHeight = 0;
                 yield return null;
@@ -1781,6 +1808,7 @@ namespace SplatXR.Tests
                     Assert.That(rightEdge.g, Is.InRange(.01f, .99f));
                     Color beforeLeft = leftEdge, beforeRight = rightEdge;
                     renderer.questFilterReferenceHeight = 8192;
+                    renderer.questCorrectSplatShape = true;
                     yield return null;
                     yield return null;
                     Assert.AreEqual(beforeLeft, leftEdge);

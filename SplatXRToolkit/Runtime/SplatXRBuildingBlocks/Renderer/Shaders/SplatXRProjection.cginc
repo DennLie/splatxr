@@ -146,6 +146,9 @@ float _ASC_CDL_Enable;
 #if defined(SPLATXR_BUFFERED)
 uint _SplatOrderCount;
 uint _SplatBatchSize;
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
+float _SplatCorrectShape;
+#endif
 #endif
 
 float3 gradeColor(float3 color, float3 effectData)
@@ -386,20 +389,48 @@ v2f vert (appdata v)
     }
 #endif
 
-    float D = a * d - b * b;
     float traceOver2 = 0.5 * (a + d);
-    float term2 = sqrt(max(0.1, traceOver2 * traceOver2 - D));
-    float eigenValue1 = traceOver2 + term2;
-    float eigenValue2 = traceOver2 - term2;
-
-    if (eigenValue2 <= 0.0)
+    float eigenValue1, eigenValue2;
+    float2 eigenVector1;
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+    if (_SplatCorrectShape > 0.5)
     {
-        return o;
-    }
+        // The 0.3 pixel variance added to both axes is already a lower bound.
+        // A separate floor on the eigenvalue gap distorts circular footprints.
+        float delta = 0.5 * (a - d);
+        float gap2 = delta * delta + b * b;
+        float gap = sqrt(gap2);
+        eigenValue1 = traceOver2 + gap;
+        eigenValue2 = max(0.3, traceOver2 - gap);
 
-    float2 axis = float2(b, eigenValue1 - a);
-    // For diagonal covariance with a > d this eigenvector can be zero.
-    float2 eigenVector1 = all(axis == 0.0) ? float2(1.0, 0.0) : normalize(axis);
+        // Choose the longer column of C - lambda_min I to avoid cancellation
+        // near the coordinate axes. A circle has no preferred direction.
+        float2 axis = delta >= 0.0 ? float2(gap + delta, b) : float2(b, gap - delta);
+        eigenVector1 = gap > 1e-10
+            ? axis * rsqrt(max(1e-20, dot(axis, axis))) : float2(1.0, 0.0);
+
+        if (gap2 < 0.1)
+        {
+            // Approximate integrated opacity before trimming and compositing.
+            // Retain a small contribution even for previously degenerate discs.
+            float priorAreaSquared = max(0.01, traceOver2 * traceOver2 - 0.1);
+            o.colorOpacity.a *= sqrt(saturate(priorAreaSquared / (eigenValue1 * eigenValue2)));
+            if (o.colorOpacity.a < 1.0 / 255.0) return o;
+        }
+    }
+    else
+#endif
+    {
+        float D = a * d - b * b;
+        float term2 = sqrt(max(0.1, traceOver2 * traceOver2 - D));
+        eigenValue1 = traceOver2 + term2;
+        eigenValue2 = traceOver2 - term2;
+        if (eigenValue2 <= 0.0) return o;
+
+        float2 axis = float2(b, eigenValue1 - a);
+        // For diagonal covariance with a > d this eigenvector can be zero.
+        eigenVector1 = all(axis == 0.0) ? float2(1.0, 0.0) : normalize(axis);
+    }
     float2 eigenVector2 = float2(eigenVector1.y, -eigenVector1.x);
 
 #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && defined(SPLATXR_FILTER_THIN)

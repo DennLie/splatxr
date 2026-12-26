@@ -51,6 +51,8 @@ namespace SplatXR
         public bool questFilterThinSplats;
         [Min(0), Tooltip("Optional minimum image height in pixels for the packed base shader's Gaussian filter. Zero uses the render target. Values above 8192 are clamped. A higher value can reduce blur at low resolution, but may cause shimmer or gaps. Effect shaders and portal pairs keep their own filter size.")]
         public int questFilterReferenceHeight;
+        [Tooltip("Keep small, round splats circular on the packed base path and compensate their opacity. This takes precedence over Filter Thin Splats for the main view. Effects and portal pairs keep their existing projections.")]
+        public bool questCorrectSplatShape;
         [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
         public float questBackdropStart;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
@@ -450,7 +452,8 @@ namespace SplatXR
                     questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
                     questPrioritizeLocalDetail, submit,
                     questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
-                    questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight);
+                    questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
+                    questCorrectSplatShape);
         }
 
         private void Update()

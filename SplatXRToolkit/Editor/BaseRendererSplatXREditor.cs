@@ -117,7 +117,7 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
+            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questCorrectSplatShape", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
@@ -213,7 +213,10 @@ namespace SplatXR
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questFilterThinSplats"),
                     new GUIContent("Filter Thin Splats", "Soften subpixel edges in the packed base shader. May reduce shimmer and fine detail. Effect shaders keep their original projections."));
                 using (new EditorGUI.DisabledScope(portal.boolValue && !portal.hasMultipleDifferentValues))
+                {
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questFilterReferenceHeight"));
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("questCorrectSplatShape"));
+                }
             }
             DrawQuestLodSettings(library);
 
