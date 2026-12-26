@@ -69,6 +69,9 @@ SplatData loadSplat(uint id)
 }
 StructuredBuffer<uint> _SplatOrder;
 float _SplatBackdropStartSq;
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
+float _SplatFilterReferenceHeight;
+#endif
 #if defined(SPLATXR_DENSE_PROXIES)
 uint _SplatOriginalCount;
 #endif
@@ -321,7 +324,14 @@ v2f vert (appdata v)
         return o;
     }
 
-    float focal = 0.5 * _ScreenParams.y * unity_CameraProjection._m11;
+    // Using the same focal length in the Jacobian and the inverse projection
+    // preserves the geometric footprint. A larger reference height reduces
+    // the angular extent of the fixed pixel filter and the axis cap.
+    float filterHeight = _ScreenParams.y;
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+    filterHeight = max(filterHeight, _SplatFilterReferenceHeight);
+#endif
+    float focal = 0.5 * filterHeight * unity_CameraProjection._m11;
 
     float3x3 MV = mul((float3x3)UNITY_MATRIX_V, (float3x3)localToWorld);
     float invZ = 1.0 / viewCenter.z;

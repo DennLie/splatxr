@@ -49,6 +49,7 @@ namespace SplatXR
         private static readonly int OrderId = Shader.PropertyToID("_SplatOrder");
         private static readonly int MatrixId = Shader.PropertyToID("_SplatLocalToWorld");
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
+        private static readonly int FilterHeightId = Shader.PropertyToID("_SplatFilterReferenceHeight");
         private static readonly int OriginalCountId = Shader.PropertyToID("_SplatOriginalCount");
         private const string PulseShader = "SplatXR/SplatEffectPulse";
         private static readonly int InflationId = Shader.PropertyToID("_InflationIntensity");
@@ -664,7 +665,7 @@ namespace SplatXR
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
-            bool stabilizeLod = false)
+            bool stabilizeLod = false, int filterReferenceHeight = 0)
         {
             if (!Ready) return;
             bool pair = portalLeft != null && portalRight != null;
@@ -1026,6 +1027,8 @@ namespace SplatXR
                 else material.DisableKeyword("SPLATXR_TRIM");
                 if (baseShader)
                 {
+                    // Only the filter changes. Keep selection and pixel budgets in target pixels.
+                    if (Packed) properties.SetFloat(FilterHeightId, pair ? 0 : Mathf.Clamp(filterReferenceHeight, 0, 8192));
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
                     else material.DisableKeyword("SPLATXR_FILTER_THIN");
                 }

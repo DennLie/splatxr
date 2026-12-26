@@ -1407,7 +1407,31 @@ namespace SplatXR.Tests
                 Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_BUFFERED"));
                 Assert.AreSame(shader, material.shader);
 
+                // A reference three times as tall brings the vertical variance of
+                // the red splat from about 0.710 to 0.162 in target pixels.
+                // Its center should stay in place, with the same peak opacity.
+                Assert.AreEqual(0, renderer.questFilterReferenceHeight);
+                renderer.questFilterReferenceHeight = size / 2;
+                yield return null;
+                CollectionAssert.AreEqual(before, Grab());
+                renderer.questFilterReferenceHeight = size * 3;
+                yield return null;
+                var scaled = Grab();
+                if (packed)
+                {
+                    Assert.AreEqual(.494f, before[center + size].r, .012f);
+                    Assert.AreEqual(.046f, scaled[center + size].r, .012f);
+                    Assert.AreEqual(scaled[center + size].r, scaled[center - size].r, .002f);
+                    Assert.Greater(scaled[center].r, .995f);
+                }
+                else CollectionAssert.AreEqual(before, scaled);
+                Assert.AreEqual(2, renderer.QuestSubmittedCount);
+                renderer.questFilterReferenceHeight = 0;
+                yield return null;
+                CollectionAssert.AreEqual(before, Grab());
+
                 renderer.questFilterThinSplats = true;
+                renderer.questFilterReferenceHeight = size * 3;
                 material.shader = Shader.Find("SplatXR/SplatEffectRadialReveal");
                 material.SetFloat("_EffectActive", 0);
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
@@ -1415,6 +1439,7 @@ namespace SplatXR.Tests
                 var effect = Grab();
                 Assert.Greater(effect[center].r, .995f);
                 renderer.questFilterThinSplats = false;
+                renderer.questFilterReferenceHeight = 0;
                 yield return null;
                 CollectionAssert.AreEqual(effect, Grab());
             }
@@ -1622,13 +1647,13 @@ namespace SplatXR.Tests
                 return camera;
             }
 
-            Color Sample(RenderTexture sourceRT)
+            Color Sample(RenderTexture sourceRT, int offset = 0)
             {
                 var previous = RenderTexture.active;
                 try
                 {
                     RenderTexture.active = sourceRT;
-                    pixel.ReadPixels(new Rect(sourceRT.width / 2, sourceRT.height / 2, 1, 1), 0, 0);
+                    pixel.ReadPixels(new Rect(sourceRT.width / 2 + offset, sourceRT.height / 2, 1, 1), 0, 0);
                     return pixel.GetPixel(0, 0);
                 }
                 finally
@@ -1660,6 +1685,8 @@ namespace SplatXR.Tests
                 overlay.transform.position = lc.transform.position;
                 overlay.projectionMatrix = lc.projectionMatrix;
                 Color redEye = Color.clear, greenEye = Color.clear;
+                bool sampleEdges = false;
+                Color leftEdge = Color.clear, rightEdge = Color.clear;
                 lc.depth = -3;
                 rc.depth = -2;
                 anchor.depth = 0;
@@ -1675,6 +1702,11 @@ namespace SplatXR.Tests
                     overlay.Render();
                     redEye = Sample(lc.targetTexture);
                     greenEye = Sample(rc.targetTexture);
+                    if (sampleEdges)
+                    {
+                        leftEdge = Sample(lc.targetTexture, 4);
+                        rightEdge = Sample(rc.targetTexture, 4);
+                    }
                     centerPixel = Sample(centerTarget);
                     overlayPixel = Sample(overlayTarget);
                     capture = Time.frameCount;
@@ -1731,6 +1763,34 @@ namespace SplatXR.Tests
                 Assert.AreSame(rc.targetTexture, portal.GetTexture("_RightEyeTex"));
                 Assert.AreEqual(0, filter.sharedMesh.vertexCount);
                 Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_BUFFERED"));
+
+                if (lod)
+                {
+                    // Broaden the view until the test splats are only a few pixels wide.
+                    // A scene-wide reference for the main camera must never rescale the portal.
+                    sampleEdges = true;
+                    var leftProjection = lc.projectionMatrix;
+                    var rightProjection = rc.projectionMatrix;
+                    lc.projectionMatrix = Matrix4x4.Frustum(-0.2385f, 0.1615f, -0.2f, 0.2f, 0.1f, 50f);
+                    rc.projectionMatrix = Matrix4x4.Frustum(-0.1615f, 0.2385f, -0.2f, 0.2f, 0.1f, 50f);
+                    yield return null;
+                    yield return null;
+                    Assert.Greater(redEye.r, .6f);
+                    Assert.Greater(greenEye.g, .6f);
+                    Assert.That(leftEdge.r, Is.InRange(.01f, .99f));
+                    Assert.That(rightEdge.g, Is.InRange(.01f, .99f));
+                    Color beforeLeft = leftEdge, beforeRight = rightEdge;
+                    renderer.questFilterReferenceHeight = 8192;
+                    yield return null;
+                    yield return null;
+                    Assert.AreEqual(beforeLeft, leftEdge);
+                    Assert.AreEqual(beforeRight, rightEdge);
+                    sampleEdges = false;
+                    lc.projectionMatrix = leftProjection;
+                    rc.projectionMatrix = rightProjection;
+                    yield return null;
+                    yield return null;
+                }
 
                 // Both portal eyes share the order. The fade must reach both
                 // private draws without a fallback on the main or overlay camera.
