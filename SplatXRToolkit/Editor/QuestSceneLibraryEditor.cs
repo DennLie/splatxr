@@ -16,6 +16,11 @@ namespace SplatXR
             if (library.usePreparedDetailViews || library.preloadDetailViews)
                 EditorGUILayout.HelpBox("For optional .sxrv files, choose SplatXR > Prepare Quest Detail Views (Experimental). Reload after replacing files or enabling views that were not preloaded. A compatible view requires SplatShader, a positive splat limit, Trim Edges, Dense Proxies and Precise Room Sort.", MessageType.Info);
             if (!Application.IsPlaying(library.gameObject) || !library.isActiveAndEnabled) return;
+            if (!string.IsNullOrEmpty(library.DirectionalColorWarning))
+                EditorGUILayout.HelpBox(library.DirectionalColorWarning, MessageType.Warning);
+            if (library.useDirectionalColors || library.preloadDirectionalColors || library.HasDirectionalColors)
+                EditorGUILayout.LabelField("Directional colors", library.UsingDirectionalColors ? "Active" :
+                    library.HasDirectionalColors ? "Loaded" : "No matching .sxrh");
             EditorGUILayout.LabelField("Local folder");
             EditorGUILayout.SelectableLabel(library.FolderPath, EditorStyles.textField,
                 GUILayout.Height(EditorGUIUtility.singleLineHeight));

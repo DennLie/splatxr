@@ -49,6 +49,7 @@ Shader "SplatXR/SplatShader"
             #pragma target 4.5 SPLATXR_BUFFERED
 
             #pragma multi_compile_local_vertex _ SPLATXR_FILTER_THIN
+            #pragma multi_compile_local_vertex _ SPLATXR_DIRECTIONAL
 
             #define SPLATXR_BASE_PROJECTION
             #include "SplatXRProjection.cginc"

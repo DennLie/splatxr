@@ -72,7 +72,7 @@ float _SplatBackdropStartSq;
 #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
 float _SplatFilterReferenceHeight;
 #endif
-#if defined(SPLATXR_DENSE_PROXIES)
+#if defined(SPLATXR_DENSE_PROXIES) || (defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL))
 uint _SplatOriginalCount;
 #endif
 float4x4 _SplatLocalToWorld;
@@ -150,6 +150,49 @@ uint _SplatBatchSize;
 float _SplatCorrectShape;
 float _SplatEncodedScan;
 #endif
+#endif
+
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL)
+#define SPLATXR_DIRECTIONAL_ACTIVE
+// SXRH stores real SH in channel-major order. Each palette block has
+// 15 biased signed bytes and one shared exponent in the last byte.
+StructuredBuffer<uint4> _SplatRayData;
+uint _SplatRayOffset;
+float4x4 _SplatRayBasis;
+
+float4 SplatRayUnpack(uint p)
+{
+    uint4 b = (uint4(p, p, p, p) >> uint4(0, 8, 16, 24)) & 255u;
+    return (float4)b - 128.0;
+}
+
+float SplatRayChannel(uint4 c, float4 f0, float4 f1, float4 f2, float4 f3)
+{
+    float scale = asfloat((c.w >> 24) << 23);
+    return scale * (dot(SplatRayUnpack(c.x), f0) + dot(SplatRayUnpack(c.y), f1)
+         + dot(SplatRayUnpack(c.z), f2) + dot(SplatRayUnpack(c.w), f3));
+}
+
+float3 SplatRayColor(uint id, float3 world)
+{
+    float3 d = mul((float3x3)_SplatRayBasis, world - _WorldSpaceCameraPos);
+    d *= rsqrt(max(dot(d, d), 1.0e-16));
+    float x = d.x, y = d.y, z = d.z;
+    float xx = x*x, yy = y*y, zz = z*z;
+    float4 a = float4(-0.488602512*y, 0.488602512*z, -0.488602512*x, 1.092548431*x*y);
+    float4 b = float4(-1.092548431*y*z, 0.315391565*(2*zz-xx-yy), -1.092548431*x*z, 0.546274215*(xx-yy));
+    float4 c = float4(-0.59004359*y*(3*xx-yy), 2.89061144*x*y*z, -0.45704580*y*(4*zz-xx-yy), 0.37317633*z*(2*zz-3*xx-3*yy));
+    float4 f = float4(-0.45704580*x*(4*zz-xx-yy), 1.44530572*z*(xx-yy), -0.59004359*x*(xx-3*yy), 0.0);
+
+    uint4 pair = _SplatRayData[id >> 1];
+    uint2 entry = (id & 1u) != 0u ? pair.zw : pair.xy;
+    uint start = _SplatRayOffset + 3u * (entry.y >> 16);
+    float3 baseRGB = f16tof32(uint3(entry.x, entry.x >> 16, entry.y));
+    float3 delta = float3(SplatRayChannel(_SplatRayData[start], a, b, c, f),
+        SplatRayChannel(_SplatRayData[start+1], a, b, c, f),
+        SplatRayChannel(_SplatRayData[start+2], a, b, c, f));
+    return max(0.0, baseRGB + delta);
+}
 #endif
 
 float3 gradeColor(float3 color, float3 effectData)
@@ -494,6 +537,10 @@ v2f vert (appdata v)
              + projectionT[0] * viewOffset.x
              + projectionT[1] * viewOffset.y;
 
+    #if defined(SPLATXR_DIRECTIONAL_ACTIVE)
+    UNITY_BRANCH if (splatIndex < _SplatOriginalCount)
+        color = SplatRayColor(splatIndex, worldCenter.xyz);
+    #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
 
     return o;

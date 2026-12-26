@@ -15,6 +15,7 @@ namespace SplatXR
         [SerializeField] private int up;
         [SerializeField] private float scale = 1f;
         [SerializeField] private bool balanceCellSize;
+        [SerializeField] private bool directionalColors;
         [SerializeField] private Vector3 offset;
         private Vector2 scroll;
         private readonly List<(string text, MessageType type)> results = new List<(string, MessageType)>();
@@ -62,6 +63,11 @@ namespace SplatXR
             balanceCellSize = EditorGUILayout.Toggle(new GUIContent("Balance Cell Size",
                 "Reduce the priority of large, sparse cells when baking local detail. Rebuild matching views after a change."),
                 balanceCellSize);
+            directionalColors = EditorGUILayout.Toggle(new GUIContent("Directional Colors",
+                "Add a matching .sxrh companion for raw Gaussian PLY with 9, 24 or 45 f_rest_* fields."), directionalColors);
+            if (directionalColors) EditorGUILayout.HelpBox(
+                "Raw PLY only. Other inputs keep their base colors. Enable Directional Colors on the scene library to use the extra file.",
+                MessageType.Info);
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Output Folder", GUILayout.Width(110)))
             {
@@ -148,7 +154,8 @@ namespace SplatXR
         {
             string name = Path.GetFileNameWithoutExtension(input);
             string path = Path.Combine(folder, name + ".sxrq");
-            for (int n = 2; File.Exists(path) || Directory.Exists(path); ++n)
+            for (int n = 2; File.Exists(path) || Directory.Exists(path) ||
+                File.Exists(Path.ChangeExtension(path, ".sxrh")) || Directory.Exists(Path.ChangeExtension(path, ".sxrh")); ++n)
                 path = Path.Combine(folder, $"{name} ({n}).sxrq");
             return path;
         }
@@ -178,7 +185,7 @@ namespace SplatXR
                         string summary = QuestSceneBaker.Bake(input, path, rotation, scale, offset,
                             warnings.Add,
                             (step, fraction) => EditorUtility.DisplayProgressBar(title, step,
-                                (i + Mathf.Clamp01(fraction)) / inputs.Count), balanceCellSize);
+                                (i + Mathf.Clamp01(fraction)) / inputs.Count), balanceCellSize, directionalColors);
                         results.Add(($"{Path.GetFileName(input)} → {Path.GetFileName(path)}\n{summary}", MessageType.Info));
                         if (warnings.Count != 0)
                             results.Add((title + "\n" + string.Join("\n", warnings), MessageType.Warning));

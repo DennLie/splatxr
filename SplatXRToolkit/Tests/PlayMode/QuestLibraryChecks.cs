@@ -1162,6 +1162,127 @@ namespace SplatXR.Tests
             }
         }
 
+        // The center of the test scene is the second packed record. The first
+        // record has zero base RGB so using source indices would fail this check.
+        private string AddHarmonics(string sceneName, string parent, bool reflect = false)
+        {
+            string path = Path.ChangeExtension(Path.Combine(library.FolderPath, sceneName), ".sxrh");
+            using var input = File.OpenRead(Path.Combine(library.FolderPath, parent));
+            var source = QuestScenePackage.Read(input);
+            var data = new QuestSplatHarmonics.Block[4];
+            data[0].Z = 0x38003800;
+            for (int i = 1; i < 4; ++i)
+            {
+                data[i].X = data[i].Y = data[i].Z = 0x80808080;
+                data[i].W = 0x7b808080;
+            }
+            // +/-1 in the first-order Z coefficient, with a 1/16 step.
+            data[1].X = 0x80807080;
+            data[2].X = 0x80809080;
+            using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            created.Add(path);
+            QuestSplatHarmonics.Write(output, source.ContentId, 2, 1,
+                new float[] { 1, 0, 0, 0, 1, 0, 0, 0, reflect ? -1 : 1 }, data);
+            return path;
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsCanToggleWithoutReloadingOrMutatingSourceMaterial()
+        {
+            AddHarmonics(red, red);
+            library.initialFile = red;
+            library.preloadDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            var first = library.Current;
+            Assert.IsTrue(library.HasDirectionalColors);
+            Assert.IsFalse(library.UsingDirectionalColors);
+            library.useDirectionalColors = true;
+            yield return null;
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_DIRECTIONAL"));
+            library.useDirectionalColors = false;
+            yield return null;
+            yield return WaitFor(() => !library.UsingDirectionalColors && Sample().r > .9f);
+            Assert.AreSame(first, library.Current);
+            Assert.AreEqual(1, changes.Count);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsUseTheSceneFrameAndFollowActorRotation()
+        {
+            AddHarmonics(red, red);
+            library.initialFile = red;
+            library.useDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            scene.transform.rotation = camera.transform.rotation = Quaternion.Euler(0, 90, 0);
+            yield return null;
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            Assert.IsNull(library.DirectionalColorWarning);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsAcceptAReflectedBasisAndRejectWrongParent()
+        {
+            AddHarmonics(green, green, true);
+            AddHarmonics(red, green);
+            library.initialFile = green;
+            library.useDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().r > .9f);
+            library.LoadScene(red);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            Assert.IsFalse(library.HasDirectionalColors);
+            Assert.IsFalse(library.UsingDirectionalColors);
+            Assert.IsNotEmpty(library.DirectionalColorWarning);
+            Assert.IsNull(library.LastError);
+            Assert.IsNull(library.DetailViewWarning);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsSkipUnreadDataAndKeepStaticScansUsable()
+        {
+            string path = AddHarmonics(red, red);
+            using (var damaged = File.OpenWrite(path)) damaged.SetLength(128);
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            Assert.IsNull(library.DirectionalColorWarning);
+            library.useDirectionalColors = true;
+            library.LoadScene(red);
+            yield return WaitFor(() => !library.IsLoading && changes.Count == 2 && Sample().r > .9f);
+            Assert.IsNotEmpty(library.DirectionalColorWarning);
+            Assert.IsFalse(library.HasDirectionalColors);
+            library.LoadScene(green);
+            yield return WaitFor(() => library.CurrentFile == green && Sample().g > .9f);
+            Assert.IsNull(library.DirectionalColorWarning);
+            Assert.IsFalse(library.HasDirectionalColors);
+            Assert.IsNull(library.LastError);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsDoNotChangeAnEffectShaderOrSurviveClear()
+        {
+            AddHarmonics(red, red);
+            library.initialFile = red;
+            library.useDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            material.shader = Shader.Find("SplatXR/SplatEffectPulse");
+            material.SetFloat("_EffectActive", 0);
+            material.SetFloat("_EffectTime", 0);
+            yield return null;
+            yield return WaitFor(() => !library.UsingDirectionalColors && Sample().r > .9f);
+            material.shader = Shader.Find("SplatXR/SplatShader");
+            yield return null;
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            library.ClearScene();
+            Assert.IsFalse(library.HasDirectionalColors);
+            Assert.IsFalse(library.UsingDirectionalColors);
+            Assert.IsNull(library.DirectionalColorWarning);
+        }
+
         [UnityTest]
         public IEnumerator ReplacingAndRejectingPackagesKeepsThePreviousSceneUntilReady()
         {

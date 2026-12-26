@@ -127,6 +127,19 @@ The scan blends into a cleared UNorm texture using camera depth. The last pass r
 
 Effect shaders, portal pairs, edited color grading and unsupported camera targets retain the ordinary draw. Switching paths can change the appearance. The optional pass has no knowledge of directional color beyond the values already stored in the scan. Verify per-eye rendering, performance and comfort on device before enabling it in a release.
 
+## Quest directional colors (experimental)
+
+Use view-dependent color for a scene that has spherical harmonic (SH) coefficients. This feature is opt-in. The base scene, visibility decisions, splat geometry, per-eye projections and the shared sort order are unchanged.
+
+1. In **SplatXR > Prepare Quest Scenes**, select a raw binary little-endian Gaussian PLY. Enable **Directional Colors**. The importer accepts contiguous channel-major `f_rest_0` through `f_rest_8`, `f_rest_23` or `f_rest_44` for SH degrees 1, 2 or 3. It reads the property names even if the columns were reordered. See the [PLY layout](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/ply/). Lower degrees are zero-padded. Packed inputs, CSV, binary snapshots and DC-only PLY files keep their static colors. A file already reduced to RGB cannot recover its lost coefficients.
+2. Keep the matching `.sxrh` file next to the `.sxrq` file, with the same name stem. The existing `.sxrv` file remains optional. Finish transferring all files before loading. The scene ID, original count, basis, table bounds, data and checksum are checked on load. The live detail and proxy color calibration tools carry the companion into the output directory after verifying that original records and their order remain unchanged.
+3. On **Quest Scene Library**, enable **Use Directional Colors** before loading. To start with static colors and switch later, enable **Preload Directional Colors** before loading. Flip `useDirectionalColors` while the scene is active to compare. If the file was not loaded, reload the scene. Check `HasDirectionalColors`, `UsingDirectionalColors` and `DirectionalColorWarning` to distinguish a resident table from a draw that actually uses it.
+4. Use the packed base shader and a single main camera. Each original uses a direction from the current eye, transformed back to source coordinates. LoD proxies retain their fitted colors. Effect shaders and buffered portal pairs retain static colors. An absent, invalid or unsupported companion falls back to the base scene. The optional scan color pass controls blending independently.
+
+The companion has 160 bytes of header and checksum, 16 bytes per pair of originals rounded up, and 48 bytes per palette entry (up to 65,536). The GPU table excludes the header and checksum. Loading temporarily keeps both CPU and GPU data. It requires a free vertex buffer binding. Blocks store signed half-precision base RGB and a 16-bit palette index in spatial order. Each channel stores 15 quantized coefficients with a shared exponent. Above the palette limit the editor groups similar entries, which introduces additional error. Compare color and stability at near and far viewpoints in both eyes.
+
+Validation uses Unity Edit Mode, Play Mode on desktop Vulkan and D3D11, Android Vulkan compilation and fixed-view captures. No additional runtime package is required. Measure GPU time, frame delivery and memory in your application on the headset before enabling this in production.
+
 ## License
 
 The SplatXR Toolkit is released under the [MIT License](LICENSE.md).

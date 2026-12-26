@@ -8,47 +8,74 @@ namespace SplatXR
     {
         internal static string Bake(string inputPath, string destinationPath, Quaternion rotation,
             float scale, Vector3 translation, Action<string> warning, Action<string, float> progress,
-            bool balanceCellSize = false)
+            bool balanceCellSize = false, bool directionalColors = false)
         {
             if (!string.Equals(Path.GetExtension(destinationPath), ".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Expected a .sxrq destination.", nameof(destinationPath));
             string destination = Path.GetFullPath(destinationPath);
             if (File.Exists(destination)) throw new IOException("Destination exists. Select a new file name.");
             progress?.Invoke("Checking source", 0f);
-            var splats = Decode(inputPath, rotation, scale, translation, warning, progress);
+            string colorPath = Path.ChangeExtension(destination, ".sxrh");
+            var colors = directionalColors ? new QuestHarmonicBaker() : null;
+            var splats = Decode(inputPath, rotation, scale, translation, warning, progress, colors);
+            bool writeColor = colors != null && colors.HasData;
+            if (writeColor && (File.Exists(colorPath) || Directory.Exists(colorPath)))
+                throw new IOException("Directional color destination exists. Select a new file name.");
             progress?.Invoke("Building spatial levels", .35f);
             var tree = QuestLodBuilder.Build(splats);
             progress?.Invoke("Measuring local detail", .60f);
             var detail = QuestLodDetail.Bake(splats, tree, balanceCellSize);
             string temp = Path.Combine(Path.GetDirectoryName(destination), Guid.NewGuid().ToString("N") + ".part");
-            bool created = false;
-            long length;
+            string colorTemp = temp + ".sxrh.part";
+            bool created = false, staged = false, published = false;
+            long length, colorBytes = 0;
+            string id;
             try
             {
                 using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     created = true;
-                    QuestScenePackage.Write(stream, splats, tree, detail, progress);
+                    id = QuestScenePackage.Write(stream, splats, tree, detail, progress);
                     length = stream.Position;
                 }
+                if (writeColor)
+                {
+                    progress?.Invoke("Preparing directional colors", .96f);
+                    using var file = new FileStream(colorTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    staged = true;
+                    colors.Write(file, id, tree.OriginalIds, splats, rotation.normalized);
+                    colorBytes = file.Position;
+                }
                 progress?.Invoke("Finishing scene", 1f);
+                // Reveal the parent last. A watcher can open the pair immediately.
+                if (writeColor)
+                {
+                    File.Move(colorTemp, colorPath);
+                    staged = false;
+                    published = true;
+                }
                 File.Move(temp, destination);
                 created = false;
+                published = false;
             }
             finally
             {
+                if (published) File.Delete(colorPath);
+                if (staged) File.Delete(colorTemp);
                 if (created) File.Delete(temp);
             }
             int records = QuestScenePackage.RecordCount(splats.Length);
             return $"{splats.Length:N0} originals, {records - splats.Length:N0} LoD proxies, " +
-                $"{length / 1048576.0:F1} MiB file, {records / 32768.0:F1} MiB GPU attributes.";
+                $"{length / 1048576.0:F1} MiB file, {records / 32768.0:F1} MiB GPU attributes." +
+                (writeColor ? $" Directional colors in {Path.GetFileName(colorPath)}, {colorBytes / 1048576.0:F1} MiB." : "");
         }
 
         // Every source uses one transform and one conversion to the renderer's X-reflected
         // space. Preserve IDs and weak contributions. Animated or transparent splats can
         // become important in another pose, so there is no implicit opacity pruning.
         internal static QuestSplatData[] Decode(string path, Quaternion rotation, float scale, Vector3 translation,
-            Action<string> warning = null, Action<string, float> progress = null)
+            Action<string> warning = null, Action<string, float> progress = null,
+            QuestHarmonicBaker colors = null)
         {
             float norm = Quaternion.Dot(rotation, rotation);
             if (!(scale > 0f && float.IsFinite(scale * scale) && norm > 0f && float.IsFinite(norm) &&
@@ -116,7 +143,8 @@ namespace SplatXR
                     {
                         QuestPackedPly.Read(input, Begin, Ellipsoid, warning);
                     }
-                    else QuestSourcePly.Read(input, Begin, Ellipsoid, warning);
+                    else QuestSourcePly.Read(input, Begin, Ellipsoid, warning,
+                        colors == null ? null : colors.Add);
                     break;
                 case ".splat":
                     QuestRawSplat.Read(input, Begin, Ellipsoid);

@@ -400,11 +400,115 @@ namespace SplatXR.Tests
             }
         }
 
+        private string MakeDirectionalFile(string parent, int n)
+        {
+            string path = Path.ChangeExtension(package, ".sxrh");
+            var data = new QuestSplatHarmonics.Block[(n + 1) / 2 + 3];
+            for (int i = 0; i < n; ++i)
+            {
+                if ((i & 1) == 0) data[i / 2].X = (uint)(i + 1);
+                else data[i / 2].Z = (uint)(i + 1);
+            }
+            for (int i = data.Length - 3; i < data.Length; ++i)
+                data[i].W = 121u << 24 | (uint)i;
+            using var file = File.Create(path);
+            QuestSplatHarmonics.Write(file, parent, n, 1, new float[] { -1,0,0, 0,1,0, 0,0,1 }, data);
+            return path;
+        }
+
+        [TestCase(true, true)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void DirectionalExportRebindsOnlyTheParentAndChecksum(bool live, bool views)
+        {
+            if (live) OccludedPair(views);
+            else QuestDetailViewBaker.Export(package, new[] { Inputs(), Inputs(.04f, 2) }, false,
+                lowerBudgets: new[] { 400 }, keepCompleteGroups: true);
+            int n = live ? 512 : N;
+            string source = MakeDirectionalFile(id, n);
+            string dest = Path.Combine(folder, "new");
+            try
+            {
+                var old = File.ReadAllBytes(source);
+                var cfg = views ? null : new[] { ProbeSettings() };
+                var fit = live ? QuestProxyColorBaker.ExportLive(package, dest, cfg, false) :
+                    QuestProxyColorBaker.Export(package, dest, 400, true);
+                string target = Path.ChangeExtension(fit.File, ".sxrh");
+                Assert.IsTrue(File.Exists(target));
+                var copy = File.ReadAllBytes(target);
+                Assert.AreEqual(old.Length, copy.Length);
+                Assert.IsTrue(old.AsSpan(0, 16).SequenceEqual(copy.AsSpan(0, 16)));
+                Assert.IsTrue(old.AsSpan(80, old.Length - 112).SequenceEqual(copy.AsSpan(80, copy.Length - 112)));
+                CollectionAssert.AreEqual(old, File.ReadAllBytes(source));
+                using var post = File.OpenRead(fit.File);
+                string next = QuestScenePackage.Read(post).ContentId;
+                Assert.AreNotEqual(next, id);
+                using var colors = File.OpenRead(target);
+                Assert.AreEqual(next, QuestSplatHarmonics.Read(colors, next, n).ContentId);
+                Assert.AreEqual(views, File.Exists(Path.ChangeExtension(fit.File, ".sxrv")));
+            }
+            finally
+            {
+                File.Delete(source);
+                RemoveColorCopy(dest);
+            }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void DirectionalExportRejectsBrokenOrMismatchedInput(bool corrupt)
+        {
+            OccludedPair(true);
+            string source = MakeDirectionalFile(corrupt ? id : new string('a', 64), 512);
+            string dest = Path.Combine(folder, "new");
+            try
+            {
+                var data = File.ReadAllBytes(source);
+                if (corrupt)
+                {
+                    data[data.Length - 1] ^= 16;
+                    File.WriteAllBytes(source, data);
+                }
+                Assert.Throws<InvalidDataException>(() =>
+                    QuestProxyColorBaker.ExportLive(package, dest, null, false));
+                Assert.IsEmpty(Directory.GetDirectories(folder));
+                CollectionAssert.AreEqual(data, File.ReadAllBytes(source));
+            }
+            finally
+            {
+                File.Delete(source);
+                RemoveColorCopy(dest);
+            }
+        }
+
+        [Test]
+        public void DirectionalExportCleansAllStagedFilesOnCancel()
+        {
+            OccludedPair(true);
+            string source = MakeDirectionalFile(id, 512);
+            string dest = Path.Combine(folder, "new");
+            try
+            {
+                using var cancel = new CancellationTokenSource();
+                Assert.Throws<OperationCanceledException>(() =>
+                    QuestProxyColorBaker.ExportLive(package, dest, null, false,
+                        (_, f) => { if (f >= 1f) cancel.Cancel(); }, cancel.Token));
+                Assert.IsEmpty(Directory.GetDirectories(folder));
+                Assert.IsTrue(File.Exists(source));
+            }
+            finally
+            {
+                File.Delete(source);
+                RemoveColorCopy(dest);
+            }
+        }
+
         private void RemoveColorCopy(string path)
         {
             if (!Directory.Exists(path)) return;
             File.Delete(Path.Combine(path, "scene.sxrq"));
             File.Delete(Path.Combine(path, "scene.sxrv"));
+            File.Delete(Path.Combine(path, "scene.sxrh"));
             Directory.Delete(path);
         }
 

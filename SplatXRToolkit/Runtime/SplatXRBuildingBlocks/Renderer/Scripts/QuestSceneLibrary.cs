@@ -28,6 +28,14 @@ namespace SplatXR
         public bool UsingPreparedDetailView => Current?.UsingDetailView ?? false;
         public bool UsingTemporaryCoverage => Current?.TemporaryCoverage ?? false;
         public string DetailViewWarning { get; private set; }
+
+        [Tooltip("Use an optional .sxrh companion with directional colors on the packed base shader. Reload if it was not preloaded.")]
+        public bool useDirectionalColors;
+        [Tooltip("Load the optional directional color table even when starting with static colors.")]
+        public bool preloadDirectionalColors;
+        public bool HasDirectionalColors => Current?.HasDirectionalColors == true;
+        public bool UsingDirectionalColors => Current?.UsingDirectionalColors == true;
+        public string DirectionalColorWarning { get; private set; }
         [Min(.05f), Tooltip("Soft main-thread upload budget per frame. GPU allocation and one 16K record chunk can take longer.")]
         public float uploadBudgetMs = 1f;
         [Tooltip("Called with the new file name once its first selection is ready. Use to switch matching scene content.")]
@@ -51,6 +59,8 @@ namespace SplatXR
         {
             public QuestScenePackage Scene;
             public QuestDetailViews Views;
+            public QuestSplatHarmonics Colors;
+            public string ColorWarning;
             public string Warning;
         }
 
@@ -61,7 +71,7 @@ namespace SplatXR
         private QuestSplatRenderer candidate;
         private Vector3[] nextCenters;
         private int[] nextIds, sourceIds;
-        private string nextContentId, nextWarning;
+        private string nextContentId, nextWarning, nextColorWarning;
 
         internal bool HasContent => IsLoading || Current != null;
         internal QuestSplatRenderer Current { get; private set; }
@@ -193,7 +203,7 @@ namespace SplatXR
             data = null;
             nextIds = null;
             nextCenters = null;
-            nextContentId = nextWarning = null;
+            nextContentId = nextWarning = nextColorWarning = null;
         }
 
         public void ClearScene()
@@ -211,10 +221,11 @@ namespace SplatXR
             CurrentFile = null;
             CurrentContentId = null;
             DetailViewWarning = null;
+            DirectionalColorWarning = null;
         }
 
         private static Loaded Read(string folder, string name, int limit, bool loadViews,
-            int transitionBudget, CancellationToken token)
+            int transitionBudget, bool loadColors, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             CheckFolder(folder);
@@ -223,6 +234,27 @@ namespace SplatXR
                 throw new IOException("Select a regular .sxrq file.");
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             var loaded = new Loaded { Scene = QuestScenePackage.Read(stream, token, limit) };
+            if (loadColors)
+            {
+                string colors = Path.ChangeExtension(path, ".sxrh");
+                try
+                {
+                    if (File.Exists(colors))
+                    {
+                        if ((File.GetAttributes(colors) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                            throw new IOException("Directional colors require a regular .sxrh file.");
+                        using var colorStream = new FileStream(colors, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        loaded.Colors = QuestSplatHarmonics.Read(colorStream, loaded.Scene.ContentId,
+                            loaded.Scene.OriginalCount, token);
+                    }
+                }
+                catch (Exception error) when (error is IOException || error is InvalidDataException ||
+                    error is UnauthorizedAccessException || error is NotSupportedException)
+                {
+                    loaded.ColorWarning = error.Message;
+                }
+                token.ThrowIfCancellationRequested();
+            }
             if (!loadViews) return loaded;
 
             string companion = Path.ChangeExtension(path, ".sxrv");
@@ -280,7 +312,8 @@ namespace SplatXR
             var token = cancellation.Token;
             bool loadViews = usePreparedDetailViews || preloadDetailViews;
             int transitionBudget = preSortDetailTransitions ? owner.questSplatBudget : 0;
-            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, token), token);
+            bool loadColors = useDirectionalColors || preloadDirectionalColors;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, token), token);
         }
 
         private void Fail(string message)
@@ -304,17 +337,20 @@ namespace SplatXR
                     if (candidate == null)
                     {
                         candidate = new QuestSplatRenderer(source, data.Scene.OriginalCount, true, null,
-                            maxPageBytes: 128L * 1024 * 1024, prepared: data.Scene, detailViews: data.Views);
+                            maxPageBytes: 128L * 1024 * 1024, prepared: data.Scene, detailViews: data.Views,
+                            harmonics: data.Colors);
                         nextCenters = data.Scene.Centers;
                         nextIds = data.Scene.SourceIds;
                         nextContentId = data.Scene.ContentId;
                         nextWarning = data.Warning;
+                        nextColorWarning = data.ColorWarning;
                         data = null;
                     }
                     if (candidate.PreparePackage(Mathf.Max(.05f, uploadBudgetMs)))
                     {
                         if (candidate.SplatShader != shader) candidate.SplatShader = shader;
                         candidate.AllowDetailViews = usePreparedDetailViews;
+                        candidate.AllowDirectionalColors = useDirectionalColors;
                         candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                     }
@@ -333,6 +369,8 @@ namespace SplatXR
                     CurrentFile = PendingFile;
                     CurrentContentId = nextContentId;
                     DetailViewWarning = nextWarning;
+                    DirectionalColorWarning = nextColorWarning ?? Current.DirectionalColorWarning;
+                    nextColorWarning = null;
                     nextWarning = null;
                     nextContentId = null;
                     PendingFile = null;
@@ -346,6 +384,7 @@ namespace SplatXR
             {
                 if (Current.SplatShader != shader) Current.SplatShader = shader;
                 Current.AllowDetailViews = usePreparedDetailViews;
+                Current.AllowDirectionalColors = useDirectionalColors;
                 Current.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                 owner.DrawQuest(Current, camera, source, left, right);
             }

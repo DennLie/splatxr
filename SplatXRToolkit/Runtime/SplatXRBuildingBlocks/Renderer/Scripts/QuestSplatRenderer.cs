@@ -115,6 +115,11 @@ namespace SplatXR
         private bool requireLive;
         private float transitionRadius;
         private bool baseShader;
+        private readonly QuestHarmonicBuffer harmonicBuffer;
+        internal bool AllowDirectionalColors { get; set; }
+        internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
+        internal bool UsingDirectionalColors { get; private set; }
+        internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
         private Shader detailEffect;
         internal bool AllowDetailViews { get; set; }
@@ -211,10 +216,14 @@ namespace SplatXR
         }
 
         public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree,
-            long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null, QuestDetailViews detailViews = null)
+            long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null, QuestDetailViews detailViews = null,
+            QuestSplatHarmonics harmonics = null)
         {
             if (prepared != null && (!packed || tree != null || originalCount != prepared.OriginalCount))
                 throw new ArgumentException("Prepared scenes require their own packed LoD records.", nameof(prepared));
+            if (harmonics != null && (prepared == null || originalCount != harmonics.Count ||
+                prepared.ContentId != harmonics.ContentId))
+                throw new ArgumentException("Directional colors require their matching scene.", nameof(harmonics));
             if (detailViews != null)
             {
                 if (prepared == null || prepared.ContentId != detailViews.ContentId ||
@@ -231,6 +240,7 @@ namespace SplatXR
             int capacity = RecordsPerPage(count, stride, Math.Min(maxPageBytes, SystemInfo.maxGraphicsBufferSize),
                 SystemInfo.maxComputeBufferInputsVertex);
             pages = new GraphicsBuffer[1 + (count - 1) / capacity];
+            if (harmonics != null) harmonicBuffer = new QuestHarmonicBuffer(harmonics, pages.Length > 1);
             preparing = prepared;
             if (prepared == null) upload = new Upload(originalCount, packed, tree, count);
             try
@@ -306,6 +316,8 @@ namespace SplatXR
                     if (uploaded < records.Length && (Time.realtimeSinceStartupAsDouble - started) * 1000 >= budgetMs)
                         return false;
                 }
+                if (harmonicBuffer != null && !harmonicBuffer.Advance(properties, started, budgetMs))
+                    return false;
                 selection = preparing.Selection;
                 preparing = null;
                 return true;
@@ -984,6 +996,7 @@ namespace SplatXR
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
                 (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
+            UsingDirectionalColors = false;
             if (!submit || SubmittedCount == 0)
             {
                 scanPass?.Detach();
@@ -1034,6 +1047,13 @@ namespace SplatXR
                 else material.DisableKeyword("SPLATXR_TRIM");
                 if (baseShader)
                 {
+                    if (!pair && AllowDirectionalColors && harmonicBuffer != null &&
+                        harmonicBuffer.SetBasis(properties, transform.worldToLocalMatrix, source.GetFloat(ScaleId)))
+                    {
+                        material.EnableKeyword(QuestHarmonicBuffer.Keyword);
+                        UsingDirectionalColors = true;
+                    }
+                    else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
                     // Only the filter changes. Keep selection and pixel budgets in target pixels.
                     if (Packed)
                     {
@@ -1220,6 +1240,7 @@ namespace SplatXR
         {
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
+            harmonicBuffer?.Dispose();
             scanPass?.Dispose();
             boundsJob?.Discard();
             boundsJob = null;

@@ -307,7 +307,7 @@ namespace SplatXR
 
         // A bounded scratch buffer keeps both the digest and the stream independent
         // of the file size. Never materialize the complete file as a second byte[].
-        private sealed class Transfer : IDisposable
+        internal sealed class Transfer : IDisposable
         {
             private readonly Stream stream;
             private readonly bool writing;

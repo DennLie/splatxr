@@ -71,6 +71,18 @@ namespace SplatXR
             return captures.ConvertAll(Camera).ToArray();
         }
 
+        static QuestSplatHarmonics ReadOptionalColors(string file, QuestScenePackage scene, CancellationToken token)
+        {
+            string path = Path.ChangeExtension(file, ".sxrh");
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return null; }
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new IOException("Directional colors require a regular .sxrh file.");
+            using var input = File.OpenRead(path);
+            return QuestSplatHarmonics.Read(input, scene.ContentId, scene.OriginalCount, token);
+        }
+
         static FileStream OpenViews(string file, bool optional)
         {
             try { return File.OpenRead(Path.ChangeExtension(file, ".sxrv")); }
@@ -146,12 +158,14 @@ namespace SplatXR
                     throw new InvalidOperationException("No proxy color improvements for the selected views.");
             }
 
-            // Publish only after the package and any linked views have both verified.
+            // Publish only after the package and any linked companions have verified.
+            var rays = ReadOptionalColors(source, scene, token);
             string temp = Path.Combine(parent, ".splatxr-" + Guid.NewGuid().ToString("N"));
             string name = Path.GetFileName(source);
             string package = Path.Combine(temp, name);
             string views = Path.ChangeExtension(package, ".sxrv");
-            bool ownPackage = false, ownViews = false, published = false;
+            string harmonics = Path.ChangeExtension(package, ".sxrh");
+            bool ownPackage = false, ownViews = false, ownRays = false, published = false;
             Directory.CreateDirectory(temp);
             try
             {
@@ -170,7 +184,12 @@ namespace SplatXR
                     stream.Flush();
                     stream.Position = 0;
                     Report("Verifying scene", .93f);
-                    if (QuestScenePackage.Read(stream, token).ContentId != id)
+                    var verified = QuestScenePackage.Read(stream, token);
+                    if (rays != null && (!scene.SourceIds.AsSpan().SequenceEqual(verified.SourceIds) ||
+                        !MemoryMarshal.AsBytes(scene.Records.AsSpan(0, n)).SequenceEqual(
+                            MemoryMarshal.AsBytes(verified.Records.AsSpan(0, n)))))
+                        throw new InvalidDataException("Original records or spatial order changed during calibration.");
+                    if (verified.ContentId != id)
                         throw new InvalidDataException("Calibrated scene did not verify.");
                 }
                 if (detail != null)
@@ -195,6 +214,20 @@ namespace SplatXR
                         }
                     }
                 }
+                if (rays != null)
+                {
+                    Report("Verifying directional colors", .98f);
+                    using var stream = new FileStream(harmonics, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                    ownRays = true;
+                    QuestSplatHarmonics.Write(stream, id, n, (rays.Blocks.Length - rays.PaletteStart) / 3,
+                        rays.Basis, rays.Blocks, token);
+                    stream.Flush();
+                    stream.Position = 0;
+                    var check = QuestSplatHarmonics.Read(stream, id, n, token);
+                    if (!MemoryMarshal.AsBytes(rays.Blocks.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(check.Blocks.AsSpan())) ||
+                        !MemoryMarshal.AsBytes(rays.Basis.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(check.Basis.AsSpan())))
+                        throw new InvalidDataException("Directional colors changed during calibration.");
+                }
                 Report("Publishing calibrated copy", 1f);
                 Directory.Move(temp, destination);
                 published = true;
@@ -204,6 +237,7 @@ namespace SplatXR
             {
                 if (!published)
                 {
+                    if (ownRays) File.Delete(harmonics);
                     if (ownViews) File.Delete(views);
                     if (ownPackage) File.Delete(package);
                     Directory.Delete(temp);

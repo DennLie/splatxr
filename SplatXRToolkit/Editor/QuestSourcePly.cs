@@ -13,7 +13,8 @@ namespace SplatXR
         private const float C0 = 0.28209479177387814f;
 
         internal static int Read(Stream stream, Action<int> begin,
-            Action<Vector3, Vector3, float, Vector3, Quaternion> add, Action<string> warning = null)
+            Action<Vector3, Vector3, float, Vector3, Quaternion> add, Action<string> warning = null,
+            Action<int, float[]> harmonics = null)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             if (begin == null) throw new ArgumentNullException(nameof(begin));
@@ -44,10 +45,27 @@ namespace SplatXR
             long required = (long)count * stride, available = stream.Length - stream.Position;
             if (available < required)
                 throw new InvalidDataException($"Truncated PLY vertex data. Expected {required} bytes, found {available}.");
+            Field[] rest = null;
+            float[] coefficients = null;
+            if (harmonics != null && extraSH)
+            {
+                int n = 0;
+                foreach (string key in fields.Keys)
+                    if (key.StartsWith("f_rest_", StringComparison.Ordinal)) ++n;
+                if (n != 0)
+                {
+                    if (n != 9 && n != 24 && n != 45)
+                        throw new InvalidDataException("Expected 9, 24 or 45 f_rest_* fields for directional colors.");
+                    rest = new Field[n];
+                    for (int j = 0; j < n; ++j) rest[j] = Require("f_rest_" + j.ToString(CultureInfo.InvariantCulture));
+                    coefficients = new float[45];
+                    extraSH = false;
+                }
+            }
             begin(count);
 
-            // Read only complete rows. Padding, normals and f_rest_* occupy bytes
-            // in the stride but need no conversions or per-vertex allocations.
+            // Reuse a single row of R, G and B coefficients, padded with zeroes
+            // up to degree three. The default path does not read any f_rest_*.
             int batch = Math.Min(count, Math.Max(1, 65536 / stride));
             byte[] data = new byte[batch * stride];
             int clamped = 0, index = 0;
@@ -85,6 +103,14 @@ namespace SplatXR
                     var rotation = new Quaternion((float)(i / length), (float)(j / length),
                         (float)(k / length), (float)(w / length));
                     add(center, rgb, (float)a, scale, rotation);
+                    if (rest != null)
+                    {
+                        int width = rest.Length / 3;
+                        for (int c = 0; c < 3; ++c)
+                        for (int j0 = 0; j0 < width; ++j0)
+                            coefficients[15 * c + j0] = rest[width * c + j0].Get(data, p, index);
+                        harmonics(count, coefficients);
+                    }
                 }
             }
             if (warning != null && (clamped > 0 || extraSH))
