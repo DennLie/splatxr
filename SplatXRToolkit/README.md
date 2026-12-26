@@ -115,6 +115,18 @@ Use **SplatXR > Calibrate Quest Live Detail (Experimental)** to spend more of a 
 
 The editor samples at most 360,000 rays per view and estimates each cell's opacity before and after occlusion. It reduces refinement priority only when the cell has little visible contribution in every sampled view. Cells with no observations and incomplete cells retain their priorities. Priorities stay at or above 0.5. This is a fixed estimate for the sampled region. A surface revealed by movement or animation may initially get fewer details. The option does not change the live splat limit or guarantee a frame rate.
 
+## Quest scan colors (experimental)
+
+Use **Quest Scan Composite** for a single scan whose colors were authored for display-space blending. The default field is empty. The scan keeps its 3D geometry, live sorting, level selection and opacity. This setting adds a temporary 8-bit RGBA image per eye and a fullscreen pass. At 1,704 square pixels per eye, the two color images need about 22.2 MiB together, before alignment or driver allocations.
+
+1. Enable the Quest renderer and packed records. Use the built-in forward renderer and linear project color space. Set the camera to a full, perspective viewport without MSAA or dynamic resolution. Use a single-pass stereo texture array with both eyes, or a mono render texture with depth.
+2. Drag `Runtime/SplatXRBuildingBlocks/Renderer/Shaders/QuestScanComposite.shader` into **Quest Scan Composite**. Keep the base splat shader, default color controls, disabled ASC CDL and zero backdrop distance. Assigning the shader also references it for player builds.
+3. Compare a close object, an opaque occluder, shadows in the scan, and the same view in motion. Profile the complete application at the intended eye resolution on the target headset. Clear the shader field to restore the usual path.
+
+The scan blends into a cleared UNorm texture using camera depth. The last pass recovers straight RGB, decodes sRGB, restores premultiplication and blends over the camera just before forward transparency. Very dark colors, thin edges and HDR highlights may lose precision. Transparent objects drawn later appear in front of this layer. Use a single scan on that camera when exact interleaving with other transparent geometry is unnecessary.
+
+Effect shaders, portal pairs, edited color grading and unsupported camera targets retain the ordinary draw. Switching paths can change the appearance. The optional pass has no knowledge of directional color beyond the values already stored in the scan. Verify per-eye rendering, performance and comfort on device before enabling it in a release.
+
 ## License
 
 The SplatXR Toolkit is released under the [MIT License](LICENSE.md).

@@ -115,6 +115,7 @@ namespace SplatXR
         private bool requireLive;
         private float transitionRadius;
         private bool baseShader;
+        private QuestScanPass scanPass;
         private Shader detailEffect;
         internal bool AllowDetailViews { get; set; }
         internal bool ReuseNearbyDetailOrder { get; set; }
@@ -666,9 +667,10 @@ namespace SplatXR
             float peripheralPriority = 1f, bool denseProxies = false, bool preciseDistance = false,
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
-            bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false)
+            bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
+            Shader scanComposite = null)
         {
-            if (!Ready) return;
+            if (!Ready) { scanPass?.Detach(); return; }
             bool pair = portalLeft != null && portalRight != null;
             Matrix4x4 model = transform.localToWorldMatrix;
             var motion = Motion.Capture(shaderEffect, source);
@@ -982,7 +984,11 @@ namespace SplatXR
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
                 (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
-            if (!submit || SubmittedCount == 0) return;
+            if (!submit || SubmittedCount == 0)
+            {
+                scanPass?.Detach();
+                return;
+            }
             lastSubmittedFrame = Time.frameCount;
             using (DrawMarker.Auto())
             {
@@ -1049,6 +1055,13 @@ namespace SplatXR
                     lightProbeUsage = LightProbeUsage.Off
                 };
                 int instances = 1 + (SubmittedCount - 1) / batchSize;
+                if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
+                {
+                    scanPass ??= new QuestScanPass();
+                    if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties, instances))
+                        return;
+                }
+                scanPass?.Detach();
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
                 if (pair)
                 {
@@ -1207,6 +1220,7 @@ namespace SplatXR
         {
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
+            scanPass?.Dispose();
             boundsJob?.Discard();
             boundsJob = null;
             foreach (var page in pages) page?.Dispose();

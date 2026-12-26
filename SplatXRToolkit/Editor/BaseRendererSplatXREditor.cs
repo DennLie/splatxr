@@ -117,7 +117,7 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questCorrectSplatShape", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
+            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalLeft", "questPortalRight"
         }).ToArray();
@@ -216,6 +216,7 @@ namespace SplatXR
                 {
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questFilterReferenceHeight"));
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questCorrectSplatShape"));
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("questScanComposite"));
                 }
             }
             DrawQuestLodSettings(library);

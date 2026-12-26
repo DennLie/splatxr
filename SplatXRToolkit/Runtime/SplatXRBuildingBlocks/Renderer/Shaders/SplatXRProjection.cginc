@@ -148,6 +148,7 @@ uint _SplatOrderCount;
 uint _SplatBatchSize;
 #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
 float _SplatCorrectShape;
+float _SplatEncodedScan;
 #endif
 #endif
 
@@ -161,6 +162,11 @@ float3 gradeColor(float3 color, float3 effectData)
     {
         color = applyASC_CDL(color, _ASC_CDL_Slope.rgb, _ASC_CDL_Offset.rgb, _ASC_CDL_Power.rgb);
     }
+    #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+    // Only the isolated scan target uses display-referred colors. Authored
+    // material adjustments and effect shaders keep the linear path.
+    if (_SplatEncodedScan > 0.5) return color;
+    #endif
     color = GammaToLinearSpace(color);
 
     color *= _ColorTint.rgb;

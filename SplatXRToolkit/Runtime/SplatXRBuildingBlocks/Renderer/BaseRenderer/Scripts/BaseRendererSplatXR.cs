@@ -53,6 +53,8 @@ namespace SplatXR
         public int questFilterReferenceHeight;
         [Tooltip("Keep small, round splats circular on the packed base path and compensate their opacity. This takes precedence over Filter Thin Splats for the main view. Effects and portal pairs keep their existing projections.")]
         public bool questCorrectSplatShape;
+        [Tooltip("Experimental. Assign QuestScanComposite to blend a single static scan in display colors. Requires a linear built-in forward camera with a single-sample stereo array or render texture. Effects, portal pairs and color adjustments use the ordinary path.")]
+        public Shader questScanComposite;
         [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
         public float questBackdropStart;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
@@ -453,7 +455,7 @@ namespace SplatXR
                     questPrioritizeLocalDetail, submit,
                     questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                     questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
-                    questCorrectSplatShape);
+                    questCorrectSplatShape, questScanComposite);
         }
 
         private void Update()
