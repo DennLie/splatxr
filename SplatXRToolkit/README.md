@@ -104,6 +104,17 @@ Use **SplatXR > Refine Quest Proxy Colors (Experimental)** when coarse splats in
 
 Each fit samples both eyes at the saved pose and two nearby poses when motion is allowed. It estimates contributions using the base material and adjusts each supported proxy color channel in the normal range by up to 0.20 before half-precision rounding. Signed and high dynamic range channels outside that range are preserved. Original splats, opacity, shape, camera records, list membership and source IDs stay intact. All views share the new proxy colors. A better match near a prepared pose can make a different view less accurate. The fit cannot recover missing geometry or prevent abrupt list switches.
 
+## Quest live detail calibration (experimental)
+
+Use **SplatXR > Calibrate Quest Live Detail (Experimental)** to spend more of a live selection on visible surfaces in a static scan. This optional editor step adjusts the existing three refinement priorities of each complete 256-splat cell. All packed originals, proxies, source IDs, shapes, colors, radii, raster weights and prepared selections stay intact. The player reads the same package format and performs no additional visibility pass.
+
+1. Choose an `.sxrq` scene. Enter a representative head position and rotation in local splat coordinates after import. Zero faces +Z. Match the vertical field of view, per-eye resolution, eye separation and clipping distances to the target. Alternatively enable **Use .sxrv viewpoints** to take the distinct cameras from the matching sidecar. Multiple budgets for the same pose count once.
+2. Both eyes and two wider side views contribute. **Sample a step ahead** also checks two positions about 1.15 m forward and 0.25 m to either side at 64 mm eye separation. Distances scale with the configured eye separation. Choose views on both sides of important surfaces when people can walk around them.
+3. Enter a new folder name under an existing directory and select **Create calibrated copy**. Allow memory for the scene, a verification copy and temporary visibility data. A matching `.sxrv`, if present, is rebound to the new package. Keep it with that copy. Leave **Use Prepared Detail Views** off to test the live selection.
+4. Inspect both eyes while walking and turning at the intended budgets. Check side paths, rear views, effects and portals. To revert or recalibrate, start from the original package. Reapplying calibration to a copy can compound the priority changes.
+
+The editor samples at most 360,000 rays per view and estimates each cell's opacity before and after occlusion. It reduces refinement priority only when the cell has little visible contribution in every sampled view. Cells with no observations and incomplete cells retain their priorities. Priorities stay at or above 0.5. This is a fixed estimate for the sampled region. A surface revealed by movement or animation may initially get fewer details. The option does not change the live splat limit or guarantee a frame rate.
+
 ## License
 
 The SplatXR Toolkit is released under the [MIT License](LICENSE.md).

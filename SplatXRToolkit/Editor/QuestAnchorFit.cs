@@ -473,15 +473,17 @@ namespace SplatXR
             Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
             CancellationToken token, Span<Candidate> pool = default, bool[] chosen = null, CoveragePixel[] coverage = null,
             ChildPixel[] child = null, bool score = false, bool protectChild = false,
-            Span<CoveragePixel> local = default, VisibilityProbe visibility = null, ColorProbe colorFit = null)
+            Span<CoveragePixel> local = default, VisibilityProbe visibility = null, ColorProbe colorFit = null,
+            int cellGrid = 0, int[] cellOwner = null)
         {
             bool inspect = coverage != null;
             // Use the full lattice for the main eyes on both passes. Shift a
             // half-resolution lattice for the additional positions, revisiting
             // exactly the same rays during weak-layer recovery.
             int probeIndex = visibility == null ? viewIndex : viewIndex % views;
-            int grid = colorFit?.Grid ?? (inspect || (visibility != null && probeIndex < 2) ? 1 : Step);
+            int grid = cellGrid > 0 ? cellGrid : colorFit?.Grid ?? (inspect || (visibility != null && probeIndex < 2) ? 1 : Step);
             int offset = colorFit?.Shift ?? (probeIndex + 1) % grid;
+            if (cellGrid > 0) offset %= Math.Min(cfg.Width, cfg.Height);
             float shift = offset + .5f;
             int width = (cfg.Width + grid - 1 - offset) / grid;
             int height = (cfg.Height + grid - 1 - offset) / grid;
@@ -649,6 +651,13 @@ namespace SplatXR
                             peak = MathF.Max(peak, value);
                             continue;
                         }
+                        if (cellOwner != null && cellOwner[p] != id / 256 + 1)
+                        {
+                            // Consecutive records in this pass belong to one cell.
+                            // Start its ray at full transmission, even behind another cell.
+                            cellOwner[p] = id / 256 + 1;
+                            trans[p] = 1f;
+                        }
                         float wgt = trans[p] * opacity;
                         trans[p] -= wgt;
                         if (visibility != null && !visibility.Keep[slot])
@@ -674,6 +683,17 @@ namespace SplatXR
                     if (score) pool[order[i]].Value += visible * scaleWeight + (2f / views) * peak;
                     continue;
                 }
+                if (cellGrid > 0)
+                {
+                    ref Sample cell = ref sums[id / 256];
+                    if (cellOwner != null) cell.Mass += visible;
+                    else
+                    {
+                        cell.Visible += visible;
+                        cell.Mass += mass;
+                    }
+                    continue;
+                }
                 ref Sample sample = ref sums[slot];
                 if (viewIndex < 2)
                 {
@@ -685,7 +705,7 @@ namespace SplatXR
                 sample.Peak = MathF.Max(sample.Peak, peak);
                 sample.Mass += mass * scaleWeight;
             }
-            if (inspect || child != null || colorFit != null) return 0;
+            if (inspect || child != null || colorFit != null || cellGrid > 0) return 0;
             double sum = 0;
             for (int i = 0; i < count; ++i) sum += 1 - trans[i];
             return sum / count;

@@ -140,16 +140,56 @@ namespace SplatXR
         }
 
 #if UNITY_EDITOR
+        // Only the three refinement priorities of each complete cell can change.
+        internal string CopyWithLiveDetail(Stream source, Stream destination, ReadOnlySpan<float> factors,
+            CancellationToken token, out int changed)
+        {
+            if (factors.Length != Groups(OriginalCount, CellSize))
+                throw new ArgumentException("Expected a priority multiplier per cell.", nameof(factors));
+            return CopyCalibrated(source, destination, default, factors, token, out changed);
+        }
+
+        static int ScalePriorities(Span<float> detail, ReadOnlySpan<float> factors, int originals)
+        {
+            int changed = 0;
+            for (int i = 0; i < factors.Length; ++i)
+            {
+                float scale = factors[i];
+                if (scale == 1f) continue;
+                if (!(scale > 0 && scale < 1) || i >= originals / CellSize)
+                    throw new InvalidDataException("Invalid visibility multiplier or shortened cell.");
+                int j = 3 * i;
+                float a = Math.Max(.5f, detail[j] * scale);
+                // Keep the existing monotonicity and contrast bounds even after rounding.
+                float ceiling = 5.000001f * a;
+                float b = Math.Min(ceiling, Math.Max(.5f, detail[j + 1] * scale));
+                float c = Math.Min(ceiling, Math.Max(.5f, detail[j + 2] * scale));
+                if (a == detail[j] && b == detail[j + 1] && c == detail[j + 2]) continue;
+                detail[j] = a;
+                detail[j + 1] = b;
+                detail[j + 2] = c;
+                ++changed;
+            }
+            return changed;
+        }
+
         // Colors never enter the spatial bounds, cell priorities, opacity or raster weights.
         // Stream the verified v1 source into a new package and replace only proxy RGB.
         internal string CopyWithProxyColors(Stream source, Stream destination, ReadOnlySpan<ushort> colors,
             CancellationToken token)
         {
+            if (colors.Length != 3 * (Records.Length - OriginalCount))
+                throw new ArgumentException("Expected one RGB value per proxy.", nameof(colors));
+            return CopyCalibrated(source, destination, colors, default, token, out _);
+        }
+
+        private string CopyCalibrated(Stream source, Stream destination, ReadOnlySpan<ushort> colors,
+            ReadOnlySpan<float> factors, CancellationToken token, out int changed)
+        {
             int n = OriginalCount, count = Records.Length - n;
             if (source == destination || !source.CanRead || !source.CanSeek || source.Length != ByteLength(n) ||
-                !destination.CanWrite || !destination.CanSeek || destination.Length != 0 ||
-                destination.Position != 0 || colors.Length != 3 * count)
-                throw new ArgumentException("Expected a matching scene, proxy palette and empty output.");
+                !destination.CanWrite || !destination.CanSeek || destination.Length != 0 || destination.Position != 0)
+                throw new ArgumentException("Expected a matching scene and empty output.");
             source.Position = 0;
             using var input = new Transfer(source, false, token);
             using var output = new Transfer(destination, true, token);
@@ -167,8 +207,21 @@ namespace SplatXR
             }
 
             int cells = Groups(n, CellSize);
-            Copy(HeaderSize + 4 * n + 12 * cells + 32 * n);
-            for (int first = 0; first < count;)
+            Copy(HeaderSize + 4 * n);
+            changed = 0;
+            if (factors.IsEmpty)
+                Copy(12 * cells);
+            else
+            {
+                var detail = new float[3 * cells];
+                var values = MemoryMarshal.AsBytes(detail.AsSpan());
+                input.Move(values);
+                changed = ScalePriorities(detail, factors, n);
+                output.Move(values);
+            }
+            if (colors.IsEmpty) Copy(32 * Records.Length);
+            else Copy(32 * n);
+            for (int first = 0; !colors.IsEmpty && first < count;)
             {
                 int take = Math.Min(count - first, buffer.Length / 32);
                 var bytes = buffer.AsSpan(0, 32 * take);

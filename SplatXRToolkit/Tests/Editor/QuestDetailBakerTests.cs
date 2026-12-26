@@ -77,6 +77,215 @@ namespace SplatXR.Tests
             };
 
         [Test]
+        public void LiveDetailProtectsExposedUnseenAndIncompleteCells()
+        {
+            const int count = 769;
+            var raw = ProbeRecords(count);
+            for (int i = 0; i < 256; ++i)
+            {
+                float x = (i % 16 - 7.5f) * .018f;
+                SetProbe(raw, i, x, 1, .04f, 1);
+                SetProbe(raw, i + 256, x, 2, .026f, 1);
+                SetProbe(raw, i + 512, x + 5, 2, .026f, 1);
+                float y = (i / 16 - 7.5f) * .018f;
+                for (int j = i; j < 768; j += 256)
+                    MemoryMarshal.Cast<byte, float>(raw.AsSpan(32 * j, 32))[1] = y;
+            }
+            SetProbe(raw, 768, 0, 3, .04f, 1);
+            var prior = (byte[])raw.Clone();
+            var front = ProbeSettings();
+            front.Guards = Array.Empty<QuestAnchorFit.View>();
+            float[] Probe(params QuestAnchorFit.Settings[] views) => QuestAnchorFit.DetailFactors(raw, count, views);
+            var factors = Probe(front);
+            Assert.AreEqual(4, factors.Length);
+            Assert.AreEqual(1f, factors[0]);
+            Assert.That(factors[1], Is.InRange(.05f, .3f));
+            Assert.AreEqual(1f, factors[2]);
+            Assert.AreEqual(1f, factors[3]);
+            CollectionAssert.AreEqual(factors, Probe(front));
+            var side = front.Snapshot();
+            var h = front.Head;
+            side.Head = new QuestAnchorFit.View(h.Right * .75f, h.Right, h.Up, h.Forward, 90);
+            Assert.AreEqual(1f, Probe(front, side)[1]);
+            CollectionAssert.AreEqual(Probe(front, side), Probe(side, front));
+            CollectionAssert.AreEqual(prior, raw);
+        }
+
+        [Test]
+        public void LiveDetailChecksCameraMemoryAndCancellation()
+        {
+            var raw = ProbeRecords(514);
+            var cfg = ProbeSettings();
+            var cameras = new[] { cfg };
+            Assert.Throws<ArgumentNullException>(() => QuestAnchorFit.DetailFactors(raw, 514, null));
+            Assert.Throws<ArgumentException>(() =>
+                QuestAnchorFit.DetailFactors(raw, 514, Array.Empty<QuestAnchorFit.Settings>()));
+            Assert.Throws<InvalidDataException>(() => QuestAnchorFit.DetailFactors(raw.AsSpan(1), 514, cameras));
+            using var cancel = new CancellationTokenSource();
+            Assert.Throws<OperationCanceledException>(() =>
+                QuestAnchorFit.DetailFactors(raw, 514, cameras, (_, f) => { if (f > 0) cancel.Cancel(); }, cancel.Token));
+            cfg.MaxScratchMiB = 1;
+            Assert.Throws<InvalidOperationException>(() => QuestAnchorFit.DetailFactors(raw, 514, cameras));
+            cfg.Height = 0;
+            Assert.Throws<ArgumentOutOfRangeException>(() => QuestAnchorFit.DetailFactors(raw, 514, cameras));
+        }
+
+        [Test]
+        public void LiveDetailCopyOnlyScalesThePrioritiesOfCompleteCells()
+        {
+            byte[] raw = File.ReadAllBytes(package);
+            using var input = new MemoryStream(raw);
+            var scene = QuestScenePackage.Read(input);
+            var factors = Enumerable.Repeat(1f, (N + 255) / 256).ToArray();
+            using var equal = new MemoryStream();
+            Assert.AreEqual(id, scene.CopyWithLiveDetail(input, equal, factors, default, out int touched));
+            Assert.Zero(touched);
+            CollectionAssert.AreEqual(raw, equal.ToArray());
+            for (int i = 0; i < N / 256; ++i) factors[i] = i == 0 ? .001f : .45f;
+            using var copy = new MemoryStream();
+            string updated = scene.CopyWithLiveDetail(input, copy, factors, default, out touched);
+            Assert.Greater(touched, 0);
+            Assert.AreNotEqual(id, updated);
+            copy.Position = 0;
+            var parsed = QuestScenePackage.Read(copy);
+            Assert.AreEqual(updated, parsed.ContentId);
+            byte[] calibrated = copy.ToArray();
+            int offset = 32 + 4 * N, end = offset + 12 * (N / 256);
+            Assert.IsTrue(calibrated.AsSpan(0, offset).SequenceEqual(raw.AsSpan(0, offset)));
+            int count = raw.Length - end - 32;
+            Assert.IsTrue(calibrated.AsSpan(end, count).SequenceEqual(raw.AsSpan(end, count)));
+            int changed = 0;
+            for (int i = 0; i < N / 256; ++i)
+            {
+                int start = offset + 12 * i;
+                if (!raw.AsSpan(start, 12).SequenceEqual(calibrated.AsSpan(start, 12))) ++changed;
+                for (int j = start; j < start + 12; j += 4)
+                    Assert.AreEqual(Math.Max(.5f, BitConverter.ToSingle(raw, j) * factors[i]),
+                        BitConverter.ToSingle(calibrated, j), 1e-6f);
+            }
+            Assert.AreEqual(changed, touched);
+            CollectionAssert.AreEqual(raw, File.ReadAllBytes(package));
+        }
+
+        [Test]
+        public void LiveDetailRejectsInvalidMultipliersAndCorruptSources()
+        {
+            byte[] raw = File.ReadAllBytes(package);
+            using var input = new MemoryStream(raw);
+            var scene = QuestScenePackage.Read(input);
+            var factors = Enumerable.Repeat(1f, (N + 255) / 256).ToArray();
+            void Copy(float[] weights)
+            {
+                using var buffer = new MemoryStream();
+                scene.CopyWithLiveDetail(input, buffer, weights, default, out _);
+            }
+            Assert.Throws<ArgumentException>(() => Copy(Array.Empty<float>()));
+            Assert.Throws<ArgumentException>(() => scene.CopyWithLiveDetail(input, input, factors, default, out _));
+            foreach (float bad in new[] { 0f, -1f, 1.01f, float.NaN, float.PositiveInfinity })
+            {
+                factors[1] = bad;
+                Assert.Throws<InvalidDataException>(() => Copy(factors));
+            }
+            factors[1] = 1f;
+            factors[factors.Length - 1] = .8f;
+            Assert.Throws<InvalidDataException>(() => Copy(factors));
+            factors[factors.Length - 1] = 1f;
+            raw[raw.Length - 1] ^= 128;
+            Assert.Throws<InvalidDataException>(() => Copy(factors));
+        }
+
+        private void OccludedPair(bool companion)
+        {
+            const int count = 512;
+            var points = new QuestSplatData[count];
+            for (int i = 0; i < count; ++i)
+            {
+                float v = i < 256 ? .025f : .002f;
+                points[i] = new QuestSplatData(Vector3.forward * (i < 256 ? 1f : 2f), Vector3.one, .92f,
+                    new Vector3(v, 0, 0), new Vector3(v, 0, v));
+            }
+            var tree = QuestLodBuilder.Build(points);
+            using (var stream = File.Create(package))
+                id = QuestScenePackage.Write(stream, points, tree, new[] { 1f, 2f, 3f, 1f, 2f, 3f });
+            if (!companion) return;
+            QuestDetailView Item(int n, QuestDetailView parent = null) =>
+                new QuestDetailView(Vector3.zero, Quaternion.identity, 90, 160, 160, .064f, .05f, 50f,
+                    .12f, 0, 0, count, Enumerable.Range(0, n).ToArray(), parent);
+            var view = Item(count);
+            using (var stream = File.Create(output))
+                new QuestDetailViews(id, count, new[] { view, Item(256, view) }).Write(stream);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LiveExportPreservesOptionalListsAndUsesEachCameraOnce(bool companion)
+        {
+            OccludedPair(companion);
+            var raw = File.ReadAllBytes(package);
+            byte[] lists = companion ? File.ReadAllBytes(output) : null;
+            string dest = Path.Combine(folder, "new");
+            try
+            {
+                float last = -1;
+                var fit = QuestProxyColorBaker.ExportLive(package, dest,
+                    companion ? null : new[] { ProbeSettings() }, false,
+                    (_, f) => { Assert.That(f, Is.InRange(last, 1f)); last = f; });
+                Assert.AreEqual(1f, last);
+                Assert.AreEqual(1, fit.Views);
+                Assert.AreEqual(1, fit.Changed);
+                Assert.AreEqual(Path.Combine(dest, "scene.sxrq"), fit.File);
+                QuestScenePackage after;
+                using (var reader = File.OpenRead(fit.File)) after = QuestScenePackage.Read(reader);
+                Assert.AreNotEqual(id, after.ContentId);
+                CollectionAssert.AreEqual(raw, File.ReadAllBytes(package));
+                string views = Path.ChangeExtension(fit.File, ".sxrv");
+                Assert.AreEqual(companion, File.Exists(views));
+                if (!companion) return;
+                CollectionAssert.AreEqual(lists, File.ReadAllBytes(output));
+                var updated = File.ReadAllBytes(views);
+                int length = lists.Length - 80 - 32;
+                Assert.AreEqual(lists.Length, updated.Length);
+                Assert.IsTrue(lists.AsSpan(80, length).SequenceEqual(updated.AsSpan(80, length)));
+                using var stream = File.OpenRead(views);
+                Assert.AreEqual(2, QuestDetailViews.Read(stream, after.ContentId, 512, default).Items.Length);
+            }
+            finally
+            {
+                RemoveColorCopy(dest);
+            }
+        }
+
+        [Test]
+        public void LiveExportRejectsAbsentCamerasBrokenPairsAndExistingOutput()
+        {
+            OccludedPair(false);
+            string dest = Path.Combine(folder, "new");
+            Assert.Throws<InvalidOperationException>(() => QuestProxyColorBaker.ExportLive(package, dest, null, true));
+            var cfg = new[] { ProbeSettings() };
+            Assert.Throws<IOException>(() => QuestProxyColorBaker.ExportLive(package, folder, cfg, true));
+            File.WriteAllBytes(output, new byte[128]);
+            Assert.Throws<InvalidDataException>(() => QuestProxyColorBaker.ExportLive(package, dest, cfg, true));
+            Assert.IsFalse(Directory.Exists(dest));
+            Assert.IsEmpty(Directory.GetDirectories(folder));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LiveExportCanCancelBeforePublication(bool companion)
+        {
+            OccludedPair(companion);
+            string dest = Path.Combine(folder, "new");
+            using var cancel = new CancellationTokenSource();
+            var cfg = new[] { ProbeSettings() };
+            Assert.Throws<OperationCanceledException>(() => QuestProxyColorBaker.ExportLive(package, dest, cfg, false,
+                (_, f) => { if (f >= 1f) cancel.Cancel(); }, cancel.Token));
+            Assert.IsEmpty(Directory.GetDirectories(folder));
+            Assert.AreEqual(companion, File.Exists(output));
+            using var stream = File.OpenRead(package);
+            Assert.AreEqual(id, QuestScenePackage.Read(stream).ContentId);
+        }
+
+        [Test]
         public void ColorFitKeepsOriginalsAndOutOfRangeChannelsUntouched()
         {
             const int count = 8;
