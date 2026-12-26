@@ -96,6 +96,51 @@ namespace SplatXR.Tests
             Assert.IsTrue(float.IsFinite(projection.AngularScale));
         }
 
+        [TestCase(true, 0.6f)]
+        [TestCase(false, 0.6f)]
+        [TestCase(true, 0f)]
+        [TestCase(false, 0f)]
+        public void PriorityOnlyProjectionMatchesPixelPathAcrossBothEyes(bool stable, float reduction)
+        {
+            var view = new QuestLodView
+            {
+                Near = .05f, Far = 500f, HalfSize = new Vector2(528, 600),
+                StabilizeLod = stable, PeripheralReduction = reduction
+            };
+            foreach (float offset in new[] { -.043f, 0f, .039f })
+            foreach (float scale in new[] { -.7f, 0f, .00001f, 1f, 1.24f })
+            {
+                var projection = Matrix4x4.identity;
+                projection.m00 = scale;
+                projection.m11 = scale == 0 ? 0f : -.85f;
+                projection.m02 = offset;
+                projection.m12 = .5f * offset;
+                var clip = projection;
+                clip.m01 = .027f;
+                clip.m03 = .032f;
+                clip.m13 = -.004f;
+                clip.m30 = .042f;
+                clip.m32 = 1f;
+                clip.m33 = 0f;
+                var eye = new QuestLodEye(clip, projection);
+                foreach (float z in new[] { -1f, 0f, .049f, .05f, .051f, 2f, 501f })
+                foreach (float x in new[] { -1.32f, -.7f, 0f, .2679492f, .7f, 1.27f })
+                foreach (float extent in new[] { 0f, .017f, 1.5f })
+                {
+                    var center = new Vector3(x, x * z * .61f, z);
+                    var full = eye.Project(center, extent, view);
+                    float actual = eye.ProjectPriority(center, extent, view);
+                    Assert.IsTrue(actual >= 0f && actual < float.PositiveInfinity);
+                    Assert.AreEqual(full.AngularScale, actual);
+                    Assert.IsTrue(full.AngularScale == eye.ProjectPriority(center, extent, view),
+                        "The expression must also match before assignment to a float.");
+                }
+            }
+
+            // An uninitialized eye can be present in a default view.
+            Assert.AreEqual(0f, default(QuestLodEye).ProjectPriority(Vector3.zero, .01f, view));
+        }
+
         [TestCase(511, 1)]
         [TestCase(512, 1)]
         [TestCase(512, 7)]

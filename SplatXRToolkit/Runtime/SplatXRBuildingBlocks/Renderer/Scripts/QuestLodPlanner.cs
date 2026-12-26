@@ -21,24 +21,25 @@ namespace SplatXR
     internal readonly struct QuestLodEye
     {
         private readonly Matrix4x4 clip;
-        private readonly Vector4 lens;
+        private readonly Vector2 offset;
         private readonly Vector4 detail;
+        private readonly float fx, fy, maxAxis, focalY;
 
         public QuestLodEye(Matrix4x4 clip, Matrix4x4 projection, QuestTurn turn = default)
         {
             this.clip = clip;
-            lens = new Vector4(projection.m00, projection.m11, projection.m02, projection.m12);
+            offset = new Vector2(projection.m02, projection.m12);
             detail = turn.Limits(projection, true);
+            fx = Math.Max(0.0001f, Math.Abs(projection.m00));
+            focalY = Math.Abs(projection.m11);
+            fy = Math.Max(0.0001f, focalY);
+            maxAxis = Math.Max(fx, fy);
         }
 
-        public QuestCellProjection Project(Vector3 center, float extent, in QuestLodView view)
+        // Both projection paths use the same frustum and radial weights.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private float Weight(float px, float py, float depth, float dx, float dy, float extent, in QuestLodView view)
         {
-            Vector4 point = clip * new Vector4(center.x, center.y, center.z, 1);
-            float x = point.x + lens.z * point.w, y = point.y + lens.w * point.w;
-            float fx = Math.Max(0.0001f, Math.Abs(lens.x)), fy = Math.Max(0.0001f, Math.Abs(lens.y));
-            float u = x / fx, v = y / fy;
-            float focal = view.HalfSize.y * Math.Abs(lens.y);
-            float distance2 = point.w * point.w + u * u + v * v;
             // Frustum padding protects fast head turns. Keep most of the detail
             // budget for cells actually in view, including the other eye's view.
             float priority;
@@ -48,33 +49,69 @@ namespace SplatXR
                 // edge. Taper around it in clip space. Give a cell that still
                 // reaches into the image a wider transition than a small cell.
                 priority = 0.1f;
-                if (point.w >= view.Near && point.w > 0f)
+                if (depth >= view.Near && depth > 0f)
                 {
-                    float margin = Math.Min(Math.Min(point.x - detail.x * point.w, detail.y * point.w - point.x),
-                        Math.Min(point.y - detail.z * point.w, detail.w * point.w - point.y));
-                    float extra = 1.5f * extent * Math.Max(fx, fy);
-                    float a = Mathf.Clamp01((margin + 0.13f * point.w + extra) /
-                        (0.4f * point.w + 1.5f * extra));
+                    float margin = Math.Min(Math.Min(px - detail.x * depth, detail.y * depth - px),
+                        Math.Min(py - detail.z * depth, detail.w * depth - py));
+                    float extra = 1.5f * extent * maxAxis;
+                    float a = Mathf.Clamp01((margin + 0.13f * depth + extra) /
+                        (0.4f * depth + 1.5f * extra));
                     priority += (1f - 0.1f) * a * a * (3f - 2f * a);
                 }
             }
             else
             {
-                priority = point.w >= view.Near &&
-                    point.x >= detail.x * point.w && point.x <= detail.y * point.w &&
-                    point.y >= detail.z * point.w && point.y <= detail.w * point.w ? 1f : 0.05f;
+                priority = depth >= view.Near &&
+                    px >= detail.x * depth && px <= detail.y * depth &&
+                    py >= detail.z * depth && py <= detail.w * depth ? 1f : 0.05f;
             }
-            if (view.PeripheralReduction > 0f && point.w > view.Near)
+            if (view.PeripheralReduction > 0f && depth > view.Near)
             {
                 // Screen center differs from the optical axis for asymmetric eyes.
                 // Taper refinement from 15 to 35 degrees, giving broad cells
                 // some credit for extending toward the center. Costs stay unchanged.
                 const float inner = 0.2679492f, outer = 0.70020754f;
-                float dx = point.x / fx, dy = point.y / fy;
-                float offset = Math.Max(0f, Mathf.Sqrt(dx * dx + dy * dy) - 0.35f * extent) / point.w;
-                float t = Mathf.Clamp01((offset - inner) / (outer - inner));
+                float eccentricity = Math.Max(0f, Mathf.Sqrt(dx * dx + dy * dy) - 0.35f * extent) / depth;
+                float t = Mathf.Clamp01((eccentricity - inner) / (outer - inner));
                 priority *= 1f - view.PeripheralReduction * (t * t * (3f - 2f * t));
             }
+            return priority;
+        }
+
+        // A count-only view needs neither clip Z nor the projected pixel bounds.
+        // Preserve the dot product order used by Matrix4x4 * Vector4, including
+        // the eye offsets. Store x and y before division to preserve Mono's
+        // rounding. Only reuse the division on a symmetric axis.
+        internal float ProjectPriority(Vector3 center, float extent, in QuestLodView view)
+        {
+            if (maxAxis == 0f) return 0f;
+            float px = clip.m00 * center.x + clip.m01 * center.y + clip.m02 * center.z + clip.m03;
+            float py = clip.m10 * center.x + clip.m11 * center.y + clip.m12 * center.z + clip.m13;
+            float depth = clip.m30 * center.x + clip.m31 * center.y + clip.m32 * center.z + clip.m33;
+            float dx = px / fx, dy = py / fy;
+            float x = px + offset.x * depth, y = py + offset.y * depth;
+            float u = offset.x == 0f ? dx : x / fx;
+            float v = offset.y == 0f ? dy : y / fy;
+            float distance2 = depth * depth + u * u + v * v;
+            float focal = view.HalfSize.y * focalY;
+            float priority = Weight(px, py, depth, dx, dy, extent, view);
+            // Mono may retain extra precision in an expression result. Match
+            // the float field in QuestCellProjection before comparing eyes.
+            return (float)(priority * focal * focal / Math.Max(0.000001f, distance2));
+        }
+
+        public QuestCellProjection Project(Vector3 center, float extent, in QuestLodView view)
+        {
+            Vector4 point = clip * new Vector4(center.x, center.y, center.z, 1);
+            float x = point.x + offset.x * point.w, y = point.y + offset.y * point.w;
+            // Default-initialized views have no projection. Preserve zero
+            // angular weight and pixel area even for those placeholder eyes.
+            float scaleX = maxAxis == 0f ? .0001f : fx;
+            float scaleY = maxAxis == 0f ? .0001f : fy;
+            float u = x / scaleX, v = y / scaleY;
+            float focal = view.HalfSize.y * focalY;
+            float distance2 = point.w * point.w + u * u + v * v;
+            float priority = Weight(point.x, point.y, point.w, point.x / scaleX, point.y / scaleY, extent, view);
             var result = new QuestCellProjection
             {
                 AngularScale = priority * focal * focal / Math.Max(0.000001f, distance2)
@@ -97,8 +134,8 @@ namespace SplatXR
             float stretch = 1f + 0.5f * Math.Min(2f, (u * u + v * v) / (z * z));
             result.Factor = ratio * ratio * stretch;
             result.Radius = extent * ratio;
-            result.MarginX = view.HalfSize.x * (1f - Math.Abs(x / z - lens.z));
-            result.MarginY = view.HalfSize.y * (1f - Math.Abs(y / z - lens.w));
+            result.MarginX = view.HalfSize.x * (1f - Math.Abs(x / z - offset.x));
+            result.MarginY = view.HalfSize.y * (1f - Math.Abs(y / z - offset.y));
             return result;
         }
     }
@@ -231,20 +268,23 @@ namespace SplatXR
             if (!left && !right) return;
             Vector3 center = matrix.MultiplyPoint3x4(bounds.center);
             float extent = bounds.extents.magnitude * scale;
-            var l = left ? view.Left.Project(center, extent, view) : default;
-            var r = right ? view.Right.Project(center, extent, view) : default;
             var cell = cells[i];
-            choice.Priority = Math.Max(l.AngularScale, r.AngularScale) * extent * extent;
             bool unlimited = (view.SplatBudget <= 0 || view.SplatBudget >= originalCount) && view.PixelBudget <= 0;
             choice.Level = (short)(unlimited ? 0 : 3);
             if (view.SkipPixelEstimate)
             {
+                float l = left ? view.Left.ProjectPriority(center, extent, view) : 0f;
+                float r = right ? view.Right.ProjectPriority(center, extent, view) : 0f;
+                choice.Priority = Math.Max(l, r) * extent * extent;
                 // Refine can reuse this cell after a pass with costs enabled.
                 // Keep all four levels at zero, even on an unlimited view.
                 choice.Pixels = default;
             }
             else
             {
+                var l = left ? view.Left.Project(center, extent, view) : default;
+                var r = right ? view.Right.Project(center, extent, view) : default;
+                choice.Priority = Math.Max(l.AngularScale, r.AngularScale) * extent * extent;
                 // A count-only decision never consults pixel costs. Guess how
                 // far to evaluate from the previous level, never the chosen level.
                 int first = choice.Level == 3 && choice.Previous > 0 && view.PixelBudget <= 0f &&
