@@ -47,6 +47,172 @@ namespace SplatXR.Tests
             new Plan(new Pose { Position = new Vector3(x, 0, 0), Euler = Vector3.up * yaw },
                 85, 256, 256, .064f, .05f, 500, .1f, .12f, 5, 720, 1400, cap);
 
+        private static byte[] ProbeRecords(int count)
+        {
+            int n = count + (count + 3) / 4 + (count + 15) / 16 + (count + 63) / 64;
+            var raw = new byte[n * 32];
+            for (int i = 0; i < n; ++i) SetProbe(raw, i, 0, 2, .02f, 1);
+            return raw;
+        }
+
+        private static void SetProbe(byte[] raw, int index, float x, float depth, float radius, float alpha)
+        {
+            var record = raw.AsSpan(32 * index, 32);
+            var position = MemoryMarshal.Cast<byte, float>(record);
+            var bits = MemoryMarshal.Cast<byte, ushort>(record);
+            position[0] = x;
+            position[2] = depth;
+            bits[6] = bits[7] = bits[8] = Mathf.FloatToHalf(.95f);
+            bits[9] = Mathf.FloatToHalf(alpha);
+            bits[10] = bits[12] = Mathf.FloatToHalf(radius);
+            bits[14] = Mathf.FloatToHalf(-.001f);
+        }
+
+        private static QuestAnchorFit.Settings ProbeSettings() =>
+            new QuestAnchorFit.Settings
+            {
+                Width = 128, Height = 128, IPD = .064f, Near = .05f, Far = 20f,
+                Head = new QuestAnchorFit.View(System.Numerics.Vector3.Zero, System.Numerics.Vector3.UnitX,
+                    System.Numerics.Vector3.UnitY, System.Numerics.Vector3.UnitZ, 90)
+            };
+
+        [Test]
+        public void VisibilityUsesBothEyesAndCanRevealARearSplatAfterMoving()
+        {
+            var options = ProbeSettings();
+            var data = ProbeRecords(2);
+            var ids = new[] { 0, 1 };
+            int[] Keep(float radius = 0) =>
+                QuestAnchorFit.FilterVisibility(data, 2, ids, options, radius, .025f).SpatialIds;
+            SetProbe(data, 0, 0, 1, 1.6f, 1);
+            var copy = data.ToArray();
+            CollectionAssert.AreEqual(new[] { 0 }, Keep());
+            CollectionAssert.AreEqual(ids, Keep(.7f));
+            CollectionAssert.AreEqual(copy, data);
+            SetProbe(data, 0, 0, 1, .7f, .5f);
+            CollectionAssert.AreEqual(ids, Keep());
+
+            // The rear is hidden for a head-centered camera, but not for both eyes.
+            SetProbe(data, 0, 0, 1, .20f, 1);
+            options.IPD = 0;
+            CollectionAssert.AreEqual(new[] { 0 }, Keep());
+            options.IPD = .256f;
+            CollectionAssert.AreEqual(ids, Keep());
+        }
+
+        [Test]
+        public void VisibilityProtectsClipPlanesAndDetailOnATurn()
+        {
+            var options = ProbeSettings();
+            var data = ProbeRecords(2);
+            var ids = new[] { 0, 1 };
+            int[] Keep() => QuestAnchorFit.FilterVisibility(data, 2, ids, options, 0, .025f, degrees: 15).SpatialIds;
+            SetProbe(data, 0, 0, .065f, 1.6f, 1);
+            CollectionAssert.AreEqual(ids, Keep());
+            options.Near = .2f;
+            SetProbe(data, 0, 0, .203f, .7f, 1);
+            CollectionAssert.AreEqual(ids, Keep());
+            SetProbe(data, 0, 0, 20.05f, .4f, 1);
+            CollectionAssert.AreEqual(ids, Keep());
+            SetProbe(data, 0, .59f, 1, .025f, .011f);
+            CollectionAssert.AreEqual(ids, Keep());
+        }
+
+        [Test]
+        public void VisibilityGuardsWeakLayersAndRefusesInvalidIndices()
+        {
+            var options = ProbeSettings();
+            const int count = 160;
+            byte[] data = ProbeRecords(count);
+            for (int i = 0; i < count; ++i) SetProbe(data, i, 0, 1 + .001f * i, .14f, .011f);
+            int[] ids = Enumerable.Range(0, count).ToArray();
+            var film = QuestAnchorFit.FilterVisibility(data, count, ids, options, 0, .016f);
+            Assert.GreaterOrEqual(film.Count, 140);
+            CollectionAssert.AreEqual(film.SpatialIds.OrderBy(x => x), film.SpatialIds);
+            Assert.Throws<InvalidDataException>(() =>
+                QuestAnchorFit.FilterVisibility(data, count, new[] { 1, 1 }, options, 0, .025f));
+            Assert.Throws<InvalidDataException>(() =>
+                QuestAnchorFit.FilterVisibility(data, count, new[] { 0, count }, options, 0, .025f));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                QuestAnchorFit.FilterVisibility(data, count, ids, options, 0, float.NaN));
+            options.Budget = count - 1;
+            Assert.Throws<ArgumentException>(() =>
+                QuestAnchorFit.FilterVisibility(data, count, ids, options, 0, .025f));
+        }
+
+        [Test]
+        public void VisibilityFilterWritesIndependentSubsetsAndKeepsTheOriginalExport()
+        {
+            var plan = Inputs();
+            int[] lower = { 430, 230 };
+            var source = File.ReadAllBytes(package);
+            var unfiltered = QuestDetailViewBaker.Export(package, new[] { plan }, false,
+                lowerBudgets: lower, keepCompleteGroups: true);
+            var before = File.ReadAllBytes(output);
+            var filtered = QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                lowerBudgets: lower, keepCompleteGroups: true, filterOccluded: true);
+            Assert.AreEqual(720, plan.Settings.Budget);
+            Assert.AreEqual(256, plan.Settings.Width);
+            Assert.AreEqual(256, plan.Settings.Height);
+            Assert.AreEqual(720, filtered[0].RequestedBudget);
+            Assert.LessOrEqual(filtered.Last().Count, lower.Last());
+            using (var stream = File.OpenRead(output))
+            {
+                var views = QuestDetailViews.Read(stream, id, N);
+                Assert.AreEqual(filtered.Length, views.Items.Length);
+                int prior = int.MaxValue;
+                for (int i = 0; i < filtered.Length; ++i)
+                {
+                    var item = filtered[i];
+                    var view = views.Items[i];
+                    var group = unfiltered.Single(x => x.RequestedBudget == item.RequestedBudget);
+                    Assert.AreEqual("visibility", item.Profile);
+                    Assert.AreEqual(group.Count, item.BaseCount);
+                    Assert.LessOrEqual(item.Count, item.BaseCount);
+                    Assert.AreEqual(item.OriginalCount + item.ProxyCount, item.Count);
+                    Assert.Greater(item.EstimatedQuadPixels, 0);
+                    Assert.AreEqual((float)item.EstimatedQuadPixels, view.QuadPixels);
+                    Assert.AreEqual(256, view.Width);
+                    Assert.AreEqual(256, view.Height);
+                    Assert.IsNull(view.Parent);
+                    var ids = view.SpatialIds();
+                    Assert.Less(item.Count, prior);
+                    CollectionAssert.AreEqual(group.SpatialIds.Where(ids.Contains), ids);
+                    CollectionAssert.AreEqual(item.SpatialIds, ids);
+                    prior = item.Count;
+                }
+            }
+            var again = QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                lowerBudgets: lower, keepCompleteGroups: true, filterOccluded: true);
+            for (int i = 0; i < filtered.Length; ++i)
+                CollectionAssert.AreEqual(filtered[i].SpatialIds, again[i].SpatialIds);
+            QuestDetailViewBaker.Export(package, new[] { plan }, true,
+                lowerBudgets: lower, keepCompleteGroups: true);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(output));
+            CollectionAssert.AreEqual(source, File.ReadAllBytes(package));
+        }
+
+        [Test]
+        public void VisibilityFilterRejectsIncompatiblePlansAndProtectsPreviousResults()
+        {
+            var plan = Inputs();
+            QuestDetailViewBaker.Export(package, new[] { plan }, false, keepCompleteGroups: true);
+            var before = File.ReadAllBytes(output);
+            Assert.Throws<ArgumentException>(() => QuestDetailViewBaker.Export(package,
+                new[] { plan }, true, filterOccluded: true));
+            using var cancel = new CancellationTokenSource();
+            Assert.Throws<OperationCanceledException>(() => QuestDetailViewBaker.Export(package,
+                new[] { plan }, true, (phase, progress) =>
+                {
+                    if (phase.Contains("Visibility probe")) cancel.Cancel();
+                }, cancel.Token, keepCompleteGroups: true, filterOccluded: true));
+            plan.Settings.MaxScratchMiB = 1;
+            Assert.Throws<InvalidOperationException>(() => QuestDetailViewBaker.Export(package,
+                new[] { plan }, true, keepCompleteGroups: true, filterOccluded: true));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(output));
+            Assert.AreEqual(2, Directory.GetFiles(folder).Length);
+        }
+
         [Test]
         public void CompleteGroupsRepresentEveryVisibleCellAtTheMinimumBudget()
         {

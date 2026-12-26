@@ -161,17 +161,44 @@ namespace SplatXR
         // Fit each budget independently. Removing individual records from a
         // richer view can leave entire surface patches without a representative.
         private static QuestAnchorFit.Result[] CompleteGroups(QuestScenePackage scene, Plan plan,
-            int[] lowerBudgets, Action<string, float> progress, CancellationToken token)
+            int[] lowerBudgets, bool filterOccluded, Action<string, float> progress, CancellationToken token)
         {
             var results = new List<QuestAnchorFit.Result>();
             for (int i = 0; i <= lowerBudgets.Length; ++i)
             {
                 int limit = i == 0 ? plan.Settings.Budget : lowerBudgets[i - 1];
                 if (results.Count != 0 && results[results.Count - 1].Count <= limit) continue;
-                progress?.Invoke($"Selecting complete groups for {limit:N0} splats", (float)i / (lowerBudgets.Length + 1));
-                results.Add(SelectGroups(scene, plan, limit, token));
+                int level = i;
+                void Report(string phase, float t) =>
+                    progress?.Invoke(phase, (level + t) / (lowerBudgets.Length + 1));
+                Report($"Selecting complete groups for {limit:N0} splats", 0);
+                var group = SelectGroups(scene, plan, limit, token);
+                results.Add(filterOccluded ? Filter(scene, plan, group, Report, token) : group);
             }
             return results.ToArray();
+        }
+
+        private static QuestAnchorFit.Result Filter(QuestScenePackage scene, Plan plan,
+            QuestAnchorFit.Result group, Action<string, float> progress, CancellationToken token)
+        {
+            // The prepared FOV includes a turn margin. Sample it at roughly
+            // the pixel density of the smaller display frustum. Keep the
+            // aspect and resolution in the saved view unchanged.
+            var options = plan.Settings.Snapshot();
+            double half = .5 * options.Head.VerticalFovDegrees;
+            double density = plan.Degrees >= half ? 2 : Math.Min(2,
+                Math.Tan(half * Math.PI / 180) / Math.Tan((half - plan.Degrees) * Math.PI / 180));
+            int Size(int pixels) => Math.Min(8192, Math.Max(pixels, 16 * (int)Math.Round(pixels * density / 16)));
+            int area = options.Width * options.Height;
+            options.Width = Size(options.Width);
+            options.Height = Size(options.Height);
+            options.Budget = group.RequestedBudget;
+            var result = QuestAnchorFit.FilterVisibility(MemoryMarshal.AsBytes(scene.Records.AsSpan()),
+                scene.OriginalCount, group.SpatialIds, options, plan.Radius, .025f, progress, token, plan.Degrees);
+            double scale = (double)area / (options.Width * options.Height);
+            result.EstimatedDiskPixels *= scale;
+            result.EstimatedQuadPixels *= scale;
+            return result;
         }
 
         private static QuestAnchorFit.Result SelectGroups(QuestScenePackage scene, Plan plan, int limit,
@@ -228,7 +255,7 @@ namespace SplatXR
 
         internal static QuestAnchorFit.Result[] Export(string file, Plan[] plans, bool replace,
             Action<string, float> progress = null, CancellationToken token = default, int[] lowerBudgets = null,
-            bool compactSubsets = false, bool keepCompleteGroups = false)
+            bool compactSubsets = false, bool keepCompleteGroups = false, bool filterOccluded = false)
         {
             if (string.IsNullOrEmpty(file) || !file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Select a prepared .sxrq scene.", nameof(file));
@@ -237,6 +264,8 @@ namespace SplatXR
             if (lowerBudgets != null && lowerBudgets.Length >= 32 / plans.Length)
                 throw new ArgumentException("Choose up to 32 lists across all positions and budgets.");
             var limits = lowerBudgets == null ? Array.Empty<int>() : (int[])lowerBudgets.Clone();
+            if (filterOccluded && !keepCompleteGroups)
+                throw new ArgumentException("The visibility filter requires complete groups.", nameof(filterOccluded));
             if (keepCompleteGroups)
             {
                 foreach (var plan in plans)
@@ -272,7 +301,7 @@ namespace SplatXR
                 void Report(string phase, float t) => progress?.Invoke($"View {index + 1} of {plans.Length} · {phase}",
                     .04f + .91f * (index + t) / plans.Length);
                 var levels = keepCompleteGroups
-                    ? CompleteGroups(scene, plans[i], limits, Report, token)
+                    ? CompleteGroups(scene, plans[i], limits, filterOccluded, Report, token)
                     : Prepare(scene, plans[i], limits, Report, token);
                 QuestDetailView previous = null;
                 foreach (var level in levels)

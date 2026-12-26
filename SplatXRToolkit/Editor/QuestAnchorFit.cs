@@ -10,6 +10,7 @@ namespace SplatXR
     internal static class QuestAnchorFit
     {
         public const string ProfileId = "spatial-blocks-v4";
+        internal const string VisibilityProfile = "visibility";
         const int MaxRecords = 3 * 4194304;
         const int Step = 2;
         const double Expansion = 1.95;
@@ -308,17 +309,179 @@ namespace SplatXR
             return 1f + strength * MathF.Exp(-offset * offset);
         }
 
+        // Probe the same local camera volume used by the static detail view.
+        // Each eye has a separate transmittance field. Retaining a slot in
+        // any probe keeps it for every eye. Never alter the input scene.
+        sealed class VisibilityProbe
+        {
+            public float[] Cutoff;
+            public float[] Limit;
+            public bool Recover;
+            public float[] Lost;
+            public bool[] Keep, ClipRisk;
+            public int[] Slots;
+        }
+
+        static void SortProbe(ReadOnlySpan<Record> records, int[] ids, Vector3 center, int[] bins,
+            ushort[] keys, int[] order, int[] slots)
+        {
+            Array.Clear(bins, 0, bins.Length);
+            for (int i = 0; i < ids.Length; ++i)
+            {
+                var d = records[ids[i]].Center - center;
+                int key = DistanceKey((float)((double)d.X * d.X + (double)d.Y * d.Y + (double)d.Z * d.Z));
+                keys[i] = (ushort)key;
+                ++bins[key];
+            }
+            int start = 0;
+            for (int k = bins.Length - 1; k >= 0; --k)
+            {
+                int n = bins[k];
+                bins[k] = start;
+                start += n;
+            }
+            for (int i = 0; i < ids.Length; ++i)
+            {
+                int at = bins[keys[i]]++;
+                order[at] = ids[i];
+                slots[at] = i;
+            }
+        }
+
+        internal static Result FilterVisibility(ReadOnlySpan<byte> raw, int originals, int[] spatialIds,
+            Settings settings, float radius, float cutoff, Action<string, float> progress = null,
+            CancellationToken token = default, float degrees = 15)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!(degrees >= 0 && degrees <= 15)) throw new ArgumentOutOfRangeException(nameof(degrees));
+            if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian records required.");
+            if (raw.Length != 32 * Total(originals))
+                throw new InvalidDataException("Packed record byte count does not match the number of originals.");
+            if (!(radius >= 0 && radius <= 1000)) throw new ArgumentOutOfRangeException(nameof(radius));
+            if (!(cutoff >= 1f / 255 && cutoff <= .05f)) throw new ArgumentOutOfRangeException(nameof(cutoff));
+            ValidateSettings(settings);
+            if (spatialIds == null) throw new ArgumentNullException(nameof(spatialIds));
+            QuestAnchorBlocks.Validate(originals, spatialIds);
+
+            var cfg = settings.Snapshot();
+            int n = spatialIds.Length;
+            if (n > cfg.Budget)
+                throw new ArgumentException("The selected groups exceed the input limit.", nameof(spatialIds));
+            long bytes = 40L * n + 16L * cfg.Width * cfg.Height + 4L * 65536 + 16384;
+            if (bytes > cfg.MaxScratchMiB * 1048576L)
+                throw new InvalidOperationException("Insufficient scratch memory for the visibility probes.");
+            var records = MemoryMarshal.Cast<byte, Record>(raw);
+            ValidateRecords(records, token);
+            int length = cfg.Width * cfg.Height;
+            var probe = new VisibilityProbe
+            {
+                Cutoff = new float[length], Limit = new float[length], Keep = new bool[n], ClipRisk = new bool[n], Lost = new float[length], Slots = new int[n]
+            };
+            // The cone includes a margin around the central 15 degrees for a
+            // small turn while holding the same list. Scale the contribution
+            // threshold and the accumulated error separately on each ray.
+            float focal = Focal(cfg.Head, cfg.Height);
+            float protectedDegrees = 18 + MathF.Max(5, degrees);
+            float start = MathF.Tan(protectedDegrees * Radians);
+            float transition = MathF.Tan((protectedDegrees + 15) * Radians) - start;
+            for (int y = 0, ray = 0; y < cfg.Height; ++y)
+            {
+                if ((y & 31) == 0) token.ThrowIfCancellationRequested();
+                for (int x = 0; x < cfg.Width; ++x, ++ray)
+                {
+                    float dx = x + .5f - .5f * cfg.Width, dy = y + .5f - .5f * cfg.Height;
+                    float t = Clamp((MathF.Sqrt(dx * dx + dy * dy) / focal - start) / transition);
+                    probe.Cutoff[ray] = cutoff * (.25f + .75f * t);
+                    probe.Limit[ray] = .02f + .055f * t;
+                }
+            }
+            var trans = new float[length];
+            var order = new int[n];
+            var keys = new ushort[n];
+            var bins = new int[65536];
+            var samples = new Sample[n];
+            var head = cfg.Head;
+            // A depth test at the anchor cannot predict which side of a
+            // clipping plane a record will occupy throughout this view. The
+            // change in depth is bounded by the translation plus the length
+            // of the change in the forward vector times distance to the head.
+            float chord = 2 * MathF.Sin(.5f * degrees * Radians) + .002f;
+            for (int i = 0; i < n; ++i)
+            {
+                if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                var v = records[spatialIds[i]].Center - head.Position;
+                float z = Vector3.Dot(v, head.Forward);
+                float reach = radius + chord * v.Length();
+                if (MathF.Abs(z - cfg.Near) <= reach || MathF.Abs(z - cfg.Far) <= reach)
+                    probe.ClipRisk[i] = probe.Keep[i] = true;
+            }
+            int positions = radius == 0 ? 1 : 15;
+            var result = new Result
+            {
+                BaseCount = n, RequestedBudget = settings.Budget, Profile = VisibilityProfile,
+                EstimatedScratchBytes = bytes
+            };
+            for (int pass = 0; pass < 2; ++pass)
+            for (int i = 0; i < positions; ++i)
+            {
+                probe.Recover = pass == 1;
+                var v = i == 0 ? Vector3.Zero : i <= 2 ? Vector3.UnitX * (3 - i * 2) :
+                    i <= 4 ? Vector3.UnitY * (7 - i * 2) : i <= 6 ? Vector3.UnitZ * (11 - i * 2) :
+                    new Vector3(((i - 7) & 1) == 0 ? -1 : 1, ((i - 7) & 2) == 0 ? -1 : 1,
+                        ((i - 7) & 4) == 0 ? -1 : 1) * .577350269f;
+                Vector3 center = head.Position + radius * (head.Right * v.X + head.Up * v.Y + head.Forward * v.Z);
+                var view = new View(center, head.Right, head.Up, head.Forward, head.VerticalFovDegrees);
+                SortProbe(records, spatialIds, center, bins, keys, order, probe.Slots);
+                for (int j = 0; j < 2; ++j)
+                {
+                    int eye = 2 * (i + pass * positions) + j;
+                    Report(progress, token, $"Visibility probe {eye + 1} of {positions * 4}", (float)eye / (4 * positions));
+                    Array.Clear(probe.Lost, 0, length);
+                    var camera = Offset(view, (j - .5f) * cfg.IPD);
+                    SampleView(records, originals, order, cfg, camera, eye, 2 * positions, trans, samples,
+                        token, visibility: probe);
+                }
+            }
+            token.ThrowIfCancellationRequested();
+            int retained = 0;
+            for (int i = 0; i < n; ++i)
+                if (probe.Keep[i]) ++retained;
+            // Do not turn a sparse or sub-pixel view into a blank selection.
+            if (retained == 0)
+            {
+                Array.Fill(probe.Keep, true);
+                retained = n;
+            }
+            result.SpatialIds = new int[retained];
+            int k = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                if (!probe.Keep[i]) continue;
+                result.SpatialIds[k++] = spatialIds[i];
+                result.EstimatedQuadPixels += samples[i].Quad;
+                result.EstimatedDiskPixels += samples[i].Disk;
+            }
+            result.ProxyCount = QuestAnchorBlocks.Validate(originals, result.SpatialIds);
+            result.OriginalCount = retained - result.ProxyCount;
+            Report(progress, token, "Visibility probes complete", 1f);
+            return result;
+        }
+
         // Add front-to-back visibility on one shifted lattice. Only the two anchor
         // eyes charge area. The other views defend against newly exposed silhouettes.
         static double SampleView(ReadOnlySpan<Record> records, int n, ReadOnlySpan<int> order,
             Settings cfg, in View view, int viewIndex, int views, float[] trans, Sample[] sums,
             CancellationToken token, Span<Candidate> pool = default, bool[] chosen = null, CoveragePixel[] coverage = null,
             ChildPixel[] child = null, bool score = false, bool protectChild = false,
-            Span<CoveragePixel> local = default)
+            Span<CoveragePixel> local = default, VisibilityProbe visibility = null)
         {
             bool inspect = coverage != null;
-            int grid = inspect ? 1 : Step;
-            int offset = (viewIndex + 1) % grid;
+            // Use the full lattice for the main eyes on both passes. Shift a
+            // half-resolution lattice for the additional positions, revisiting
+            // exactly the same rays during weak-layer recovery.
+            int probeIndex = visibility == null ? viewIndex : viewIndex % views;
+            int grid = inspect || (visibility != null && probeIndex < 2) ? 1 : Step;
+            int offset = (probeIndex + 1) % grid;
             float shift = offset + .5f;
             int width = (cfg.Width + grid - 1 - offset) / grid;
             int height = (cfg.Height + grid - 1 - offset) / grid;
@@ -333,10 +496,19 @@ namespace SplatXR
             {
                 if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
                 int id = inspect ? pool[i].Id : child != null ? pool[order[i]].Id : order[i];
+                int slot = visibility == null ? i : visibility.Slots[i];
                 ref readonly Record a = ref records[id];
                 Vector3 v = a.Center - view.Position;
                 float z = Vector3.Dot(v, view.Forward), alpha = Half[a.A];
                 if (z < cfg.Near || z > cfg.Far || alpha < 1f / 255f) continue;
+                // Nearby floaters can cross the camera's near plane on a turn.
+                // Keep those records but do not use them to hide farther ones.
+                bool clipped = visibility != null && (visibility.ClipRisk[slot] || z < 2f * cfg.IPD);
+                if (clipped)
+                {
+                    visibility.Keep[slot] = true;
+                    if (viewIndex >= 2) continue;
+                }
                 float tx = Vector3.Dot(v, view.Right) / z, ty = Vector3.Dot(v, view.Up) / z;
                 float x = .5f * cfg.Width + tx * focal, y = .5f * cfg.Height + ty * focal;
                 float scale = Scale[(a.XX >> 15) | ((a.YY >> 15) << 1) | ((a.ZZ >> 15) << 2)] * focal / z;
@@ -410,6 +582,11 @@ namespace SplatXR
                     for (int col = start; col < end; ++col)
                     {
                         int p = row * width + col;
+                        int ray = visibility == null || grid == 1 ? p :
+                            (row * grid + offset) * cfg.Width + col * grid + offset;
+                        // A residual ray below the cutoff cannot expose a
+                        // stronger candidate, even if all later layers are removed.
+                        if (viewIndex >= 2 && visibility != null && trans[p] < visibility.Cutoff[ray]) continue;
                         bool sampleHere = probe >= 0 && (col & 7) == 4 && col < (width & ~7);
                         if (inspect && !sampleHere && coverage[p].KeptLight >= .004f) continue;
                         float px = col * grid + shift - x;
@@ -419,6 +596,7 @@ namespace SplatXR
                         float rho = l * l + m * m;
                         if (rho > maxRho) continue;
                         ++disk;
+                        if (clipped || (viewIndex < 2 && visibility != null && trans[p] < visibility.Cutoff[ray])) continue;
                         float opacity = alpha * MathF.Min(1, boost * MathF.Exp(-4 * rho));
                         if (inspect)
                         {
@@ -465,6 +643,18 @@ namespace SplatXR
                         }
                         float wgt = trans[p] * opacity;
                         trans[p] -= wgt;
+                        if (visibility != null && !visibility.Keep[slot])
+                        {
+                            // Weak layers can form an opaque surface together.
+                            // Bound lost mass and leave at most Cutoff in the tail.
+                            if (wgt >= visibility.Cutoff[ray]) visibility.Keep[slot] = true;
+                            else if (visibility.Recover)
+                            {
+                                float lost = visibility.Lost[p] + wgt;
+                                if (lost > visibility.Limit[ray]) visibility.Keep[slot] = true;
+                                else visibility.Lost[p] = lost;
+                            }
+                        }
                         visible += wgt;
                         peak = MathF.Max(peak, wgt);
                         mass += opacity;
@@ -476,12 +666,13 @@ namespace SplatXR
                     if (score) pool[order[i]].Value += visible * scaleWeight + (2f / views) * peak;
                     continue;
                 }
-                ref Sample sample = ref sums[i];
+                ref Sample sample = ref sums[slot];
                 if (viewIndex < 2)
                 {
                     sample.Quad += quad * scaleCost;
                     sample.Disk += disk * scaleCost;
                 }
+                if (visibility != null) continue;
                 sample.Visible += visible * scaleWeight;
                 sample.Peak = MathF.Max(sample.Peak, peak);
                 sample.Mass += mass * scaleWeight;

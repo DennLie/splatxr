@@ -20,7 +20,7 @@ namespace SplatXR
         [SerializeField] private float radius = .12f, degrees = 5f, padding = .1f;
         [SerializeField] private float diskMegapixels;
         [SerializeField] private int temporaryParent;
-        [SerializeField] private bool compactSubsets, keepCompleteGroups;
+        [SerializeField] private bool compactSubsets, keepCompleteGroups, filterOccluded;
         [SerializeField] private Transform root;
         [SerializeField] private float scaleFactor = 1f;
         private Vector2 scroll;
@@ -100,6 +100,10 @@ namespace SplatXR
                 if (keepCompleteGroups)
                 {
                     EditorGUILayout.HelpBox("Choose one level per visible cell before stereo clipping. Each limit has an independent list of IDs (v1). This can preserve walls and other broad surfaces. Compare detail, file size and GPU cost. These lists have no stereo fill cap.", MessageType.Info);
+                    filterOccluded = EditorGUILayout.Toggle(new GUIContent("Filter weak and hidden splats",
+                        "Test each complete selection from both eyes before saving it. The source scene is unchanged."), filterOccluded);
+                    if (filterOccluded)
+                        EditorGUILayout.HelpBox("For static scenes with substantial occlusion. Preparation can take minutes per view and limit. Keep the radius small, match the clip planes, and check thin detail, reflections and newly exposed surfaces in motion.", MessageType.Warning);
                 }
                 else DrawSubsetOptions();
                 width = EditorGUILayout.IntField("Width per eye", width);
@@ -170,6 +174,7 @@ namespace SplatXR
                     throw new ArgumentException("Choose a local .sxrq file.");
                 var limits = lowerBudgets.ToArray();
                 bool complete = keepCompleteGroups;
+                bool visibility = complete && filterOccluded;
                 bool pack = !complete && compactSubsets && limits.Length > 0;
                 int parent = complete ? 0 : temporaryParent;
                 double fill = complete ? 0 : diskMegapixels * 1000000.0;
@@ -199,7 +204,7 @@ namespace SplatXR
                 cancellation = new CancellationTokenSource();
                 var token = cancellation.Token;
                 pending = Task.Run(() => QuestDetailViewBaker.Export(scene, plans, replace,
-                    (text, value) => { phase = text; progress = value; }, token, limits, pack, complete), token);
+                    (text, value) => { phase = text; progress = value; }, token, limits, pack, complete, visibility), token);
             }
             catch (Exception e)
             {
@@ -220,6 +225,8 @@ namespace SplatXR
                 foreach (var r in results)
                 {
                     text.Append($"Limit {r.RequestedBudget:N0} · {r.Count:N0} splats, {r.OriginalCount:N0} originals, {r.ProxyCount:N0} proxies. ");
+                    if (r.Profile == QuestAnchorFit.VisibilityProfile)
+                        text.Append($"Visibility filter removed {r.BaseCount - r.Count:N0} entries. ");
                     text.AppendLine(r.Profile == QuestDetailViewBaker.CompleteProfile
                         ? $"Estimated quads before clipping {r.EstimatedQuadPixels * .000001:F1} MP across both eyes."
                         : $"Estimated fill {r.EstimatedDiskPixels * .000001:F1} MP across both eyes.");
