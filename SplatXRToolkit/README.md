@@ -150,6 +150,32 @@ The companion has 160 bytes of header and checksum, 16 bytes per pair of origina
 
 Validation uses Unity Edit Mode, Play Mode on desktop Vulkan and D3D11, Android Vulkan compilation and fixed-view captures. No additional runtime package is required. Measure GPU time, frame delivery and memory in your application on the headset before enabling this in production.
 
+## Quest sphere shadow (experimental)
+
+The optional sphere shadow lets a moving virtual object darken a scanned
+surface in the packed base shader. It works with a prepared scene loaded by
+`QuestSceneLibrary`. It starts disabled.
+
+1. Assign an enabled `SphereCollider` to `shadowCaster`. Keep its transform
+   free of shear. Its world center and maximum absolute axis scale determine
+   the shadow. A trigger works as well.
+2. Set `shadowDirection` to the world-space direction **from** the light
+   toward the scan. Use `shadowDistance` to bound the effect in world units
+   measured from the sphere center. The outer rim, the start and the last
+   quarter of the range fade. Adjust `shadowStrength` from zero to one.
+3. Clear the collider reference or disable the collider to stop the effect.
+   Read `UsingSphereShadow` alongside the submission report. Test the cost
+   on your target headset.
+
+The vertex shader evaluates each original or proxy at its world center
+for every quad corner. The factor multiplies graded RGB. Opacity, coverage, ordering and
+visibility selection stay unchanged. Both portal cameras use the same
+world-space shadow. Packed animation shaders omit this effect. There is no
+additional texture or shadow render pass. Large splats can soften the
+boundary. A single sphere approximates light occlusion along a single
+direction. The scan does not supply a shadow map, bounced light or surface
+normals. The Physics block's mesh can cast Unity shadows separately.
+
 ## Quest portal cameras and draw reports
 
 For Built-in stereo portals, keep both cameras as direct children of the

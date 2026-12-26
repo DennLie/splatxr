@@ -1336,10 +1336,157 @@ namespace SplatXR.Tests
                 yield return Order(0, true, 12);
                 yield return Order(0, false, 20, 0);
             }
+            // Queue the restore once, then start a second pulse before the
+            // renderer gets to publish the static result. No timing assumption.
+            yield return Order(0, true, 12);
+            int pulse = gpu.LastSubmission.Order;
+            material.SetFloat("_EffectActive", 0);
+            gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                20, 0, stabilizeLod: true, skipPixelEstimate: true);
+            Assert.AreEqual(pulse, gpu.LastSubmission.Order);
+            yield return Order(0, true, 12);
+            yield return Order(0, false, 20, 0);
+
             yield return Order(0, true, 12);
             yield return Order(.001f, false, 20, 1);
             yield return Order(-.45f, true, 8, limit: 8);
             yield return Order(0, false, 8, 1, 8);
+        }
+
+        [UnityTest]
+        public IEnumerator MovingSphereShadesScanWithoutRedrawingTheOrder()
+        {
+            library.initialFile = red;
+            camera.backgroundColor = Color.clear;
+            camera.fieldOfView = 60.7716f;
+            renderer.questSplatBudget = 2;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 && Sample().r > .9f);
+            var first = library.Current;
+            var caster = new GameObject("Test occluder");
+            try
+            {
+                var collider = caster.AddComponent<SphereCollider>();
+                collider.radius = .1f;
+                collider.center = Vector3.left * .2f;
+                caster.transform.position = new Vector3(.2f, 0, 1.5f);
+                Color Read(int x)
+                {
+                    var earlier = RenderTexture.active;
+                    try
+                    {
+                        RenderTexture.active = target;
+                        pixel.ReadPixels(new Rect(x, 64, 1, 1), 0, 0);
+                        return pixel.GetPixel(0, 0);
+                    }
+                    finally { RenderTexture.active = earlier; }
+                }
+                // Wait for a new submission after the readiness readback.
+                yield return null;
+                yield return null;
+                var front = Sample();
+                var side = Read(31);
+                Assert.Greater(front.a, .9f, $"center={front}, side={side}");
+                Assert.Greater(side.r, .9f, $"left={side}, right={Read(97)}");
+                Assert.IsFalse(library.UsingSphereShadow);
+                int initial = first.LastSubmission.Order;
+                library.shadowDirection = Vector3.forward;
+                library.shadowDistance = 1.5f;
+                library.shadowStrength = .65f;
+                library.shadowCaster = collider;
+                IEnumerator Check(bool active, float factor, float sideFactor = 1f)
+                {
+                    yield return null;
+                    yield return null;
+                    var changed = Sample();
+                    var control = Read(31);
+                    Assert.AreEqual(active, library.UsingSphereShadow);
+                    Assert.AreEqual(front.r * factor, changed.r, .005f);
+                    Assert.AreEqual(side.r * sideFactor, control.r, .005f);
+                    Assert.AreEqual(front.a, changed.a, .001f);
+                    Assert.AreEqual(side.a, control.a, .001f);
+                    Assert.AreSame(first, library.Current);
+                    Assert.AreEqual(initial, first.LastSubmission.Order);
+                    Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_SPHERE_SHADOW"));
+                }
+                yield return Check(true, .35f);
+                caster.transform.position = new Vector3(-.4f, 0, 1.5f);
+                yield return Check(true, 1f, .35f);
+                caster.transform.position = new Vector3(.2f, 0, 2.5f);
+                yield return Check(true, 1f);
+                library.shadowDirection = Vector3.back * 3f;
+                yield return Check(true, .35f);
+                library.shadowDistance = .3f;
+                yield return Check(true, 1f);
+                library.shadowDistance = 1.5f;
+                collider.enabled = false;
+                yield return Check(false, 1f);
+                collider.enabled = true;
+                library.shadowDirection = Vector3.zero;
+                yield return Check(false, 1f);
+                library.shadowDirection = Vector3.back;
+                library.shadowStrength = float.NaN;
+                yield return Check(false, 1f);
+                library.shadowStrength = .65f;
+                yield return Check(true, .35f);
+                renderer.questSplatBudget = 1;
+                yield return WaitFor(() => first.LastSubmission.Budget == 1 && first.ProxyCount == 1);
+                var shadedProxy = Sample();
+                Assert.IsTrue(library.UsingSphereShadow);
+                library.shadowCaster = null;
+                yield return null;
+                yield return null;
+                var proxy = Sample();
+                Assert.Greater(proxy.r, .8f);
+                Assert.AreEqual(proxy.r * .35f, shadedProxy.r, .005f);
+                Assert.AreEqual(proxy.a, shadedProxy.a, .001f);
+                Assert.IsFalse(library.UsingSphereShadow);
+            }
+            finally { Object.Destroy(caster); }
+        }
+
+        [UnityTest]
+        public IEnumerator SphereShadowCombinesWithDirectionalColorAndClearsOnUnsupportedEffects()
+        {
+            AddHarmonics(red, red);
+            library.initialFile = red;
+            library.useDirectionalColors = true;
+            library.useDirectionalColorsInEffectsAndPortals = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            var caster = new GameObject("Harmonic occluder");
+            try
+            {
+                caster.transform.position = Vector3.forward * 1.5f;
+                var collider = caster.AddComponent<SphereCollider>();
+                collider.radius = .1f;
+                library.shadowCaster = collider;
+                library.shadowDirection = Vector3.forward;
+                library.shadowStrength = .5f;
+                library.shadowDistance = 1f;
+                yield return null;
+                yield return null;
+                Assert.IsTrue(library.UsingDirectionalColors && library.UsingSphereShadow);
+                Assert.AreEqual(.5f, Sample().g, .02f);
+                material.shader = Shader.Find("SplatXR/SplatEffectPulse");
+                material.SetFloat("_EffectActive", 0);
+                yield return null;
+                yield return null;
+                Assert.IsFalse(library.UsingSphereShadow);
+                Assert.IsTrue(library.UsingDirectionalColors);
+                Assert.Greater(Sample().g, .9f);
+                material.shader = Shader.Find("SplatXR/SplatShader");
+                yield return null;
+                yield return null;
+                Assert.IsTrue(library.UsingSphereShadow);
+                Assert.AreEqual(.5f, Sample().g, .02f);
+                caster.SetActive(false);
+                yield return null;
+                yield return null;
+                Assert.IsFalse(library.UsingSphereShadow);
+                Assert.Greater(Sample().g, .9f);
+            }
+            finally { Object.Destroy(caster); }
         }
 
         [UnityTest]
@@ -1447,6 +1594,14 @@ namespace SplatXR.Tests
                             }
                         }
                         Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_DIRECTIONAL"));
+                        // The portal commands refuse a camera which also sees
+                        // other layers. An attempted draw must not report SH.
+                        eyes[0].cullingMask = ~0;
+                        first.Render(camera, material, scene.transform, 0, 0, false,
+                            default, default, default, 0, 0, trimEdges: true,
+                            portalLeft: eyes[0], portalRight: eyes[1], queuePortal: true);
+                        Assert.IsFalse(first.UsingDirectionalColors, mode + " rejected");
+                        eyes[0].cullingMask = 1 << scene.layer;
                     }
                 }
             }

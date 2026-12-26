@@ -71,6 +71,24 @@ StructuredBuffer<uint> _SplatOrder;
 float _SplatBackdropStartSq;
 #if defined(SPLATXR_PACKED)
 float _SplatFilterReferenceHeight;
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_SPHERE_SHADOW)
+#define SPLATXR_SPHERE_ACTIVE
+float4 _SplatShadowSphere; // world center, inverse radius
+float4 _SplatShadowRay;    // direction of incoming light, strength
+float _SplatShadowReach;   // inverse maximum distance
+float SplatShadowFactor(float3 center)
+{
+    // At each original or proxy center, project the sphere along a
+    // directional light ray. Fade the rim and both ends of the volume.
+    float3 delta = center - _SplatShadowSphere.xyz;
+    float depth = dot(delta, _SplatShadowRay.xyz);
+    float3 offset = (delta - depth * _SplatShadowRay.xyz) * _SplatShadowSphere.w;
+    float shade = saturate(2.0 * (1.0 - dot(offset, offset)));
+    shade *= saturate(depth * _SplatShadowSphere.w);
+    shade *= saturate(4.0 - 4.0 * depth * _SplatShadowReach);
+    return 1.0 - _SplatShadowRay.w * shade * shade * (3.0 - 2.0 * shade);
+}
+#endif
 #endif
 #if defined(SPLATXR_DENSE_PROXIES) || (defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL))
 uint _SplatOriginalCount;
@@ -542,6 +560,9 @@ v2f vert (appdata v)
         color = SplatRayColor(splatIndex, worldCenter.xyz);
     #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
+    #if defined(SPLATXR_SPHERE_ACTIVE)
+    o.colorOpacity.rgb *= SplatShadowFactor(worldCenter.xyz);
+    #endif
 
     return o;
 }

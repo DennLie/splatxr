@@ -38,6 +38,16 @@ namespace SplatXR
         public bool HasDirectionalColors => Current?.HasDirectionalColors == true;
         public bool UsingDirectionalColors => Current?.UsingDirectionalColors == true;
         public string DirectionalColorWarning { get; private set; }
+        [Tooltip("Optional moving sphere that casts a soft shadow on the packed base scan. A single analytic occluder, independent of Unity shadow maps.")]
+        public SphereCollider shadowCaster;
+        [Tooltip("World-space direction in which light travels, away from the source.")]
+        public Vector3 shadowDirection = Vector3.down;
+        [Min(.001f), Tooltip("Maximum shadow length from the sphere center in world units.")]
+        public float shadowDistance = 1.5f;
+        [Range(0, 1), Tooltip("Fraction of the graded RGB removed inside the shadow. Opacity stays unchanged.")]
+        public float shadowStrength = .55f;
+        public bool UsingSphereShadow => Current?.UsingSphereShadow == true;
+
         [Min(.05f), Tooltip("Soft main-thread upload budget per frame. GPU allocation and one 16K record chunk can take longer.")]
         public float uploadBudgetMs = 1f;
         [Tooltip("Called with the new file name once its first selection is ready. Use to switch matching scene content.")]
@@ -354,6 +364,7 @@ namespace SplatXR
                         candidate.AllowDetailViews = usePreparedDetailViews;
                         candidate.AllowDirectionalColors = useDirectionalColors;
                         candidate.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
+                        candidate.SetSphereShadow(shadowCaster, shadowDirection, shadowDistance, shadowStrength);
                         candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                     }
@@ -389,6 +400,7 @@ namespace SplatXR
                 Current.AllowDetailViews = usePreparedDetailViews;
                 Current.AllowDirectionalColors = useDirectionalColors;
                 Current.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
+                Current.SetSphereShadow(shadowCaster, shadowDirection, shadowDistance, shadowStrength);
                 Current.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                 owner.DrawQuest(Current, camera, source, left, right);
             }

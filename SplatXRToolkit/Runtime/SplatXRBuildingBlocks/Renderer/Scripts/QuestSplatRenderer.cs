@@ -74,6 +74,10 @@ namespace SplatXR
         private static readonly int BackdropId = Shader.PropertyToID("_SplatBackdropStartSq");
         private static readonly int FilterHeightId = Shader.PropertyToID("_SplatFilterReferenceHeight");
         private static readonly int CorrectShapeId = Shader.PropertyToID("_SplatCorrectShape");
+        private const string SphereKeyword = "SPLATXR_SPHERE_SHADOW";
+        private static readonly int SphereId = Shader.PropertyToID("_SplatShadowSphere");
+        private static readonly int SphereRayId = Shader.PropertyToID("_SplatShadowRay");
+        private static readonly int SphereReachId = Shader.PropertyToID("_SplatShadowReach");
         private static readonly int OriginalCountId = Shader.PropertyToID("_SplatOriginalCount");
         private const string PulseShader = "SplatXR/SplatEffectPulse";
         private static readonly int InflationId = Shader.PropertyToID("_InflationIntensity");
@@ -144,6 +148,29 @@ namespace SplatXR
         private bool hasDirectionalKeyword;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
+        internal bool UsingSphereShadow { get; private set; }
+        private bool hasShadow;
+
+        // Direction points from the light toward receivers. Unity scales a
+        // SphereCollider by the largest absolute axis. Capture world-space
+        // state on the main thread without a Physics.SyncTransforms call.
+        internal void SetSphereShadow(SphereCollider caster, Vector3 direction, float distance, float strength)
+        {
+            hasShadow = false;
+            if (!baseShader || !Packed || !caster || !caster.enabled || !caster.gameObject.activeInHierarchy ||
+                !float.IsFinite(distance) || distance < .001f || !float.IsFinite(strength) || strength <= 0 ||
+                !float.IsFinite(direction.sqrMagnitude) || direction.sqrMagnitude < 1e-8f) return;
+            var t = caster.transform;
+            var origin = t.TransformPoint(caster.center);
+            var scale = t.lossyScale;
+            float radius = caster.radius * Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+            if (!float.IsFinite(origin.sqrMagnitude) || !float.IsFinite(radius) || radius < .0001f) return;
+            var ray = direction.normalized;
+            properties.SetVector(SphereId, new Vector4(origin.x, origin.y, origin.z, 1f / radius));
+            properties.SetVector(SphereRayId, new Vector4(ray.x, ray.y, ray.z, Mathf.Clamp01(strength)));
+            properties.SetFloat(SphereReachId, 1f / distance);
+            hasShadow = true;
+        }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
         private QuestPortalCommands portalCommands;
@@ -729,7 +756,12 @@ namespace SplatXR
             if (saved && next.Motion.Kind == Effect.Static && next.SameStaticView(beforePulse))
                 return PulseHistory.Restore;
             if (next.Motion.Kind != Effect.Pulse || lastView.Motion.Kind != Effect.Static ||
-                lastView.Detail != null || orderMotion.Kind != Effect.Static) return PulseHistory.None;
+                lastView.Detail != null) return PulseHistory.None;
+            // Another pulse can supersede an already completed restore before
+            // that static order is displayed. The worker has restored its
+            // own input history even if the visible order is still pulsing.
+            if (orderMotion.Kind != Effect.Static && lastView.History != PulseHistory.Restore)
+                return PulseHistory.None;
             var atRest = next;
             atRest.Motion = default;
             atRest.Padding = lastView.Padding;
@@ -748,6 +780,8 @@ namespace SplatXR
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false)
         {
+            UsingDirectionalColors = false;
+            UsingSphereShadow = false;
             if (!Ready) { scanPass?.Detach(); portalCommands?.Detach(); return; }
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
@@ -1065,7 +1099,6 @@ namespace SplatXR
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
                 (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
-            UsingDirectionalColors = false;
             if (!submit || SubmittedCount == 0)
             {
                 scanPass?.Detach();
@@ -1119,18 +1152,22 @@ namespace SplatXR
                 if (Packed)
                     properties.SetFloat(FilterHeightId, (baseShader && !pair) || matchViewFilter
                         ? Mathf.Clamp(filterReferenceHeight, 0, 8192) : 0);
+                bool directional = false;
+                bool shadow = baseShader && Packed && hasShadow;
                 if (hasDirectionalKeyword)
                 {
                     // Portal cameras share the buffer and basis. The shader takes its eye
                     // position from the current camera, including both offscreen draws.
-                    UsingDirectionalColors = Packed && AllowDirectionalColors &&
+                    directional = Packed && AllowDirectionalColors &&
                         ((baseShader && !pair) || ExtendDirectionalColors) && harmonicBuffer != null &&
                         harmonicBuffer.SetBasis(properties, transform.worldToLocalMatrix, source.GetFloat(ScaleId));
-                    if (UsingDirectionalColors) material.EnableKeyword(QuestHarmonicBuffer.Keyword);
+                    if (directional) material.EnableKeyword(QuestHarmonicBuffer.Keyword);
                     else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
                 }
                 if (baseShader)
                 {
+                    if (shadow) material.EnableKeyword(SphereKeyword);
+                    else material.DisableKeyword(SphereKeyword);
                     if (Packed)
                         properties.SetFloat(CorrectShapeId, !pair && correctSplatShape ? 1f : 0f);
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
@@ -1153,7 +1190,7 @@ namespace SplatXR
                     scanPass ??= new QuestScanPass();
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties, instances))
                     {
-                        RecordSubmission(1, true);
+                        RecordSubmission(1, true, directional, shadow);
                         return;
                     }
                 }
@@ -1162,22 +1199,24 @@ namespace SplatXR
                 {
                     portalCommands ??= new QuestPortalCommands();
                     if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances))
-                        RecordSubmission(2, false);
+                        RecordSubmission(2, false, directional, shadow);
                     return;
                 }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                RecordSubmission(1, false);
+                RecordSubmission(1, false, directional, shadow);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                    RecordSubmission(2, false);
+                    RecordSubmission(2, false, directional, shadow);
                 }
             }
         }
 
-        private void RecordSubmission(int passes, bool scanPass)
+        private void RecordSubmission(int passes, bool scanPass, bool directional, bool shadow)
         {
+            UsingDirectionalColors = directional;
+            UsingSphereShadow = shadow;
             LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                 AppliedSplatBudget, scanPass);
         }
