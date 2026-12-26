@@ -52,6 +52,8 @@ namespace SplatXR
         private readonly QuestLodPlanner planner;
         public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
+        internal void SavePulseHistory() => planner?.SavePulseHistory();
+        internal void RestorePulseHistory() => planner?.RestorePulseHistory();
         public float EstimatedPixels => planner?.EstimatedPixels ?? 0;
         public bool OverBudget => planner?.OverBudget ?? false;
 

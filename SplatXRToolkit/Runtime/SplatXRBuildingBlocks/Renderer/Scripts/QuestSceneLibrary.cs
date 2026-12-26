@@ -31,6 +31,8 @@ namespace SplatXR
 
         [Tooltip("Use an optional .sxrh companion with directional colors on the packed base shader. Reload if it was not preloaded.")]
         public bool useDirectionalColors;
+        [Tooltip("Keep view-dependent colors on packed effect shaders and both portal views when directional colors are enabled.")]
+        public bool useDirectionalColorsInEffectsAndPortals;
         [Tooltip("Load the optional directional color table even when starting with static colors.")]
         public bool preloadDirectionalColors;
         public bool HasDirectionalColors => Current?.HasDirectionalColors == true;
@@ -351,6 +353,7 @@ namespace SplatXR
                         if (candidate.SplatShader != shader) candidate.SplatShader = shader;
                         candidate.AllowDetailViews = usePreparedDetailViews;
                         candidate.AllowDirectionalColors = useDirectionalColors;
+                        candidate.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
                         candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                     }
@@ -385,6 +388,7 @@ namespace SplatXR
                 if (Current.SplatShader != shader) Current.SplatShader = shader;
                 Current.AllowDetailViews = usePreparedDetailViews;
                 Current.AllowDirectionalColors = useDirectionalColors;
+                Current.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
                 Current.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                 owner.DrawQuest(Current, camera, source, left, right);
             }

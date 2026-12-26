@@ -36,6 +36,11 @@ namespace SplatXR
             maxAxis = Math.Max(fx, fy);
         }
 
+        // The same culling matrix can still have a different optical center.
+        internal bool SameProjection(in QuestLodEye other) =>
+            clip.Equals(other.clip) && offset.Equals(other.offset) && detail.Equals(other.detail) &&
+            fx == other.fx && fy == other.fy && focalY == other.focalY;
+
         // Both projection paths use the same frustum and radial weights.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private float Weight(float px, float py, float depth, float dx, float dy, float extent, in QuestLodView view)
@@ -230,6 +235,21 @@ namespace SplatXR
             choices = new Choice[cells.Length];
             heap = new Step[cells.Length];
             ResetLevels();
+        }
+
+        private sbyte[] beforePulse;
+
+        // Replay the inputs, not the result of the last refinement. A second
+        // retention bonus on its output can change a budget-limited selection.
+        internal void SavePulseHistory()
+        {
+            beforePulse ??= new sbyte[choices.Length];
+            for (int i = 0; i < choices.Length; ++i) beforePulse[i] = choices[i].Previous;
+        }
+
+        internal void RestorePulseHistory()
+        {
+            for (int i = 0; i < choices.Length; ++i) choices[i].Level = beforePulse[i];
         }
 
         private void ResetLevels()

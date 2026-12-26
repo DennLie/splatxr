@@ -1164,7 +1164,7 @@ namespace SplatXR.Tests
 
         // The center of the test scene is the second packed record. The first
         // record has zero base RGB so using source indices would fail this check.
-        private string AddHarmonics(string sceneName, string parent, bool reflect = false)
+        private string AddHarmonics(string sceneName, string parent, bool reflect = false, bool stereo = false)
         {
             string path = Path.ChangeExtension(Path.Combine(library.FolderPath, sceneName), ".sxrh");
             using var input = File.OpenRead(Path.Combine(library.FolderPath, parent));
@@ -1177,8 +1177,9 @@ namespace SplatXR.Tests
                 data[i].W = 0x7b808080;
             }
             // +/-1 in the first-order Z coefficient, with a 1/16 step.
-            data[1].X = 0x80807080;
-            data[2].X = 0x80809080;
+            // The stereo probe instead varies with X at one fixed world point.
+            data[1].X = stereo ? 0x80108080u : 0x80807080u;
+            data[2].X = stereo ? 0x80F08080u : 0x80809080u;
             using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
             created.Add(path);
             QuestSplatHarmonics.Write(output, source.ContentId, 2, 1,
@@ -1259,6 +1260,209 @@ namespace SplatXR.Tests
             Assert.IsNull(library.DirectionalColorWarning);
             Assert.IsFalse(library.HasDirectionalColors);
             Assert.IsNull(library.LastError);
+        }
+
+        [UnityTest]
+        public IEnumerator PulseAtRestRestoresTheStableChoiceButMotionReplans()
+        {
+            // The first cell is slightly farther away at the origin. Show it
+            // alone first to keep it fine via hysteresis. The third cell
+            // enters the near plane guard during Pulse, forcing all three coarse.
+            material.shader = Shader.Find("SplatXR/SplatEffectPulse");
+            material.SetFloat("_EffectActive", 0);
+            material.SetFloat("_EffectTime", .25f);
+            material.SetFloat("_InflationIntensity", .5f);
+            camera.fieldOfView = 85;
+            camera.nearClipPlane = .3f;
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            var centers = new[] { Vector3.forward * 2f, new Vector3(.55f, 0, 1.85f), Vector3.forward * .27f };
+            var cells = new QuestLodCell[3];
+            var ids = new int[768];
+            var positions = new Vector3[768];
+            var colors = new Vector3[768];
+            var alpha = new float[768];
+            var a = new Vector3[768];
+            var b = new Vector3[768];
+            var proxies = new QuestSplatData[252];
+            for (int c = 0; c < centers.Length; ++c)
+            {
+                cells[c] = new QuestLodCell(c * 256, 256, c * 84);
+                float variance = c == 2 ? .000001f : .0025f;
+                for (int i = c * 256; i < (c + 1) * 256; ++i)
+                {
+                    ids[i] = i;
+                    positions[i] = centers[c] + (i % 2 == 0 ? .05f : -.05f) * Vector3.right;
+                    colors[i] = Vector3.right;
+                    alpha[i] = 1;
+                    a[i] = new Vector3(variance, 0, 0);
+                    b[i] = new Vector3(variance, 0, variance);
+                }
+                for (int j = 0; j < 84; ++j)
+                    proxies[c * 84 + j] = new QuestSplatData(centers[c], j < 80 ? Vector3.right : Vector3.up,
+                        1f, a[c * 256], b[c * 256]);
+            }
+            var tree = new QuestLodTree(ids, cells, proxies);
+            using var gpu = new QuestSplatRenderer(material, ids.Length, true, tree);
+            Assert.IsTrue(gpu.Prepare(default, positions, colors, alpha, a, b, 0));
+
+            IEnumerator Order(float x, bool pulse, int count, int channel = -1, int limit = 20, bool isolate = false)
+            {
+                int version = gpu.LastSubmission.Order;
+                camera.transform.position = x * Vector3.right;
+                material.SetFloat("_EffectActive", pulse ? 1f : 0f);
+                yield return WaitFor(() =>
+                {
+                    gpu.Render(camera, material, scene.transform, 0, 0, isolate,
+                        centers[0] - Vector3.one * .05f, centers[0] + Vector3.one * .05f, default,
+                        limit, 0, stabilizeLod: true, skipPixelEstimate: true);
+                    return gpu.LastSubmission.Order != version;
+                });
+                Assert.AreEqual(limit, gpu.LastSubmission.Budget);
+                Assert.AreEqual(count, gpu.LastSubmission.Splats);
+                Assert.AreEqual(count, gpu.ProxyCount);
+                if (channel >= 0)
+                {
+                    Color c = Sample();
+                    Assert.Greater(c[channel], .8f, $"order={gpu.LastSubmission.Order}, x={x}, pulse={pulse}, color={c}");
+                    Assert.Less(c[1 - channel], .1f);
+                }
+                yield return null;
+            }
+
+            yield return Order(0, false, 16, 0, isolate: true);
+            yield return Order(0, false, 20, 0);
+            for (int i = 0; i < 3; ++i)
+            {
+                yield return Order(0, true, 12);
+                yield return Order(0, false, 20, 0);
+            }
+            yield return Order(0, true, 12);
+            yield return Order(.001f, false, 20, 1);
+            yield return Order(-.45f, true, 8, limit: 8);
+            yield return Order(0, false, 8, 1, 8);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsCanFollowPackedEffectMaterials()
+        {
+            AddHarmonics(red, red);
+            library.initialFile = red;
+            library.useDirectionalColors = true;
+            library.useDirectionalColorsInEffectsAndPortals = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .9f);
+            var first = library.Current;
+            foreach (string effect in new[] { "Pulse", "RadialReveal", "Disintegrate", "DigitalRain", "Grow" })
+            {
+                material.shader = Shader.Find("SplatXR/SplatEffect" + effect);
+                material.SetFloat("_EffectActive", 0);
+                material.SetFloat("_EffectTime", 0);
+                yield return null;
+                yield return null;
+                Assert.IsTrue(library.UsingDirectionalColors, effect);
+                Assert.Greater(Sample().g, .9f, effect);
+                Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_DIRECTIONAL"));
+                library.useDirectionalColors = false;
+                yield return null;
+                yield return null;
+                Assert.IsFalse(library.UsingDirectionalColors);
+                Assert.Greater(Sample().r, .9f, effect);
+                library.useDirectionalColors = true;
+                library.useDirectionalColorsInEffectsAndPortals = false;
+                yield return null;
+                yield return null;
+                Assert.IsFalse(library.UsingDirectionalColors);
+                Assert.Greater(Sample().r, .9f, effect);
+                library.useDirectionalColorsInEffectsAndPortals = true;
+            }
+            material.shader = Shader.Find("SplatXR/SplatEffectPulse");
+            material.SetFloat("_EffectActive", 1f);
+            material.SetFloat("_EffectTime", .25f);
+            material.SetFloat("_InflationIntensity", .1f);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .7f);
+            Assert.AreSame(first, library.Current);
+            Assert.AreEqual(1, changes.Count);
+        }
+
+        [UnityTest]
+        public IEnumerator HarmonicsCanFollowBothPortalCameras()
+        {
+            AddHarmonics(red, red, stereo: true);
+            library.initialFile = red;
+            library.useDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.UsingDirectionalColors && Sample().g > .15f);
+            var first = library.Current;
+            var old = RenderTexture.active;
+            var eyes = new Camera[2];
+            try
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Portal eye").AddComponent<Camera>();
+                    eye.transform.SetParent(camera.transform, false);
+                    eye.transform.localPosition = (i == 0 ? Vector3.left : Vector3.right) * .03f;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.cullingMask = 1 << scene.layer;
+                    eye.clearFlags = CameraClearFlags.SolidColor;
+                    eye.backgroundColor = Color.black;
+                    eye.targetTexture = new RenderTexture(target.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                foreach (bool extended in new[] { false, true, false })
+                {
+                    library.useDirectionalColorsInEffectsAndPortals = extended;
+                    yield return null;
+                    yield return null;
+                    foreach (string mode in new[] { "SplatShader", "SplatEffectRadialReveal" })
+                    {
+                        material.shader = Shader.Find("SplatXR/" + mode);
+                        first.SplatShader = material.shader;
+                        if (mode != "SplatShader")
+                        {
+                            material.SetFloat("_EffectActive", 1f);
+                            material.SetFloat("_EffectTime", 1f);
+                        }
+                        first.Render(camera, material, scene.transform, 0, 0, false,
+                            default, default, default, 0, 0, trimEdges: true,
+                            portalLeft: eyes[0], portalRight: eyes[1], queuePortal: true);
+                        Assert.AreEqual(extended, first.UsingDirectionalColors, mode);
+                        Assert.AreEqual(2, first.LastSubmission.Passes);
+                        foreach (var eye in eyes)
+                        {
+                            eye.Render();
+                            RenderTexture.active = eye.targetTexture;
+                            pixel.ReadPixels(new Rect(64, 64, 1, 1), 0, 0);
+                            var c = pixel.GetPixel(0, 0);
+                            if (extended)
+                            {
+                                Assert.Greater(c.r, .10f, mode);
+                                Assert.Greater(c.g, .10f, mode);
+                                Assert.Greater(eye == eyes[0] ? c.r - c.g : c.g - c.r, .04f, mode);
+                            }
+                            else
+                            {
+                                Assert.Greater(c.r, .8f, mode);
+                                Assert.Less(c.g, .1f, mode);
+                            }
+                        }
+                        Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_DIRECTIONAL"));
+                    }
+                }
+            }
+            finally
+            {
+                RenderTexture.active = old;
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    eye.enabled = false;
+                    var texture = eye.targetTexture;
+                    eye.targetTexture = null;
+                    Object.Destroy(eye.gameObject);
+                    if (texture) Object.Destroy(texture);
+                }
+            }
         }
 
         [UnityTest]

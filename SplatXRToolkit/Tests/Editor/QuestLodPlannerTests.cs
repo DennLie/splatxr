@@ -10,6 +10,52 @@ namespace SplatXR.Tests
             new QuestLodCell(0, 64, 0), new QuestLodCell(64, 64, 21)
         };
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PulseHistoryRestoresInputsWithoutHidingOtherViews(bool skip)
+        {
+            var clip = Matrix4x4.identity;
+            clip.SetRow(3, new Vector4(0, 0, 1, 0));
+            var projection = Matrix4x4.identity;
+            var eye = new QuestLodEye(clip, projection);
+            Assert.IsTrue(eye.SameProjection(new QuestLodEye(clip, projection)));
+            projection.m02 = .00001f;
+            Assert.IsFalse(eye.SameProjection(new QuestLodEye(clip, projection)));
+            var view = new QuestLodView
+            {
+                Near = .05f, Far = 100f, HalfSize = new Vector2(32f, 32f),
+                SplatBudget = 5, StabilizeLod = true, SkipPixelEstimate = skip, Left = eye
+            };
+            var planner = new QuestLodPlanner(Cells, 128, new Vector4[2]);
+            int First(float depth)
+            {
+                planner.Begin(view, Matrix4x4.identity);
+                planner.Consider(0, new Bounds(new Vector3(0, 0, depth), .05f * Vector3.one), Matrix4x4.identity, true, false);
+                planner.Consider(1, new Bounds(Vector3.forward, .05f * Vector3.one), Matrix4x4.identity, true, false);
+                planner.Refine();
+                Assert.IsTrue(planner.Range(0, out _, out int count, out _));
+                return count;
+            }
+
+            Assert.AreEqual(4, First(.9f));
+            Assert.AreEqual(4, First(1.18f));
+            planner.SavePulseHistory();
+            Assert.AreEqual(1, First(3f));
+            Assert.AreEqual(1, First(1.18f));
+            planner.RestorePulseHistory();
+            Assert.AreEqual(4, First(1.18f));
+            Assert.AreEqual(1, First(3f));
+            planner.SavePulseHistory();
+            Assert.AreEqual(1, First(.9f));
+            // The seeded view lost its refinement. The saved input was
+            // still fine, so this near tie distinguishes input from output.
+            planner.RestorePulseHistory();
+            Assert.AreEqual(4, First(1.18f));
+            planner.RestorePulseHistory();
+            view.ResetHistory = true;
+            Assert.AreEqual(1, First(1.18f));
+        }
+
         [TestCase(511, 1)]
         [TestCase(512, 1)]
         [TestCase(1025, 65)]

@@ -72,7 +72,7 @@ float _SplatBackdropStartSq;
 #if defined(SPLATXR_PACKED)
 float _SplatFilterReferenceHeight;
 #endif
-#if defined(SPLATXR_DENSE_PROXIES) || (defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL))
+#if defined(SPLATXR_DENSE_PROXIES) || (defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL))
 uint _SplatOriginalCount;
 #endif
 float4x4 _SplatLocalToWorld;
@@ -152,7 +152,7 @@ float _SplatEncodedScan;
 #endif
 #endif
 
-#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL)
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL)
 #define SPLATXR_DIRECTIONAL_ACTIVE
 // SXRH stores real SH in channel-major order. Each palette block has
 // 15 biased signed bytes and one shared exponent in the last byte.

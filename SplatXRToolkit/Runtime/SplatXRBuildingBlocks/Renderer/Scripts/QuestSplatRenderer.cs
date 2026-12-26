@@ -140,6 +140,8 @@ namespace SplatXR
         private bool baseShader;
         private readonly QuestHarmonicBuffer harmonicBuffer;
         internal bool AllowDirectionalColors { get; set; }
+        internal bool ExtendDirectionalColors { get; set; }
+        private bool hasDirectionalKeyword;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
@@ -189,6 +191,7 @@ namespace SplatXR
         private void SetShaderMode(Shader shader)
         {
             shaderEffect = ShaderEffect(shader);
+            hasDirectionalKeyword = shader && shader.keywordSpace.FindKeyword(QuestHarmonicBuffer.Keyword).isValid;
             baseShader = shader == Shader.Find("SplatXR/SplatShader");
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
@@ -624,6 +627,10 @@ namespace SplatXR
             }
         }
 
+        private enum PulseHistory { None, Save, Restore }
+        private View beforePulse;
+        private bool canRestorePulse;
+
         private struct View
         {
             public Matrix4x4 Matrix, Left, Right;
@@ -634,6 +641,15 @@ namespace SplatXR
             public float Padding;
             public QuestLodView Lod;
             public QuestDetailView Detail;
+            public PulseHistory History;
+
+            // Matches accepts small movement for normal order reuse. A pulse
+            // round trip requires exactly the same camera and allocation inputs.
+            public bool SameStaticView(in View other) =>
+                Matches(other) && Matrix.Equals(other.Matrix) && Eye.Equals(other.Eye) &&
+                Left.Equals(other.Left) && Lod.Left.SameProjection(other.Lod.Left) &&
+                (!Stereo || (Right.Equals(other.Right) && Lod.Right.SameProjection(other.Lod.Right))) &&
+                Lod.HalfSize.Equals(other.Lod.HalfSize);
 
             // Both current frusta have already been checked. Turning in
             // place and cap changes that select the same IDs leave sort keys intact.
@@ -698,6 +714,29 @@ namespace SplatXR
                 Lod.SkipPixelEstimate == other.Lod.SkipPixelEstimate &&
                 Lod.HalfSize == other.Lod.HalfSize && Lod.Near == other.Lod.Near && Lod.Far == other.Lod.Far &&
                 Crop == other.Crop && (!Crop || (CropMin == other.CropMin && CropMax == other.CropMax && Rotation == other.Rotation));
+        }
+
+        // Called only when queuing a new selection. The history is valid across
+        // exactly one pulse order, with no view, policy or budget change. A second
+        // order during movement invalidates it. Only the worker touches the levels.
+        private PulseHistory PlanPulse(in View next)
+        {
+            bool saved = canRestorePulse;
+            canRestorePulse = false;
+            if (!LodActive || !hasView || !HasOrder || TemporaryCoverage || requireLive ||
+                next.Crop || next.Portal || !next.Lod.StabilizeLod || next.Detail != null ||
+                (detailViews != null && AllowDetailViews)) return PulseHistory.None;
+            if (saved && next.Motion.Kind == Effect.Static && next.SameStaticView(beforePulse))
+                return PulseHistory.Restore;
+            if (next.Motion.Kind != Effect.Pulse || lastView.Motion.Kind != Effect.Static ||
+                lastView.Detail != null || orderMotion.Kind != Effect.Static) return PulseHistory.None;
+            var atRest = next;
+            atRest.Motion = default;
+            atRest.Padding = lastView.Padding;
+            if (!atRest.SameStaticView(lastView)) return PulseHistory.None;
+            beforePulse = lastView;
+            canRestorePulse = true;
+            return PulseHistory.Save;
         }
 
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
@@ -991,6 +1030,7 @@ namespace SplatXR
                 }
                 startedAt = now;
                 view.InverseCropRotation = crop ? Quaternion.Inverse(Quaternion.Euler(rotation)) : Quaternion.identity;
+                view.History = PlanPulse(view);
                 lastView = view;
                 hasView = true;
                 pending = Task.Run(Select);
@@ -1079,15 +1119,18 @@ namespace SplatXR
                 if (Packed)
                     properties.SetFloat(FilterHeightId, (baseShader && !pair) || matchViewFilter
                         ? Mathf.Clamp(filterReferenceHeight, 0, 8192) : 0);
+                if (hasDirectionalKeyword)
+                {
+                    // Portal cameras share the buffer and basis. The shader takes its eye
+                    // position from the current camera, including both offscreen draws.
+                    UsingDirectionalColors = Packed && AllowDirectionalColors &&
+                        ((baseShader && !pair) || ExtendDirectionalColors) && harmonicBuffer != null &&
+                        harmonicBuffer.SetBasis(properties, transform.worldToLocalMatrix, source.GetFloat(ScaleId));
+                    if (UsingDirectionalColors) material.EnableKeyword(QuestHarmonicBuffer.Keyword);
+                    else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
+                }
                 if (baseShader)
                 {
-                    if (!pair && AllowDirectionalColors && harmonicBuffer != null &&
-                        harmonicBuffer.SetBasis(properties, transform.worldToLocalMatrix, source.GetFloat(ScaleId)))
-                    {
-                        material.EnableKeyword(QuestHarmonicBuffer.Keyword);
-                        UsingDirectionalColors = true;
-                    }
-                    else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
                     if (Packed)
                         properties.SetFloat(CorrectShapeId, !pair && correctSplatShape ? 1f : 0f);
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
@@ -1141,6 +1184,7 @@ namespace SplatXR
 
         private void ClearOrder()
         {
+            canRestorePulse = false;
             displayedDetail = null;
             TemporaryCoverage = false;
             orderCount = orderProxyCount = 0;
@@ -1230,10 +1274,14 @@ namespace SplatXR
             return new Bounds(center, width * 2);
         }
 
-        private int SelectLive(in View snapshot) =>
-            selection.Select(snapshot.Matrix, snapshot.Eye, left, snapshot.Stereo ? right : null,
+        private int SelectLive(in View snapshot)
+        {
+            if (snapshot.History == PulseHistory.Save) selection.SavePulseHistory();
+            else if (snapshot.History == PulseHistory.Restore) selection.RestorePulseHistory();
+            return selection.Select(snapshot.Matrix, snapshot.Eye, left, snapshot.Stereo ? right : null,
                 snapshot.Padding, snapshot.Crop, snapshot.CropMin, snapshot.CropMax,
                 snapshot.InverseCropRotation, snapshot.Lod, snapshot.PreciseDistance, snapshot.Motion.RadiusScale);
+        }
 
         private int PrepareReserve()
         {
