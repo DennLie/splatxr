@@ -80,6 +80,7 @@ namespace SplatXR
             var prior = camouflageTexture;
             if (prior != null && prior.width == size.x && prior.height == size.y)
             {
+                if (!prior.IsCreated() && !prior.Create()) return false;
                 if (PortalMaterial.GetTexture(EyeSlot) != prior)
                     PortalMaterial.SetTexture(EyeSlot, prior);
                 return true;

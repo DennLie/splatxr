@@ -29,6 +29,8 @@ namespace SplatXR
         public bool questRequireBuffered;
         [Tooltip("Built-in only. Draw exclusively to an assigned pair of mono portal cameras. Invalid configurations hide splats and disable mesh fallback.")]
         public bool questUsePortalPair;
+        [Tooltip("For a dedicated Built-in portal pair, schedule splats on both cameras before transparent geometry. Both masks must contain only this layer.")]
+        public bool questPortalCommands;
         public BlendingPortalCamera questPortalLeft, questPortalRight;
         private bool BufferedOnly => questRequireBuffered || questUsePortalPair;
         private bool deferPortal;
@@ -49,8 +51,10 @@ namespace SplatXR
         public bool questTrimEdges;
         [Tooltip("Filter very thin projections in the packed base shader. Can reduce shimmer at the cost of fine detail and extra vertex work.")]
         public bool questFilterThinSplats;
-        [Min(0), Tooltip("Optional minimum image height in pixels for the packed base shader's Gaussian filter. Zero uses the render target. Values above 8192 are clamped. A higher value can reduce blur at low resolution, but may cause shimmer or gaps. Effect shaders and portal pairs keep their own filter size.")]
+        [Min(0), Tooltip("Optional minimum image height in pixels for the packed base shader's Gaussian filter. Zero uses the render target. Values above 8192 are clamped. A higher value can reduce blur at low resolution, but may cause shimmer or gaps. Use Match View Filter to extend it to packed effect and portal draws.")]
         public int questFilterReferenceHeight;
+        [Tooltip("Keep the same minimum Gaussian filter height for packed effect shaders and both portal views. Off preserves their native target filters.")]
+        public bool questMatchViewFilter;
         [Tooltip("Keep small, round splats circular on the packed base path and compensate their opacity. This takes precedence over Filter Thin Splats for the main view. Effects and portal pairs keep their existing projections.")]
         public bool questCorrectSplatShape;
         [Tooltip("Experimental. Assign QuestScanComposite to blend a single static scan in display colors. Requires a linear built-in forward camera with a single-sample stereo array or render texture. Effects, portal pairs and color adjustments use the ordinary path.")]
@@ -103,6 +107,7 @@ namespace SplatXR
         public bool QuestRendererActive => ActiveRenderer != null && ActiveRenderer.Ready;
         // Read after LateUpdate. A retained order may be available even when no draw was queued.
         public QuestSubmission QuestLastSubmission => ActiveRenderer?.LastSubmission ?? default;
+        internal bool PortalQueued(Camera left, Camera right) => ActiveRenderer?.PortalQueued(left, right) == true;
         public int QuestSubmittedCount => ActiveRenderer != null && meshRenderer != null &&
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? ActiveRenderer.SubmittedCount : 0;
         public float QuestSelectionMs => ActiveRenderer?.SelectionMs ?? 0;
@@ -354,6 +359,7 @@ namespace SplatXR
                     questPortalLeft.PortalMaterial != questPortalRight.PortalMaterial ||
                     !questPortalLeft.TryGetBufferedEye(camera, Camera.StereoscopicEye.Left, mask, out left) ||
                     !questPortalRight.TryGetBufferedEye(camera, Camera.StereoscopicEye.Right, mask, out right) ||
+                    (questPortalCommands && (left.cullingMask != mask || right.cullingMask != mask)) ||
                     left == right || left.targetTexture == right.targetTexture ||
                     left.targetTexture.width != right.targetTexture.width ||
                     left.targetTexture.height != right.targetTexture.height)
@@ -457,7 +463,7 @@ namespace SplatXR
                     questPrioritizeLocalDetail, submit,
                     questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                     questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
-                    questCorrectSplatShape, questScanComposite);
+                    questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter);
         }
 
         private void Update()

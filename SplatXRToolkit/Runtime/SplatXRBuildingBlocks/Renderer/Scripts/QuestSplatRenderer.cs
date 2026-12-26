@@ -144,6 +144,9 @@ namespace SplatXR
         internal bool UsingDirectionalColors { get; private set; }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
+        private QuestPortalCommands portalCommands;
+
+        internal bool PortalQueued(Camera left, Camera right) => portalCommands?.Queued(left, right) == true;
         private Shader detailEffect;
         internal bool AllowDetailViews { get; set; }
         internal bool ReuseNearbyDetailOrder { get; set; }
@@ -704,10 +707,11 @@ namespace SplatXR
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
-            Shader scanComposite = null)
+            Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false)
         {
-            if (!Ready) { scanPass?.Detach(); return; }
+            if (!Ready) { scanPass?.Detach(); portalCommands?.Detach(); return; }
             bool pair = portalLeft != null && portalRight != null;
+            if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
             var motion = Motion.Capture(shaderEffect, source);
             var view = new View
@@ -1025,6 +1029,7 @@ namespace SplatXR
             if (!submit || SubmittedCount == 0)
             {
                 scanPass?.Detach();
+                portalCommands?.Detach();
                 return;
             }
             using (DrawMarker.Auto())
@@ -1069,6 +1074,11 @@ namespace SplatXR
                     properties.SetFloat(BackdropId, backdropStart > 0f ? backdropStart * backdropStart : 0f);
                 }
                 else material.DisableKeyword("SPLATXR_TRIM");
+                // Keep the planner in target pixels. With an explicit opt-in, changing
+                // shader or opening the portal need not change the angular filter.
+                if (Packed)
+                    properties.SetFloat(FilterHeightId, (baseShader && !pair) || matchViewFilter
+                        ? Mathf.Clamp(filterReferenceHeight, 0, 8192) : 0);
                 if (baseShader)
                 {
                     if (!pair && AllowDirectionalColors && harmonicBuffer != null &&
@@ -1078,12 +1088,8 @@ namespace SplatXR
                         UsingDirectionalColors = true;
                     }
                     else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
-                    // Only the filter changes. Keep selection and pixel budgets in target pixels.
                     if (Packed)
-                    {
-                        properties.SetFloat(FilterHeightId, pair ? 0 : Mathf.Clamp(filterReferenceHeight, 0, 8192));
                         properties.SetFloat(CorrectShapeId, !pair && correctSplatShape ? 1f : 0f);
-                    }
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
                     else material.DisableKeyword("SPLATXR_FILTER_THIN");
                 }
@@ -1109,6 +1115,13 @@ namespace SplatXR
                     }
                 }
                 scanPass?.Detach();
+                if (pair && queuePortal)
+                {
+                    portalCommands ??= new QuestPortalCommands();
+                    if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances))
+                        RecordSubmission(2, false);
+                    return;
+                }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
                 RecordSubmission(1, false);
                 if (pair)
@@ -1278,6 +1291,7 @@ namespace SplatXR
             // without blocking the main thread or writing to a replacement renderer.
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
+            portalCommands?.Dispose();
             boundsJob?.Discard();
             boundsJob = null;
             foreach (var page in pages) page?.Dispose();

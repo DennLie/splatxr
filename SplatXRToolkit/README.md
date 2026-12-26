@@ -50,6 +50,14 @@ Known issues and performance tips are in the [FAQ](https://splatxr.github.io/doc
 
 **Quest Filter Reference Height** sets a minimum height in pixels for the Gaussian filter in the packed base shader. Zero keeps the current target height. To test a smaller render target, enter the height of your full-resolution view for one eye. A target 1,056 pixels tall and a reference of 1,704 use the same angular filter size as a 1,704-pixel target with the same projection. The target resolution stays unchanged. The value is capped at 8,192. It applies on the next draw to live and prepared selections. Effect shaders, portal pairs, mesh rendering and unpacked draws keep their usual filter size.
 
+**Quest Match View Filter** extends the reference height to packed effects
+and both portal cameras. It is off by default. Turn it on when switching
+to an effect or a smaller portal target produces a sudden blur. The value
+is still a minimum, so larger targets keep their native filter. The two
+views retain their own matrices. No change to ordering, LoD budgets,
+directional color support or the optional thin-splat filter is implied.
+Use one reference height per scene and check close-up details while moving.
+
 A larger reference can preserve contrast in dense layers. It also narrows the minimum filter footprint and the maximum extent of very large splats. Check fine features, gaps and shimmer in motion before enabling it. **Filter Thin Splats** uses the same reference height when both options are enabled. The planner still estimates the original footprint at the target resolution.
 
 If **Pixel Budget (MP)** is zero, enable **Skip Pixel Estimate** on the renderer to reduce CPU work during movement. The planner still chooses and sorts the same splats for both eyes. This switch starts off. It only skips the quad area calculation for live LoD. A positive pixel budget always enables that calculation. The inspector shows **Skipped** for orders without an estimate. Scripts can check `QuestPixelEstimateSkipped` before using `QuestEstimatedPixels`, which returns zero for those orders. Prepared views retain their baked reference cost and temporary coverage still has no estimate.
@@ -148,6 +156,14 @@ main camera. Include the scan layer on both portal cameras and exclude it
 from the main camera. Keep the portal surface out of its own capture.
 Assign both eyes and enable the buffered portal pair on the renderer.
 
+- Enable `questPortalCommands` on a renderer that has two dedicated
+  cameras and one scan. Each camera must see **only** the scan layer.
+  This opt-in path attaches a draw to both cameras at
+  `CameraEvent.BeforeForwardAlpha`. It detaches on a missed submission or a
+  change of target or layer mask. Use it when automatic portal cameras
+  miss a camera-specific draw even though a manual render shows the scan.
+  Leave it off for shared cameras or if the scan must sort together with
+  other transparent meshes.
 - On both `BlendingPortalCamera` components, enable `matchHeadsetView` to
   pair each XR projection with the corresponding eye pose. Use an unscaled
   camera rig. A missing or non-rigid eye transform suppresses the buffered

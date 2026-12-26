@@ -81,7 +81,9 @@ namespace SplatXR
                 !source.QuestLastSubmission.InFrame(frame) || source.QuestLastSubmission.Passes != 2 ||
                 left == null || right == null || left == right || !left.IsCreated() || !right.IsCreated() ||
                 !Check(camera, source.questPortalLeft, Camera.StereoscopicEye.Left, left, "_LeftEyeTex") ||
-                !Check(camera, source.questPortalRight, Camera.StereoscopicEye.Right, right, "_RightEyeTex"))
+                !Check(camera, source.questPortalRight, Camera.StereoscopicEye.Right, right, "_RightEyeTex") ||
+                (source.questPortalCommands && !source.PortalQueued(
+                    source.questPortalLeft.GetComponent<Camera>(), source.questPortalRight.GetComponent<Camera>())))
             {
                 Hide();
                 return;

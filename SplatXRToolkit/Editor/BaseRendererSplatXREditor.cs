@@ -117,9 +117,9 @@ namespace SplatXR
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
-            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
+            "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questMatchViewFilter", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questDenseProxies", "questTurnMode",
-            "questUsePortalPair", "questPortalLeft", "questPortalRight"
+            "questUsePortalPair", "questPortalCommands", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
         public override bool RequiresConstantRepaint()
@@ -185,6 +185,7 @@ namespace SplatXR
             {
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questPortalLeft"));
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questPortalRight"));
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questPortalCommands"));
                 EditorGUILayout.HelpBox("Built-in only. Exclude the splat layer on MainCamera and include it on both portal cameras. Setup assigns the pair, sets Target Eye to None and renders both eyes before MainCamera. Mesh fallback is disabled.", MessageType.Info);
                 if (!serializedObject.isEditingMultipleObjects && !EditorApplication.isPlayingOrWillChangePlaymode &&
                     GUILayout.Button("Set Up Portal Pair"))
@@ -215,6 +216,7 @@ namespace SplatXR
                 using (new EditorGUI.DisabledScope(portal.boolValue && !portal.hasMultipleDifferentValues))
                 {
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questFilterReferenceHeight"));
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("questMatchViewFilter"));
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questCorrectSplatShape"));
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("questScanComposite"));
                 }
@@ -314,6 +316,8 @@ namespace SplatXR
                     return $"{eye.name} needs an active BlendingPortalCamera and exactly one enabled perspective Camera.";
                 if ((attached[0].cullingMask & mask) == 0)
                     return $"Include splat layer {splat.layer} in the culling mask of {eye.name}.";
+                if (serializedObject.FindProperty("questPortalCommands").boolValue && attached[0].cullingMask != mask)
+                    return $"Portal commands require {eye.name} to see only splat layer {splat.layer}.";
                 cameras[i] = attached[0];
             }
 

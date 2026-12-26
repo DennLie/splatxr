@@ -1469,6 +1469,21 @@ namespace SplatXR.Tests
                 renderer.questFilterReferenceHeight = 0;
                 yield return null;
                 CollectionAssert.AreEqual(effect, Grab());
+
+                Assert.IsFalse(renderer.questMatchViewFilter);
+                renderer.questMatchViewFilter = true;
+                renderer.questFilterReferenceHeight = size * 3;
+                yield return null;
+                var matched = Grab();
+                if (packed)
+                {
+                    Assert.AreEqual(scaled[center + size].r, matched[center + size].r, .012f, "Match radial filter");
+                    Assert.Greater(matched[center].r, .995f);
+                }
+                else CollectionAssert.AreEqual(effect, matched);
+                renderer.questMatchViewFilter = false;
+                yield return null;
+                CollectionAssert.AreEqual(effect, Grab());
             }
             finally
             {
@@ -1637,7 +1652,10 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator PackedPortalPairUsesOneLodBudgetForBothEyes() => CheckPortal(true);
 
-        private static IEnumerator CheckPortal(bool lod)
+        [UnityTest]
+        public IEnumerator DedicatedPortalCommandsRenderAutomaticEyesAndExpire() => CheckPortal(true, true);
+
+        private static IEnumerator CheckPortal(bool lod, bool commands = false)
         {
             if (GraphicsSettings.currentRenderPipeline != null || UnityEngine.XR.XRSettings.enabled ||
                 SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || !SystemInfo.supportsInstancing ||
@@ -1697,7 +1715,7 @@ namespace SplatXR.Tests
                 anchor.tag = "MainCamera";
                 anchor.fieldOfView = 8f;
                 var lc = MakeCamera(anchor.transform, "Left", mask);
-                var rc = MakeCamera(anchor.transform, "Right", mask | (1 << 9));
+                var rc = MakeCamera(anchor.transform, "Right", commands ? mask : mask | (1 << 9));
                 var l = lc.gameObject.AddComponent<BlendingPortalCamera>();
                 var r = rc.gameObject.AddComponent<BlendingPortalCamera>();
                 l.targetStereoscopicEye = Camera.StereoscopicEye.Left;
@@ -1739,6 +1757,7 @@ namespace SplatXR.Tests
                     capture = Time.frameCount;
                 };
 
+                var captureManual = driver.Capture;
                 var scene = new GameObject("Portal splats") { layer = layer };
                 scene.transform.SetParent(root.transform, false);
                 scene.AddComponent<MeshRenderer>().sharedMaterial = source;
@@ -1760,6 +1779,7 @@ namespace SplatXR.Tests
                     renderer.questSplatBudget = 2;
                 }
                 renderer.questSortInterval = renderer.questFrustumPadding = 0f;
+                renderer.questPortalCommands = commands;
                 renderer.questPortalLeft = l;
                 renderer.questPortalRight = r;
                 renderer.questRequireBuffered = true;
@@ -1769,9 +1789,88 @@ namespace SplatXR.Tests
                 yield return null;
                 Assert.IsFalse(renderer.QuestRendererActive, "Assigning cameras alone must not opt in.");
                 renderer.questRequireBuffered = false;
+                if (commands)
+                {
+                    driver.Capture = null;
+                    var previous = RenderTexture.active;
+                    try
+                    {
+                        RenderTexture.active = lc.targetTexture;
+                        GL.Clear(true, true, Color.blue);
+                        RenderTexture.active = rc.targetTexture;
+                        GL.Clear(true, true, Color.blue);
+                    }
+                    finally { RenderTexture.active = previous; }
+                }
                 renderer.questUsePortalPair = true;
 
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                if (commands)
+                {
+                    // In batch mode a manual Camera.Render can succeed while the automatic
+                    // camera misses the frame. Read both normally scheduled eyes first.
+                    const CameraEvent stage = CameraEvent.BeforeForwardAlpha;
+                    yield return null;
+                    yield return null;
+                    Assert.IsTrue(renderer.QuestLastSubmission.InFrame(Time.frameCount - 1));
+                    Assert.Greater(Sample(lc.targetTexture).r, .6f, "Automatic left eye");
+                    Assert.Greater(Sample(rc.targetTexture).g, .6f, "Automatic right eye");
+                    Assert.Less(Sample(overlayTarget).maxColorComponent, .01f, "No draw to overlay");
+                    Assert.AreEqual(1, lc.GetCommandBuffers(stage).Length);
+                    Assert.AreEqual(1, rc.GetCommandBuffers(stage).Length);
+
+                    // A camera may be reset without changing its instance.
+                    driver.Capture = () => rc.RemoveAllCommandBuffers();
+                    yield return null;
+                    yield return null;
+                    driver.Capture = null;
+                    Assert.Less(Sample(lc.targetTexture).maxColorComponent, .01f, "Both eyes stop together");
+                    Assert.Less(Sample(rc.targetTexture).maxColorComponent, .01f);
+                    Assert.IsEmpty(lc.GetCommandBuffers(stage));
+                    Assert.IsEmpty(rc.GetCommandBuffers(stage));
+                    yield return WaitFor(() => Sample(rc.targetTexture).g > .6f);
+                    Assert.AreEqual(1, lc.GetCommandBuffers(stage).Length);
+                    Assert.AreEqual(1, rc.GetCommandBuffers(stage).Length);
+
+                    rc.targetTexture.Release();
+                    yield return null;
+                    yield return null;
+                    Assert.IsTrue(rc.targetTexture.IsCreated());
+                    Assert.Greater(Sample(rc.targetTexture).g, .6f);
+
+                    var rightPosition = rc.transform.localPosition;
+                    rc.transform.localPosition = lc.transform.localPosition;
+                    yield return null;
+                    yield return null;
+                    Assert.Less(Sample(lc.targetTexture).maxColorComponent, .01f, "Reject coincident eyes");
+                    Assert.Less(Sample(rc.targetTexture).maxColorComponent, .01f);
+                    rc.transform.localPosition = rightPosition;
+                    yield return WaitFor(() => Sample(rc.targetTexture).g > .6f);
+
+                    // Changing one eye's mask after submission invalidates this pair.
+                    driver.Capture = () => { rc.cullingMask |= 1 << 9; };
+                    yield return null;
+                    yield return null;
+                    driver.Capture = null;
+                    Assert.Less(Sample(lc.targetTexture).maxColorComponent, .01f);
+                    Assert.Less(Sample(rc.targetTexture).maxColorComponent, .01f);
+                    Assert.IsEmpty(lc.GetCommandBuffers(stage));
+                    Assert.IsEmpty(rc.GetCommandBuffers(stage));
+                    rc.cullingMask = mask;
+                    yield return WaitFor(() => Sample(lc.targetTexture).r > .6f);
+
+                    scene.GetComponent<MeshRenderer>().enabled = false;
+                    yield return null;
+                    yield return null;
+                    Assert.Less(Sample(lc.targetTexture).maxColorComponent, .01f);
+                    Assert.Less(Sample(rc.targetTexture).maxColorComponent, .01f);
+                    Assert.IsEmpty(lc.GetCommandBuffers(stage));
+                    Assert.IsEmpty(rc.GetCommandBuffers(stage));
+                    scene.GetComponent<MeshRenderer>().enabled = true;
+                    yield return WaitFor(() => Sample(rc.targetTexture).g > .6f);
+                    driver.Capture = captureManual;
+                }
+
                 for (int i = 0; i < 30; ++i)
                 {
                     yield return null;
@@ -1798,7 +1897,7 @@ namespace SplatXR.Tests
                 if (lod)
                 {
                     // Broaden the view until the test splats are only a few pixels wide.
-                    // A scene-wide reference for the main camera must never rescale the portal.
+                    // A main-camera filter must leave both eyes unchanged until explicitly enabled.
                     sampleEdges = true;
                     var leftProjection = lc.projectionMatrix;
                     var rightProjection = rc.projectionMatrix;
@@ -1817,6 +1916,19 @@ namespace SplatXR.Tests
                     yield return null;
                     Assert.AreEqual(beforeLeft, leftEdge);
                     Assert.AreEqual(beforeRight, rightEdge);
+                    if (commands)
+                    {
+                        renderer.questMatchViewFilter = true;
+                        yield return null;
+                        yield return null;
+                        Assert.Less(leftEdge.r, beforeLeft.r, "Match left filter");
+                        Assert.Less(rightEdge.g, beforeRight.g, "Match right filter");
+                        renderer.questMatchViewFilter = false;
+                        yield return null;
+                        yield return null;
+                        Assert.AreEqual(beforeLeft, leftEdge);
+                        Assert.AreEqual(beforeRight, rightEdge);
+                    }
                     sampleEdges = false;
                     lc.projectionMatrix = leftProjection;
                     rc.projectionMatrix = rightProjection;
@@ -1982,6 +2094,8 @@ namespace SplatXR.Tests
                 yield return null;
                 Assert.Less(redEye.r, 0.1f);
                 Assert.Less(overlayPixel.r, 0.1f);
+                Assert.IsEmpty(lc.GetCommandBuffers(CameraEvent.BeforeForwardAlpha));
+                Assert.IsEmpty(rc.GetCommandBuffers(CameraEvent.BeforeForwardAlpha));
             }
             finally
             {

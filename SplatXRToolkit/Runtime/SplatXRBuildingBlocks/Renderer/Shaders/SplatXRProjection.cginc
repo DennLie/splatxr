@@ -69,7 +69,7 @@ SplatData loadSplat(uint id)
 }
 StructuredBuffer<uint> _SplatOrder;
 float _SplatBackdropStartSq;
-#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
+#if defined(SPLATXR_PACKED)
 float _SplatFilterReferenceHeight;
 #endif
 #if defined(SPLATXR_DENSE_PROXIES) || (defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED) && defined(SPLATXR_DIRECTIONAL))
@@ -380,7 +380,7 @@ v2f vert (appdata v)
     // preserves the geometric footprint. A larger reference height reduces
     // the angular extent of the fixed pixel filter and the axis cap.
     float filterHeight = _ScreenParams.y;
-#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
     filterHeight = max(filterHeight, _SplatFilterReferenceHeight);
 #endif
     float focal = 0.5 * filterHeight * unity_CameraProjection._m11;
