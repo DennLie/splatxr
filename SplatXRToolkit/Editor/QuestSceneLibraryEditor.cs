@@ -13,8 +13,8 @@ namespace SplatXR
             DrawDefaultInspector();
             var library = (QuestSceneLibrary)target;
             EditorGUILayout.HelpBox("Prepare .sxrq files via SplatXR > Prepare Quest Scenes. Copy them to the SplatXR folder in the app's persistent data directory. Bind NextScene and PreviousScene to VR controls.", MessageType.Info);
-            if (library.usePreparedDetailViews)
-                EditorGUILayout.HelpBox("For optional .sxrv files, choose SplatXR > Prepare Quest Detail Views (Experimental). Load the scene again after changing the setting or replacing the files. A compatible view requires SplatShader, a positive splat limit, Trim Edges, Dense Proxies and Precise Room Sort.", MessageType.Info);
+            if (library.usePreparedDetailViews || library.preloadDetailViews)
+                EditorGUILayout.HelpBox("For optional .sxrv files, choose SplatXR > Prepare Quest Detail Views (Experimental). Reload after replacing files or enabling views that were not preloaded. A compatible view requires SplatShader, a positive splat limit, Trim Edges, Dense Proxies and Precise Room Sort.", MessageType.Info);
             if (!Application.IsPlaying(library.gameObject) || !library.isActiveAndEnabled) return;
             EditorGUILayout.LabelField("Local folder");
             EditorGUILayout.SelectableLabel(library.FolderPath, EditorStyles.textField,
@@ -28,7 +28,7 @@ namespace SplatXR
                 EditorGUILayout.EndHorizontal();
             }
             EditorGUILayout.LabelField("Current", library.CurrentFile ?? "None");
-            if (library.usePreparedDetailViews || library.PreparedDetailViewCount != 0)
+            if (library.usePreparedDetailViews || library.preloadDetailViews || library.PreparedDetailViewCount != 0)
             {
                 EditorGUILayout.LabelField("Prepared views", library.PreparedDetailViewCount.ToString());
                 EditorGUILayout.LabelField("Selection", library.UsingPreparedDetailView ? "Prepared 3D view" :

@@ -16,8 +16,10 @@ namespace SplatXR
         [Tooltip("File name in persistentDataPath/SplatXR. If empty, optionally open the first listed scene.")]
         public string initialFile;
         public bool loadFirstOnEnable = true;
-        [Tooltip("On load, also read the optional .sxrv file beside the .sxrq. Prepared static selections are used only inside their recorded views. Reload after enabling.")]
+        [Tooltip("On load, also read the optional .sxrv file beside the .sxrq. Prepared static selections are used only inside their recorded views. Reload if the file was not preloaded.")]
         public bool usePreparedDetailViews;
+        [Tooltip("Read the optional .sxrv at load time even if Use Prepared Detail Views is off. This lets you start with live LoD and enable prepared views later without reloading. Uses the same extra memory as loading prepared views.")]
+        public bool preloadDetailViews;
         [Tooltip("On load, sort one level per prepared pose at the current splat budget. Adds up to 16 MiB of IDs per scene to cover fast turns while the exact order is computed.")]
         public bool preSortDetailTransitions;
         [Tooltip("Reuse the order of the same prepared list for small head shifts, up to 8 mm at meter scale and less than 40 ms since the last sort request. Projection still follows each eye. Check translucent edges while moving.")]
@@ -276,7 +278,7 @@ namespace SplatXR
             string name = PendingFile, folder = FolderPath;
             cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
-            bool loadViews = usePreparedDetailViews;
+            bool loadViews = usePreparedDetailViews || preloadDetailViews;
             int transitionBudget = preSortDetailTransitions ? owner.questSplatBudget : 0;
             reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, token), token);
         }

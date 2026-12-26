@@ -141,9 +141,9 @@ namespace SplatXR.Tests
             return path;
         }
 
-        private void EnableViews()
+        private void EnableViews(bool use = true)
         {
-            library.usePreparedDetailViews = true;
+            library.usePreparedDetailViews = use;
             renderer.questSplatBudget = 1;
             renderer.questTrimEdges = renderer.questPreciseRoomSort = renderer.questDenseProxies = true;
             library.initialFile = red;
@@ -547,6 +547,44 @@ namespace SplatXR.Tests
             camera.transform.position = .25f * Vector3.right;
             Frame(8);
             Assert.IsFalse(gpu.UsingDetailView);
+        }
+
+        [UnityTest]
+        public IEnumerator PreloadKeepsFirstDrawLiveAndAllowsTogglingWithoutReload()
+        {
+            AddViews(red, red);
+            Assert.IsFalse(library.preloadDetailViews);
+            library.preloadDetailViews = true;
+            bool firstWasLive = false;
+            library.sceneChanged.AddListener(file =>
+            {
+                firstWasLive = file == red && !library.UsingPreparedDetailView &&
+                    !library.UsingTemporaryCoverage && library.Current.ProxyCount == 1;
+            });
+            EnableViews(use: false);
+            yield return WaitFor(() => library.CurrentFile == red);
+            Assert.IsTrue(firstWasLive);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            Assert.IsNull(library.DetailViewWarning);
+            var active = library.Current;
+            yield return null;
+            Assert.IsFalse(library.UsingPreparedDetailView);
+            Assert.AreEqual(1, active.ProxyCount);
+
+            library.usePreparedDetailViews = true;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            Assert.AreEqual(0, active.ProxyCount);
+            library.usePreparedDetailViews = false;
+            yield return WaitFor(() => !library.UsingPreparedDetailView && active.ProxyCount == 1);
+            Assert.AreSame(active, library.Current);
+            CollectionAssert.AreEqual(new[] { red }, changes);
+
+            // With both settings off a fresh load ignores the companion again.
+            library.preloadDetailViews = false;
+            library.LoadScene(red);
+            yield return WaitFor(() => changes.Count == 2);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsFalse(library.UsingPreparedDetailView);
         }
 
         [UnityTest]
