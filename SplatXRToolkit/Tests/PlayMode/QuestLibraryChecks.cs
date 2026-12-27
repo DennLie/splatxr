@@ -1768,6 +1768,175 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator GamePulsePairKeepsEachAccentWithItsOwnHand()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            renderer.questPortalCommands = true;
+            var input = scene.AddComponent<SplatAudioResponse>();
+            input.motion = 0;
+            input.colorRadius = 0;
+            input.colorFrom = SplatAudioResponse.ColorSignals.High;
+            input.highColor = Color.blue;
+            input.colorMix = .75f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 && Sample().r > .9f);
+            yield return null;
+            var gpu = library.Current;
+            var eyes = new Camera[2];
+            var line = new Texture2D(129, 1, TextureFormat.RGBAFloat, false, true);
+            var field = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            void Draw() => renderer.DrawQuest(gpu, camera, material, eyes[0], eyes[1]);
+            Color[] Capture(int eye)
+            {
+                var old = RenderTexture.active;
+                try
+                {
+                    eyes[eye].Render();
+                    RenderTexture.active = eyes[eye].targetTexture;
+                    line.ReadPixels(new Rect(0, 64, 129, 1), 0, 0);
+                    return line.GetPixels();
+                }
+                finally { RenderTexture.active = old; }
+            }
+            try
+            {
+                for (int i = 0; i < eyes.Length; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Paired hit eye").AddComponent<Camera>();
+                    eye.transform.SetParent(camera.transform, false);
+                    eye.transform.localPosition = (i == 0 ? Vector3.left : Vector3.right) * .03f;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.cullingMask = 1 << scene.layer;
+                    eye.clearFlags = CameraClearFlags.SolidColor;
+                    eye.backgroundColor = Color.clear;
+                    eye.fieldOfView = 60;
+                    eye.targetTexture = new RenderTexture(target.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                Draw();
+                if (field.GetValue(gpu) != null) FinishSelection(gpu);
+                Draw();
+                int order = gpu.LastSubmission.Order;
+                var left = new Vector3(0, 0, 2);
+                var right = new Vector3(-.6f, 0, 2);
+                var basicA = new QuestLocalPulse(left, .34f, .4f);
+                var basicB = new QuestLocalPulse(right, .34f, -.4f);
+                var a = new QuestLocalPulse(left, .34f, .4f, Vector3.up, 1f);
+                var b = new QuestLocalPulse(right, .34f, -.4f, Vector3.forward, 1f);
+                Color[][] Show(QuestLocalPulse first, QuestLocalPulse second, bool color)
+                {
+                    Assert.IsTrue(input.SetPulseFrame(first, second));
+                    Draw();
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    Assert.AreEqual(2, gpu.LastSubmission.Passes);
+                    Assert.AreEqual(color, gpu.LastSubmission.GameColor);
+                    return new[] { Capture(0), Capture(1) };
+                }
+                var plain = Show(basicA, basicB, false);
+                var pair = Show(a, b, true);
+                var reversed = Show(b, a, true);
+                var onlyB = Show(default, b, true);
+                var shifted = Show(b, default, true);
+                var silent = Show(basicA, basicB, false);
+                for (int eye = 0; eye < 2; ++eye)
+                {
+                    CollectionAssert.AreEqual(plain[eye], silent[eye], "clear both colors");
+                    CollectionAssert.AreEqual(pair[eye], reversed[eye], "independent of hand order");
+                    CollectionAssert.AreEqual(onlyB[eye], shifted[eye], "second hand moved to first slot");
+                    Assert.Greater(pair[eye][64].g, plain[eye][64].g + .04f);
+                    Assert.Greater(pair[eye][31].b, plain[eye][31].b + .04f);
+                    Assert.Greater(pair[eye][64].g, pair[eye][64].b);
+                    Assert.Greater(pair[eye][31].b, pair[eye][31].g);
+                    Assert.AreEqual(plain[eye][64].g, onlyB[eye][64].g);
+                    Assert.AreEqual(pair[eye][31], onlyB[eye][31]);
+                    for (int i = 0; i < 129; ++i)
+                        Assert.AreEqual(plain[eye][i].a, pair[eye][i].a, "alpha " + i);
+                }
+
+                // At the exact crossing, equal opposite motion cancels. Its
+                // two colors must not disappear for just that one frame.
+                QuestLocalPulse Counter(float strength) =>
+                    new QuestLocalPulse(left, .34f, strength, Vector3.forward, 1f);
+                var before = Show(a, Counter(-.399f), true);
+                var equal = Show(a, Counter(-.4f), true);
+                var after = Show(a, Counter(-.401f), true);
+                var swapped = Show(Counter(-.4f), a, true);
+                var sameHue = Show(a, new QuestLocalPulse(left, .34f, -.4f, Vector3.up, 1f), true);
+                var atRest = Show(default, default, false);
+                Assert.IsTrue(input.SetBandFrame(0, 0, 1));
+                var music = Show(default, default, true);
+                var layered = Show(a, b, true);
+                Assert.IsTrue(input.SetBandFrame(0, 0, 0));
+                var clean = Show(default, default, false);
+                for (int eye = 0; eye < 2; ++eye)
+                {
+                    var c = equal[eye][64];
+                    Assert.Greater(c.g, .03f);
+                    Assert.Greater(c.b, .03f);
+                    Assert.AreEqual(c.r, before[eye][64].r, .005f);
+                    Assert.AreEqual(c.b, after[eye][64].b, .005f);
+                    Assert.AreEqual(c.a, atRest[eye][64].a, .001f);
+                    CollectionAssert.AreEqual(equal[eye], swapped[eye]);
+                    // Identical accents have the same maximum mix as one hit,
+                    // regardless of the changed coverage of a moving center.
+                    Color both = sameHue[eye][64], single = pair[eye][64];
+                    Assert.AreEqual(single.g / single.a, both.g / both.a, .003f);
+                    Assert.Greater(layered[eye][64].g, music[eye][64].g + .01f);
+                    Assert.Greater(layered[eye][64].b, pair[eye][64].b + .01f);
+                    CollectionAssert.AreEqual(atRest[eye], clean[eye]);
+                }
+
+                // With a legacy shader a colored counter-hit must not
+                // revive only the first motion, whichever hand comes first.
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var dualSupport = typeof(QuestSplatRenderer).GetField("hasDualKeyword", flags);
+                var colorSupport = typeof(QuestSplatRenderer).GetField("supportsHitColor", flags);
+                Assert.IsTrue((bool)dualSupport.GetValue(gpu));
+                Assert.IsTrue((bool)colorSupport.GetValue(gpu));
+                Assert.IsTrue(input.SetBandFrame(0, 0, 1));
+                try
+                {
+                    colorSupport.SetValue(gpu, false);
+                    foreach (bool dual in new[] { false, true })
+                    {
+                        dualSupport.SetValue(gpu, dual);
+                        var inverse = new QuestLocalPulse(left, .34f, -.4f);
+                        var forward = Show(a, inverse, true);
+                        Assert.AreEqual(0, gpu.LastSubmission.GameMotionGain, "counter-hit on legacy shader");
+                        var backward = Show(inverse, a, true);
+                        Assert.AreEqual(0, gpu.LastSubmission.GameMotionGain);
+                        for (int eye = 0; eye < 2; ++eye)
+                        {
+                            CollectionAssert.AreEqual(music[eye], forward[eye]);
+                            CollectionAssert.AreEqual(music[eye], backward[eye]);
+                        }
+                    }
+                }
+                finally
+                {
+                    dualSupport.SetValue(gpu, true);
+                    colorSupport.SetValue(gpu, true);
+                }
+            }
+            finally
+            {
+                Object.Destroy(line);
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    eye.enabled = false;
+                    var texture = eye.targetTexture;
+                    eye.targetTexture = null;
+                    Object.Destroy(eye.gameObject);
+                    if (texture) Object.Destroy(texture);
+                }
+            }
+        }
+
+        [UnityTest]
         public IEnumerator GamePulsePairMovesBothTargetsInBothEyesWithOneOrder()
         {
             library.initialFile = red;
@@ -1988,7 +2157,7 @@ namespace SplatXR.Tests
             var gpu = library.Current;
             var field = typeof(QuestSplatRenderer).GetField("pending",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-            var held = new QuestLocalPulse(new Vector3(-.53f, 0, 2), .52f, .4f);
+            var held = new QuestLocalPulse(new Vector3(-.53f, 0, 2), .52f, .4f, Vector3.up, 1f);
             var edge = new QuestLocalPulse(new Vector3(1.13f, 0, 2), .2f, -.4f);
             int original = gpu.LastSubmission.Order;
             void Submit(QuestLocalPulse a, QuestLocalPulse b = default) =>
@@ -1998,6 +2167,7 @@ namespace SplatXR.Tests
             {
                 Assert.AreEqual(original, gpu.LastSubmission.Order);
                 Assert.AreEqual(held.Gain, gpu.LastSubmission.GameMotionGain);
+                Assert.IsTrue(gpu.LastSubmission.GameColor, "the covered hit keeps its accent in either slot");
                 Assert.AreEqual(0, gpu.LastSubmission.GameMotionGain2);
                 Assert.IsTrue(gpu.SubmittedPulse(held));
                 Assert.IsFalse(gpu.SubmittedPulse(held, edge));

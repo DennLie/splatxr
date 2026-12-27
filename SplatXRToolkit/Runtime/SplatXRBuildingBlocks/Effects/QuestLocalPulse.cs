@@ -11,6 +11,7 @@ namespace SplatXR
     {
         internal readonly Vector4 Sphere;
         internal readonly float Gain;
+        internal readonly Vector4 Tint;
         public bool Armed => Sphere.w > 0f;
 
         /// <summary>True for an armed turn instead of radial expansion.</summary>
@@ -110,7 +111,7 @@ namespace SplatXR
         // Both deformations use the original center and share the existing
         // sort and culling envelope. Bound stretch and travel independently.
         // Never reduce the first hit when a second target appears.
-        internal static bool TryPair(ref QuestLocalPulse a, ref QuestLocalPulse b)
+        internal static bool TryPair(ref QuestLocalPulse a, ref QuestLocalPulse b, bool drawAccents = true)
         {
             if (a.IsTwist || b.IsTwist) return false;
             if (a.Gain == 0f)
@@ -124,7 +125,10 @@ namespace SplatXR
                 b = default;
                 return true;
             }
-            if (a.Sphere.Equals(b.Sphere) && a.Gain == -b.Gain)
+            // A colored counter-hit remains visible only if the shader
+            // can render both accents. Keep legacy cancellation otherwise.
+            if ((!drawAccents || (a.Tint.w == 0f && b.Tint.w == 0f)) &&
+                a.Sphere.Equals(b.Sphere) && a.Gain == -b.Gain)
             {
                 a = b = default;
                 return true;
@@ -146,6 +150,19 @@ namespace SplatXR
 
         public QuestLocalPulse(Vector3 localCenter, float radius, float strength)
             : this(localCenter, radius, strength, false) { }
+
+        /// <summary>
+        /// Add a local color accent to a radial hit. Linear RGB selects the hue.
+        /// Color gain scales the clamped absolute hit strength. The resulting
+        /// mix saturates at one without increasing the displacement.
+        /// Both color and motion use the same undeformed support.
+        /// </summary>
+        public QuestLocalPulse(Vector3 localCenter, float radius, float strength, Vector3 linearRgb, float colorGain)
+            : this(localCenter, radius, strength, false)
+        {
+            if (Gain != 0f && float.IsFinite(colorGain) && colorGain > 0f)
+                Tint = QuestSplatColor.Global(linearRgb, colorGain * Mathf.Clamp01(Mathf.Abs(strength))).Tint;
+        }
 
         private QuestLocalPulse(Vector3 localCenter, float radius, float strength, bool twist)
         {

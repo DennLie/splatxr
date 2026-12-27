@@ -13,6 +13,9 @@ Shader "SplatXR/SplatShader"
         [HideInInspector] _SplatProxyFade3 ("LoD transition 3", Vector) = (0,0,0,0)
         [HideInInspector] _SplatProxyFade4 ("LoD transition 4", Vector) = (0,0,0,0)
 
+        [HideInInspector] _SplatHitTint ("Local hit color", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatSecondTint ("Second hit color", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1

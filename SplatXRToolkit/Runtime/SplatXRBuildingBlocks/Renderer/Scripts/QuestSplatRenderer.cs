@@ -94,6 +94,8 @@ namespace SplatXR
         private const string GameDualKeyword = "SPLATXR_GAME_DUAL_PULSE";
         private static readonly int SecondPulseId = Shader.PropertyToID("_SplatSecondPulse");
         private static readonly int SecondGainId = Shader.PropertyToID("_SplatSecondGain");
+        private static readonly int HitTintId = Shader.PropertyToID("_SplatHitTint");
+        private static readonly int SecondTintId = Shader.PropertyToID("_SplatSecondTint");
         private const string GameTwistKeyword = "SPLATXR_GAME_TWIST";
         private static readonly int TwistAxisId = Shader.PropertyToID("_SplatTwistAxis");
         private static readonly int LocalGainId = Shader.PropertyToID("_SplatLocalGain");
@@ -180,7 +182,7 @@ namespace SplatXR
         private readonly QuestHarmonicBuffer harmonicBuffer;
         internal bool AllowDirectionalColors { get; set; }
         internal bool ExtendDirectionalColors { get; set; }
-        private bool hasDirectionalKeyword, hasDualKeyword;
+        private bool hasDirectionalKeyword, hasDualKeyword, supportsHitColor;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
@@ -304,6 +306,7 @@ namespace SplatXR
             baseShader = shader == Shader.Find("SplatXR/SplatShader");
             supportsBlend = baseShader && shader && material.HasProperty(ProxyFadeIds[QuestLodBlend.MaxGroups - 1]);
             hasDualKeyword = baseShader && shader && shader.keywordSpace.FindKeyword(GameDualKeyword).isValid;
+            supportsHitColor = baseShader && shader && material.HasProperty(HitTintId) && material.HasProperty(SecondTintId);
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
 
@@ -907,7 +910,8 @@ namespace SplatXR
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
-            if (secondPulse.Armed && !QuestLocalPulse.TryPair(ref gamePulse, ref secondPulse))
+            if (secondPulse.Armed &&
+                !QuestLocalPulse.TryPair(ref gamePulse, ref secondPulse, hasDualKeyword && supportsHitColor))
                 secondPulse = default;
             bool localPulse = baseShader && Packed && gamePulse.Armed;
             bool dual = localPulse && secondPulse.Armed && hasDualKeyword;
@@ -1465,10 +1469,12 @@ namespace SplatXR
                         properties.SetVector(LocalPulseId, gamePulse.Sphere);
                         properties.SetFloat(LocalGainId, gain);
                         if (twist) properties.SetVector(TwistAxisId, axis);
+                    else if (supportsHitColor) properties.SetVector(HitTintId, gamePulse.Tint);
                         if (dual)
                         {
                             properties.SetVector(SecondPulseId, secondPulse.Sphere);
                             properties.SetFloat(SecondGainId, secondPulse.Gain);
+                        if (supportsHitColor) properties.SetVector(SecondTintId, secondPulse.Tint);
                         }
                     }
                     if (dual) material.EnableKeyword(GameDualKeyword);
@@ -1478,7 +1484,8 @@ namespace SplatXR
                     if (deform && twist) material.EnableKeyword(GameTwistKeyword);
                     else material.DisableKeyword(GameTwistKeyword);
                 }
-                bool tinted = Packed && gameColor.Active;
+                bool tinted = (Packed && gameColor.Active) ||
+                (deform && !twist && supportsHitColor && (gamePulse.Tint.w > 0f || (dual && secondPulse.Tint.w > 0f)));
                 bool colorOnly = tinted && !deform;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);
                 else material.DisableKeyword(GameColorKeyword);

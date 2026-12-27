@@ -18,6 +18,15 @@ that already has the packed `BaseRendererSplatXR`. It requires
 the scan to the response's `focus`. The central hit follows this point.
 Leave `colorRadius` at zero for full-scan color.
 
+To add color only at the two example contacts, raise `hitColorMix`
+on the simulator. The default zero leaves the music colors alone.
+Use 0.4 for a subtle accent or 1 for the full selected mix at the
+peak of a 0.4-strength hit. This changes neither radius nor motion.
+`firstHitColor` follows the expanding contact and `secondHitColor`
+follows the contracting one, even when only that contact is active.
+In `Game` mode, the game supplies its own contact positions and hues
+with `SetPulseFrame` as shown below.
+
 For the preview's test at a uniform scale, use `pulseRadius = .96`,
 `colorMix = .70`, `motion = .82` and turn off `twist`. Radius and the
 offsets of the paired example hits are in local scan units. This example
@@ -232,6 +241,32 @@ bool accepted = response.SetPulseFrame(
     new SplatXR.QuestLocalPulse(localA, .65f, .4f * levelA),
     new SplatXR.QuestLocalPulse(localB, .5f, -.4f * levelB));
 ```
+
+For a separate color on each radial hit, use the five-argument
+constructor in the same call. Here green follows the expanding hand
+and blue follows the contracting hand. Replace the three-argument
+pair above with this one and keep sending the music bands.
+
+```csharp
+bool accepted = response.SetPulseFrame(
+    new SplatXR.QuestLocalPulse(localA, .65f, .4f * levelA, UnityEngine.Vector3.up, 1f),
+    new SplatXR.QuestLocalPulse(localB, .5f, -.4f * levelB, UnityEngine.Vector3.forward, 1f));
+```
+
+The last arguments select a linear RGB hue and color gain. The center
+mix is `clamp01(colorGain * clamp01(abs(strength)))`, followed by the
+squared radial falloff. In this example gain 1 gives a peak mix of 0.4.
+Use gain 2.5 on both hands to reach a full mix without increasing motion.
+A white hue desaturates the area. Zero or negative gain, a nonfinite
+gain or an invalid hue leaves the motion intact. The packed base shader must
+support the two hit color properties.
+
+A hit takes local priority over the shared music tint. Outside its
+radius, only the music tint remains. In an overlap, both hands share
+the common strength equally, so swapping them gives the same local
+color. Equal hues keep the stronger mix. Equal and opposite motion
+can still leave a visible accent. Accents never multiply opacity or
+introduce a second splat draw. They clear with the one-frame hits.
 
 When using the automatic reader below, omit the `SetBandFrame` call.
 The positive hit expands its neighborhood and the negative one pulls

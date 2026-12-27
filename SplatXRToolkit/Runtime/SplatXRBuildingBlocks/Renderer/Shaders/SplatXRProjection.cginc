@@ -303,6 +303,13 @@ float _SplatSecondGain;
 #endif
 float4 _SplatGameTint;    // Zero-luminance direction, mix
 float4 _SplatGameSphere;  // World point, inverse radius squared or zero
+#if defined(SPLATXR_LOCAL_PULSE) && !defined(SPLATXR_GAME_TWIST)
+#define SPLATXR_HIT_COLOR
+float4 _SplatHitTint;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+float4 _SplatSecondTint;
+#endif
+#endif
 #if defined(SPLATXR_LOCAL_PULSE) && defined(SPLATXR_GAME_TWIST)
 float4 _SplatTwistAxis; // Unit vector in the same model space as the pulse.
 float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, float3 gradient)
@@ -313,7 +320,11 @@ float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, flo
     return z + dot(z, tangent) * gradient;
 }
 #endif
+#if defined(SPLATXR_HIT_COLOR)
+float3 SplatGameColor(float3 rgb, float3 world, float4 accent)
+#else
 float3 SplatGameColor(float3 rgb, float3 world)
+#endif
 {
     float3 delta = world - _SplatGameSphere.xyz;
     float falloff = saturate(1.0 - dot(delta, delta) * _SplatGameSphere.w);
@@ -326,10 +337,17 @@ float3 SplatGameColor(float3 rgb, float3 world)
     // Fade out on over-range SH and authored glow. Never clamp the scan.
     float hi = max(linearRGB.r, max(linearRGB.g, linearRGB.b));
     float lo = min(linearRGB.r, min(linearRGB.g, linearRGB.b));
-    amount *= saturate(1.0 + 8.0 * min(lo, 1.0 - hi));
+    float guard = saturate(1.0 + 8.0 * min(lo, 1.0 - hi));
+    amount *= guard;
     float y = dot(linearRGB, float3(0.2126, 0.7152, 0.0722));
     float3 target = y + saturate(min(y, 1.0 - y)) * _SplatGameTint.xyz;
     float3 change = (target - linearRGB) * amount;
+#if defined(SPLATXR_HIT_COLOR)
+    // The local accent takes priority over the shared music tint.
+    // Blend in linear space once and leave the original alpha untouched.
+    float3 localChange = (y - linearRGB) * accent.w + saturate(min(y, 1.0 - y)) * accent.xyz;
+    change = change * (1.0 - accent.w) + localChange * guard;
+#endif
     #if defined(SPLATXR_BASE_PROJECTION)
     // Subtract the same approximate transfer function at rest. Points
     // outside the sphere retain the exact input even on the scan path.
@@ -780,8 +798,30 @@ v2f vert (appdata v)
 #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
     #if defined(SPLATXR_GAME_COLOR_ACTIVE)
+#if defined(SPLATXR_HIT_COLOR)
+    float tintMix = _SplatGameTint.w + _SplatHitTint.w;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+    tintMix += _SplatSecondTint.w;
+#endif
+    UNITY_BRANCH if (tintMix > 0.0)
+    {
+        float a = _SplatHitTint.w * w * w;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+        // Split the shared part equally. The result is symmetric, with
+        // total weight max(a, b) even for two hits on the same spot.
+        float b = _SplatSecondTint.w * wB * wB;
+        float sharedWeight = 0.5 * min(a, b);
+        float4 accent = float4((a - sharedWeight) * _SplatHitTint.xyz +
+            (b - sharedWeight) * _SplatSecondTint.xyz, max(a, b));
+#else
+        float4 accent = float4(a * _SplatHitTint.xyz, a);
+#endif
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, accent);
+    }
+#else
     UNITY_BRANCH if (_SplatGameTint.w > 0.0)
         o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz);
+#endif
     #endif
     #if defined(SPLATXR_SPHERE_ACTIVE)
     o.colorOpacity.rgb *= SplatShadowFactor(worldCenter.xyz);

@@ -10,6 +10,11 @@ using UnityEngine;
 public sealed class ScanSignalSimulator : MonoBehaviour
 {
     [SerializeField] private ScanSignalDemo.Program source;
+
+    [Tooltip("Local color mix at the peak of a hit. Zero keeps only the music palette.")]
+    [Range(0, 1)] public float hitColorMix;
+    [ColorUsage(false, false)] public Color firstHitColor = Color.green;
+    [ColorUsage(false, false)] public Color secondHitColor = Color.blue;
     private SplatAudioResponse response;
     private ScanSignalDemo.Program activeSource;
     private SplatAudioResponse.ColorSignals previousColor;
@@ -75,6 +80,13 @@ public sealed class ScanSignalSimulator : MonoBehaviour
         if (source == ScanSignalDemo.Program.Game || !CanWrite) return false;
         var values = ScanSignalDemo.Sample(seconds, source);
         Vector3 center = response.focus ? transform.InverseTransformPoint(response.focus.position) : Vector3.zero;
+        if (hitColorMix > 0f && float.IsFinite(hitColorMix) && (values.First != 0f || values.Second != 0f))
+        {
+            Color a = firstHitColor.linear;
+            Color b = secondHitColor.linear;
+            return writer.Apply(response, center, values, new Vector3(a.r, a.g, a.b),
+                new Vector3(b.r, b.g, b.b), hitColorMix);
+        }
         return writer.Apply(response, center, values);
     }
 

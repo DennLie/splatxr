@@ -6,6 +6,71 @@ namespace SplatXR.Tests
     public class QuestSplatColorTests
     {
         [Test]
+        public void PulseAccentScalesWithStrengthAndHasNoEffectOnMotion()
+        {
+            var c = new Vector3(-1, .2f, 3f);
+            var baseline = new QuestLocalPulse(c, .5f, -.4f);
+            var inner = new QuestLocalPulse(c, .5f, -.4f, Vector3.up, .75f);
+            var outer = new QuestLocalPulse(c, 2f, .4f, Vector3.up, .75f);
+            Assert.AreEqual(QuestSplatColor.Global(Vector3.up, .3f).Tint, inner.Tint);
+            Assert.AreEqual(inner.Tint, outer.Tint);
+            Assert.AreEqual(baseline.Sphere, inner.Sphere);
+            Assert.AreEqual(baseline.Gain, inner.Gain);
+            Assert.AreEqual(Vector4.zero, baseline.Tint);
+            Assert.AreEqual(Vector4.zero, new QuestLocalPulse(c, .5f, 0f, Vector3.up, 1f).Tint);
+            Assert.AreEqual(Vector4.zero, new QuestLocalPulse(c, -1, 1f, Vector3.up, 1f).Tint);
+            Assert.AreEqual(Vector4.zero, new QuestLocalPulse(c, .5f, .4f, Vector3.positiveInfinity, 1f).Tint);
+            foreach (float bad in new[] { -1f, 0f, float.NaN, float.NegativeInfinity, float.PositiveInfinity })
+            {
+                var hit = new QuestLocalPulse(c, .5f, -.4f, Vector3.one, bad);
+                Assert.AreEqual(Vector4.zero, hit.Tint);
+                Assert.AreEqual(baseline.Gain, hit.Gain);
+            }
+            Assert.AreEqual(1f, new QuestLocalPulse(c, .5f, -.4f, Vector3.one, 4f).Tint.w);
+            Assert.AreEqual(1f, new QuestLocalPulse(c, .5f, 9f, Vector3.one, 1f).Tint.w);
+        }
+
+        [Test]
+        public void ColorGainCanReachFullTintWithoutMoreMotion()
+        {
+            var c = new Vector3(.3f, .4f, .5f);
+            var baseline = new QuestLocalPulse(c, .65f, .4f, Vector3.up, 1f);
+            var vivid = new QuestLocalPulse(c, .65f, .4f, Vector3.up, 2.5f);
+            Assert.AreEqual(.4f, baseline.Tint.w);
+            Assert.AreEqual(1f, vivid.Tint.w);
+            Assert.AreEqual(baseline.Sphere, vivid.Sphere);
+            Assert.AreEqual(baseline.Gain, vivid.Gain);
+            Assert.AreEqual(.5f, new QuestLocalPulse(c, .65f, -.2f, Vector3.up, 2.5f).Tint.w);
+            Assert.AreEqual(.3f, new QuestLocalPulse(c, .65f, -3f, Vector3.up, .3f).Tint.w);
+            Assert.AreEqual(1f, new QuestLocalPulse(c, .65f, -.75f, Vector3.up, float.MaxValue).Tint.w);
+            Assert.AreEqual(0f, new QuestLocalPulse(c, .65f, 0f, Vector3.up, float.MaxValue).Tint.w);
+            var second = new QuestLocalPulse(c, .5f, -.4f, Vector3.forward, 2.5f);
+            Assert.IsTrue(QuestLocalPulse.TryPair(ref vivid, ref second));
+            Assert.AreEqual(1f, second.Tint.w);
+        }
+
+        [Test]
+        public void PulseAccentSurvivesRelocationAndExactCounterMotion()
+        {
+            var hit = new QuestLocalPulse(Vector3.one, .5f, -.4f, Vector3.forward, .7f);
+            var a = default(QuestLocalPulse);
+            var b = hit;
+            Assert.IsTrue(QuestLocalPulse.TryPair(ref a, ref b));
+            Assert.AreEqual(hit.Tint, a.Tint);
+            Assert.AreEqual(Vector4.zero, b.Tint);
+            b = new QuestLocalPulse(Vector3.one, .5f, .4f);
+            Assert.IsTrue(QuestLocalPulse.TryPair(ref a, ref b));
+            Assert.AreEqual(hit.Tint, a.Tint);
+            Assert.IsTrue(b.Armed);
+            a = new QuestLocalPulse(Vector3.one, .5f, -.4f);
+            Assert.IsTrue(QuestLocalPulse.TryPair(ref a, ref b));
+            Assert.IsFalse(a.Armed || b.Armed);
+            a = new QuestLocalPulse(Vector3.one, .5f, 1f, Vector3.up, 1f);
+            b = new QuestLocalPulse(Vector3.one, .5f, -1f, Vector3.forward, 1f);
+            Assert.IsFalse(QuestLocalPulse.TryPair(ref a, ref b), "colored pairs still obey the envelope");
+        }
+
+        [Test]
         public void ColorDefaultsToNoOpAndRejectsBadInput()
         {
             Assert.IsFalse(default(QuestSplatColor).Active);

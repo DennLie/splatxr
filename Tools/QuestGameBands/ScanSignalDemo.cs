@@ -6,6 +6,7 @@ public readonly struct ScanSignalDemo
 {
     public enum Program { Sequence, Bass, Mid, High, Beat, Alternating, Pair, Silence, Game }
     public const double Duration = 12;
+    private const float HandPeak = .4f;
     public readonly Program Stage;
     public readonly float Bass, Mid, High, Beat, First, Second;
     public bool Pair => First != 0 && Second != 0;
@@ -61,13 +62,13 @@ public readonly struct ScanSignalDemo
         float first = 0, second = 0;
         if (mode == Program.Pair)
         {
-            first = .4f * hit;
-            second = -.4f * ScanSignalSetup.HitLevelAt(elapsed, marker + .04, 1f);
+            first = HandPeak * hit;
+            second = -HandPeak * ScanSignalSetup.HitLevelAt(elapsed, marker + .04, 1f);
         }
         else if (mode == Program.Alternating)
         {
-            if (fraction < .5) first = .4f * hit;
-            else second = -.4f * hit;
+            if (fraction < .5) first = HandPeak * hit;
+            else second = -HandPeak * hit;
         }
 
         // Isolated motion programs carry no tint. During the sequence the
@@ -100,7 +101,11 @@ public readonly struct ScanSignalDemo
         private int pairFrame;
 
         public bool Apply(SplatXR.SplatAudioResponse response, UnityEngine.Vector3 center,
-            in ScanSignalDemo values)
+            in ScanSignalDemo values) => Apply(response, center, values, default, default, 0f);
+
+        /// <summary>Optionally color the two hand positions in linear RGB, independently of the music.</summary>
+        public bool Apply(SplatXR.SplatAudioResponse response, UnityEngine.Vector3 center,
+            in ScanSignalDemo values, UnityEngine.Vector3 firstRgb, UnityEngine.Vector3 secondRgb, float mix)
         {
             if (!response || !response.CanAcceptSignals) return false;
             if (ReferenceEquals(response, pairOwner) && pairFrame == UnityEngine.Time.frameCount)
@@ -108,9 +113,11 @@ public readonly struct ScanSignalDemo
             pairOwner = null;
             if (!response.SetFrame(values.Bass, values.Mid, values.High, values.Beat)) return false;
             if (values.First == 0 && values.Second == 0) return true;
+            // Color can reach the selected mix even with deliberately small motion.
+            float gain = float.IsFinite(mix) ? UnityEngine.Mathf.Clamp01(mix) / HandPeak : 0f;
             if (!response.SetPulseFrame(
-                new SplatXR.QuestLocalPulse(center + new UnityEngine.Vector3(.29f, 0, 0), .65f, values.First),
-                new SplatXR.QuestLocalPulse(center + new UnityEngine.Vector3(-.17f, .14f, 0), .5f, values.Second)))
+                new SplatXR.QuestLocalPulse(center + new UnityEngine.Vector3(.29f, 0, 0), .65f, values.First, firstRgb, gain),
+                new SplatXR.QuestLocalPulse(center + new UnityEngine.Vector3(-.17f, .14f, 0), .5f, values.Second, secondRgb, gain)))
                 return false;
             pairOwner = response;
             pairFrame = UnityEngine.Time.frameCount;
