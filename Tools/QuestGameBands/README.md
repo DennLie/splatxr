@@ -49,6 +49,95 @@ A new cue replaces the last one. For overlapping hits the game can
 combine `HitLevel` values before calling `SetFrame`. Keep `SongFrame`
 separate from the automatic music reader, `Hit` and `SetBandFrame`.
 
+## Known hit times and musical accents
+
+A collision that just happened can call `response.Hit(strength)` directly.
+For a planned event, copy [ScanBeatTrack.cs](ScanBeatTrack.cs) and
+[ScanSignalSetup.cs](ScanSignalSetup.cs) into the same game assembly.
+The sample has no music data, audio callback or platform clock dependency.
+Choose one of the following timing paths per response.
+
+### Trigger a hit at a known time
+
+Create a track once. Give the cues and `Dispatch` times in seconds on the
+same clock advancing in real time. Times must be sorted, and strengths
+must be greater than zero and at most one. Equal times are valid.
+
+```csharp
+var track = new ScanBeatTrack(
+    new ScanBeatTrack.Cue(firstHitSeconds, firstStrength),
+    new ScanBeatTrack.Cue(secondHitSeconds, secondStrength));
+ScanSignalSetup.MusicColorsAndHitMotion(response);
+response.focus = hitMarker;
+response.ResetSignals();
+bool armed = track.Arm(response);
+```
+
+Store the track and the armed flag between frames. Once per frame on the
+main thread, after updating the focus and before drawing, dispatch with
+the current time.
+
+```csharp
+if (armed) armed = track.Dispatch(nowSeconds);
+```
+
+The cursor advances only when `HitAt` accepts a cue. One slow frame may
+deliver several cues. Each carries its age so the strongest remaining
+response wins. This path can coexist with one band writer and immediate
+gameplay hits. `response.CanAcceptSignals` checks whether input is currently accepted.
+A true `Dispatch` result means the stream is valid, including frames
+with nothing due. Check `NextIndex` for progress. Neither value proves a
+hit was visible. The track does not wait for an off-screen scan or a
+renderer that is still loading.
+
+The optional second argument is a signed lead in real seconds. Start at
+zero and calibrate it for the output route. A positive lead advances the
+visual hit. The third argument grants extra early delivery, zero by
+default. Supply at most half the expected **app** frame interval for a
+nearest-frame policy if the app can sustain that cadence. This can cause
+early hits. Keep both parameters independent from scoring and collisions.
+
+- Before pausing, save `track.NextIndex` and call `track.Stop()`. This
+  releases the target. Call `response.ResetSignals()` to silence it.
+  After resuming on the same timeline, update the clock origin, then call
+  `track.Arm(response, savedIndex)`. This preserves already delivered cues
+  even if the song paused during an early delivery window.
+- On a seek or loop, stop and reset the response. Arm again at
+  `track.FirstAtOrAfter(newTimeSeconds)` or the explicit first desired cue.
+  For a large forward seek, do this before calling `Dispatch`.
+- A reset, disabled component, changed focus reference, rejected hit or
+  backwards clock disarms the stream. Set the focus, reset the response
+  and arm again. Moving the same focus transform is fine. If the game
+  pools markers, treat reuse as a new target even when the transform
+  reference is unchanged.
+- For a changing tempo, convert cue positions to due times on the game
+  clock first, or use the following curve with song time.
+
+### Peak on the marker
+
+Use this option when the game sets all four values itself. Supply cue
+positions and the current position in song seconds. No arming is needed.
+Keep the same normalized bands as in the direct input example.
+
+```csharp
+float hit = track.PeakLevel(songSeconds, leadSeconds, playbackRate);
+response.SetFrame(low, mid, high, hit);
+```
+
+The rise starts 50 ms of song time before the marker. The release ends
+75 ms after it. Overlapping curves combine by maximum. The lookup is
+stateless and works after seeking in either direction. A positive
+`playbackRate` converts real lead seconds to song seconds. Pass zero lead
+if the supplied position is already predicted for display time. Send a
+zero frame on stop or reset. Keep this path separate from `Dispatch`,
+`Hit`, the automatic reader and other input writers.
+
+The [timing tests](Checks/ScanBeatTrackChecks.cs) use Unity's Play Mode
+test runner. Put that file and the two sample scripts into a test
+assembly referencing `SplatXRToolkit.Runtime`. Keep the test file outside
+the player. It checks missed updates, repeated timestamps, pauses, seeks,
+target changes, signed offsets, overlapping peaks and invalid input.
+
 ## Reading the game's own music source
 
 1. Use the toolkit from the same commit, with the packed Quest renderer

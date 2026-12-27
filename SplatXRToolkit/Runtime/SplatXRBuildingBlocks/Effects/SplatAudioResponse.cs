@@ -49,6 +49,13 @@ namespace SplatXR
         public float Beat => envelope.Beat;
 
         /// <summary>
+        /// True when this component can receive a well-formed signal now.
+        /// This main-thread check does not change the envelopes, wait for a
+        /// visible frame or guarantee that the scan is ready to animate.
+        /// </summary>
+        public bool CanAcceptSignals => isActiveAndEnabled && scan && !paused && !LostTarget;
+
+        /// <summary>
         /// Changes on reset, including reactivation and app pause or resume.
         /// Compare for equality on the main thread to discard queued old input.
         /// </summary>
