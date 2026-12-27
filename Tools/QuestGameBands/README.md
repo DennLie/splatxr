@@ -377,6 +377,52 @@ band colors. A shell expands in seconds 3–6, a horizontal ring follows in
 seconds 6–9, and a rising band accompanies paired hits in seconds 9–11.
 The last second is silent. The loop is a visual exercise, not a detector.
 
+### When the game exposes a musical clock
+
+Use [ScanBarLight.cs](ScanBarLight.cs) for a repeating light synchronized
+to a four-beat bar. Supply an integer bar index starting at zero and the
+current fractional position within that bar. Keep absolute time and the
+beat detector in the game. This helper has no history. The same position
+always gives the same front, including after a seek or a missed frame.
+
+```csharp
+using SplatXR;
+using UnityEngine;
+
+public static class ClockedScan
+{
+    // Call once per frame before rendering. Levels already include the
+    // desired gain. Supply zero levels and no light during silence.
+    public static bool Apply(SplatAudioResponse target, Vector3 levels,
+        float hit, bool clockReady, long bar, float barPhase,
+        Vector3 ringCenter, Vector3 linearColor)
+    {
+        if (!target || !target.SetFrame(levels.x, levels.y, levels.z, hit))
+            return false;
+        QuestLightWave light = clockReady
+            ? ScanBarLight.Sample(ScanBarLight.Pattern.Ring, bar, barPhase,
+                ringCenter, linearColor, levels.x, beatsPerWave: 2)
+            : default;
+        return target.SetWaveFrame(light);
+    }
+}
+```
+
+- `Shell` moves outward in every direction. `Ring` moves in local XZ
+  around the center you supply. Place it at the floor height yourself.
+  `Sweep` travels along a nonzero `sweepNormal`. `Off` produces no light.
+- Choose 1, 2, 4 or 8 beats per wave. At 120 BPM the default spans one
+  second. The example fades at both ends. With two beats per wave,
+  bar phases 0 and 0.5 are dark. Phase 0.25 puts a size-one shell at
+  radius 1.075, a ring at 1.15 or a sweep through its center.
+- `size` scales distances and widths together. Positions use local
+  scan units after material scale. Brightness comes from `strength`
+  and a linear RGB color. Invalid inputs return an inactive light.
+- Keep the wave off until the clock is ready. An estimated beat grid may
+  drift relative to authored cues. For precise hit events, use the song
+  time example above. Reset the target and discard pending hand markers
+  on a source change, pause or seek.
+
 ## Reading the game's own music source
 
 1. Use the toolkit from the same commit, with the packed Quest renderer
