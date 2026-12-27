@@ -84,7 +84,7 @@ namespace SplatXR
                 (Colors == null || QuestScenePackage.ValidId(Colors));
         }
 
-        private bool suspended, resumePending;
+        private bool suspended, resumePending, verifiedRequest;
         private sealed class Loaded
         {
             public QuestScenePackage Scene;
@@ -128,7 +128,9 @@ namespace SplatXR
         {
             suspended = false;
             Refresh();
-            bool cancelled = resumePending && resumeFile == null;
+            // A cancelled or failed verified request must not turn into
+            // an unchecked startup request when the renderer is re-enabled.
+            bool cancelled = resumeFile == null && (resumePending || verifiedRequest);
             string name = resumeFile ?? initialFile;
             var ids = resumeIds;
             resumeFile = null;
@@ -158,13 +160,13 @@ namespace SplatXR
             resumePending = pending;
         }
 
-        private static bool ValidName(string file) =>
+        internal static bool ValidName(string file) =>
             !string.IsNullOrEmpty(file) && file.Length > 5 && file[0] != '.' &&
             file.EndsWith(".sxrq", StringComparison.OrdinalIgnoreCase) &&
             file.IndexOfAny(new[] { '/', '\\', ':', '\0' }) < 0 &&
             file.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
 
-        private static void CheckFolder(string path)
+        internal static void CheckFolder(string path)
         {
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("The SplatXR folder must be a regular directory.");
@@ -222,6 +224,7 @@ namespace SplatXR
         private void RequestScene(string fileName, PayloadIds ids)
         {
             CancelLoad();
+            verifiedRequest = ids != null;
             if (owner == null || !isActiveAndEnabled || !owner.isActiveAndEnabled)
                 LastError = "Enable the library and renderer before loading.";
             else if (!ValidName(fileName))

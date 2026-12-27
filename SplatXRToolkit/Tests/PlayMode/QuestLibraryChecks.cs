@@ -3952,5 +3952,101 @@ namespace SplatXR.Tests
             });
             Assert.AreEqual(2, gpu.SubmittedCount);
         }
+
+        [UnityTest]
+        public IEnumerator CatalogSwitchBindsEachCompanionAndPreservesCurrentOnMismatch()
+        {
+            string views = AddViews(red, red);
+            string colors = AddHarmonics(red, red);
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                catalog.entries = new[] {
+                    new QuestSceneCatalog.Entry(green, 2, SceneId(green), null, null),
+                    new QuestSceneCatalog.Entry(red, 2, SceneId(red), FixtureId(views), FixtureId(colors))
+                };
+                library.preloadDirectionalColors = true;
+                library.preloadDetailViews = false;
+                scene.SetActive(true);
+                catalog.LoadScene(library, 0);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.AreEqual(green, library.CurrentFile);
+                catalog.LoadScene(library, 1);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.AreEqual(red, library.CurrentFile);
+                Assert.IsTrue(library.HasDirectionalColors);
+                Assert.AreEqual(1, library.PreparedDetailViewCount);
+                catalog.LoadScene(library, 0);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.AreEqual(green, library.CurrentFile);
+                File.Delete(views);
+                AddViews(red, red, degrees: 8f);
+                catalog.LoadScene(library, 1);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.IsNotEmpty(library.LastError);
+                Assert.AreEqual(green, library.CurrentFile);
+                Assert.AreEqual(SceneId(green), library.CurrentContentId);
+            }
+            finally { Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
+        public void CatalogBoundsAndMissingLibraryDoNotStartARequest()
+        {
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                scene.SetActive(true);
+                Assert.Throws<System.ArgumentOutOfRangeException>(() => catalog.LoadScene(library, 0));
+                catalog.entries = new[] { new QuestSceneCatalog.Entry(red, 2, SceneId(red), null, null) };
+                Assert.Throws<System.ArgumentOutOfRangeException>(() => catalog.LoadScene(library, -1));
+                Assert.Throws<System.ArgumentOutOfRangeException>(() => catalog.LoadScene(library, 1));
+                Assert.Throws<System.ArgumentNullException>(() => catalog.LoadScene(null, 0));
+                Assert.IsFalse(library.IsLoading);
+            }
+            finally { Object.DestroyImmediate(catalog); }
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedCancellationBeforeSuspensionNeverFallsThroughToAnUncheckedFile()
+        {
+            scene.SetActive(true);
+            library.initialFile = red;
+            library.loadFirstOnEnable = true;
+            library.LoadVerifiedScene(green, SceneId(green));
+            library.CancelLoad();
+            for (int i = 0; i < 2; ++i)
+            {
+                scene.SetActive(false);
+                scene.SetActive(true);
+                yield return null;
+                Assert.IsFalse(library.IsLoading);
+                Assert.IsNull(library.CurrentFile);
+                Assert.AreEqual(0, changes.Count);
+            }
+            library.LoadScene(red);
+            yield return WaitFor(() => library.CurrentFile == red);
+            Assert.AreEqual(SceneId(red), library.CurrentContentId);
+        }
+
+        [UnityTest]
+        public IEnumerator FailedFirstVerifiedLoadCannotTurnIntoUnverifiedStartupAfterSuspend()
+        {
+            scene.SetActive(true);
+            library.loadFirstOnEnable = true;
+            library.initialFile = green;
+            library.LoadVerifiedScene(green, SceneId(red));
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            scene.SetActive(false);
+            scene.SetActive(true);
+            yield return null;
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNull(library.CurrentFile);
+            Assert.AreEqual(0, changes.Count);
+            library.LoadVerifiedScene(red, SceneId(red));
+            yield return WaitFor(() => library.CurrentFile == red);
+            Assert.AreEqual(SceneId(red), library.CurrentContentId);
+        }
     }
 }

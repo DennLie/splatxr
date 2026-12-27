@@ -127,6 +127,20 @@ adb shell mv -n /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.pa
 
 5. Choose **Initial File** (a file name only) or leave **Load First On Enable** on for the first file in ordinal name order. Bind controller or UI events to `NextScene()`, `PreviousScene()` or `LoadScene(string fileName)`. In Play Mode the library inspector shows the local folder, files and status. `Refresh()` updates `Files`. Copying files into the app directory needs no app rebuild. Keep your original exports outside the app directory.
 
+**Building the scene list in Unity**
+
+1. Place the trusted .sxrq exports and any matching .sxrv and .sxrh files in one folder. Match the names exactly, including case.
+2. Select **Assets > Create > SplatXR > Quest Scene Catalog**. In the Inspector, click **Rebuild from Prepared Folder**, choose the folder and save the project. The editor checks each package and its companions. Cancellation or an invalid package leaves the previous list in place. The Inspector warns about stray companion files.
+3. Reference the catalog asset from your scene. It stores file names, original counts and IDs. Copy the files separately to the device folder used by `QuestSceneLibrary`. Disable **Load First On Enable** and clear **Initial File** for a catalog-driven menu.
+4. Use `catalog[i].FileName`, `OriginalCount`, `HasViews` and `HasColors` for the menu. The list uses ordinal file name order. Resolve saved selections by name after rebuilding, as indices may change.
+
+```csharp
+if (catalog.Count > 0)
+    catalog.LoadScene(library, 0);
+```
+
+Call this on the main thread with the library enabled. Wait for `sceneChanged` before updating interactions. Use this method for every selection in the menu. The library's own folder navigation remains available and does not consult the catalog.
+
 **Loading a known build of a scene**
 
 For a catalog bundled with your app, set **Load First On Enable** off and leave **Initial File** empty. Call the following method on the active library from the main thread.

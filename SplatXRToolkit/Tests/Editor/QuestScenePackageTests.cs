@@ -221,5 +221,177 @@ namespace SplatXR.Tests
                 Assert.Throws<InvalidDataException>(() => QuestScenePackage.Read(new MemoryStream(copy)), "byte " + offset);
             }
         }
+
+        private static string CatalogId(string file)
+        {
+            byte[] data = File.ReadAllBytes(file);
+            using var sha = SHA256.Create();
+            return BitConverter.ToString(sha.ComputeHash(data, 0, data.Length - 32)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private string CatalogFiles()
+        {
+            Export(Raw(2), "gallery.sxrq");
+            string id = CatalogId(FileName("gallery.sxrq"));
+            var view = new QuestDetailView(Vector3.zero, Quaternion.identity, 85, 129, 129, .064f,
+                .01f, 1300, .11f, 6, 1000, 2, new[] { 1 });
+            using (var file = File.Create(FileName("gallery.sxrv")))
+                new QuestDetailViews(id, 2, new[] { view }).Write(file);
+            var data = new QuestSplatHarmonics.Block[4];
+            for (int i = 1; i < 4; ++i)
+            {
+                data[i].X = data[i].Y = data[i].Z = 0x80808080;
+                data[i].W = 0x7b808080;
+            }
+            using (var file = File.Create(FileName("gallery.sxrh")))
+                QuestSplatHarmonics.Write(file, id, 2, 1, new float[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, data);
+            return id;
+        }
+
+        [Test]
+        public void CatalogKeepsOrdinalFileNamesAndAllThreePayloadIdsAfterSerialization()
+        {
+            string id = CatalogFiles();
+            Export(Raw(3), "Atrium (2).sxrq");
+            File.WriteAllText(FileName("notes.txt"), "not part of the catalog");
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            QuestSceneCatalog copy = null;
+            try
+            {
+                QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                copy = UnityEngine.Object.Instantiate(catalog);
+                Assert.AreEqual(2, copy.Count);
+                var a = copy[0];
+                Assert.AreEqual("Atrium (2).sxrq", a.FileName);
+                Assert.AreEqual(3, a.OriginalCount);
+                Assert.IsFalse(a.HasViews || a.HasColors);
+                Assert.IsNull(a.ViewId);
+                Assert.IsNull(a.ColorId);
+                var b = copy[1];
+                Assert.AreEqual("gallery.sxrq", b.FileName);
+                Assert.AreEqual(2, b.OriginalCount);
+                Assert.IsTrue(b.HasViews && b.HasColors);
+                Assert.AreEqual(id, b.SceneId);
+                Assert.AreEqual(CatalogId(FileName("gallery.sxrv")), b.ViewId);
+                Assert.AreEqual(CatalogId(FileName("gallery.sxrh")), b.ColorId);
+                Assert.IsFalse(JsonUtility.ToJson(copy).Contains(folder));
+                Assert.AreEqual("not part of the catalog", File.ReadAllText(FileName("notes.txt")));
+            }
+            finally
+            {
+                if (copy) UnityEngine.Object.DestroyImmediate(copy);
+                UnityEngine.Object.DestroyImmediate(catalog);
+            }
+        }
+
+        [TestCase("sxrq")]
+        [TestCase("sxrv")]
+        [TestCase("sxrh")]
+        public void CatalogRejectsDamagedPayloadsAndKeepsTheOldList(string ext)
+        {
+            string id = CatalogFiles();
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                Export(Raw(3), "A.sxrq");
+                string path = FileName("gallery." + ext);
+                byte[] blob = File.ReadAllBytes(path);
+                blob[blob.Length - 33] ^= 1;
+                File.WriteAllBytes(path, blob);
+                Assert.Throws<InvalidDataException>(() => QuestSceneCatalogEditor.Rebuild(catalog, folder));
+                Assert.AreEqual(1, catalog.Count);
+                Assert.AreEqual(id, catalog[0].SceneId);
+                CollectionAssert.AreEqual(blob, File.ReadAllBytes(path));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [TestCase("sxrv")]
+        [TestCase("sxrh")]
+        public void CatalogRefusesIntactCompanionsFromAnotherScene(string ext)
+        {
+            CatalogFiles();
+            string other = Raw(2);
+            using (var file = File.OpenWrite(other)) file.Write(BitConverter.GetBytes(2.25f), 0, 4);
+            Export(other, "other.sxrq");
+            File.Copy(FileName("gallery." + ext), FileName("other." + ext));
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                Assert.Throws<InvalidDataException>(() => QuestSceneCatalogEditor.Rebuild(catalog, folder));
+                Assert.AreEqual(0, catalog.Count);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
+        public void CatalogRejectsAnEmptyFolderOrInterruptedBuildBeforeReplacingEntries()
+        {
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                Assert.Throws<InvalidDataException>(() => QuestSceneCatalogEditor.Rebuild(catalog, folder));
+                Export(Raw(3), "A.sxrq");
+                QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                Export(Raw(4), "B.sxrq");
+                Assert.Throws<OperationCanceledException>(() =>
+                    QuestSceneCatalogEditor.Rebuild(catalog, folder, (file, i, count) => i == 1));
+                Assert.AreEqual(1, catalog.Count);
+                Assert.AreEqual("A.sxrq", catalog[0].FileName);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
+        public void CatalogAllowsCancelAfterReadingTheLastFile()
+        {
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                Export(Raw(3), "A.sxrq");
+                QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                Export(Raw(4), "B.sxrq");
+                Assert.Throws<OperationCanceledException>(() =>
+                    QuestSceneCatalogEditor.Rebuild(catalog, folder, (file, i, count) => i == count));
+                Assert.AreEqual(1, catalog.Count);
+                Assert.AreEqual("A.sxrq", catalog[0].FileName);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
+        public void CatalogWarnsAboutOrphansButAllowsIndependentScenesWithoutCompanions()
+        {
+            CatalogFiles();
+            File.Move(FileName("gallery.sxrv"), FileName("gallery_1.sxrv"));
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                var ignored = QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                CollectionAssert.AreEqual(new[] { "gallery_1.sxrv" }, ignored);
+                Assert.AreEqual(1, catalog.Count);
+                Assert.IsFalse(catalog[0].HasViews);
+                Assert.IsTrue(catalog[0].HasColors);
+                Assert.IsTrue(File.Exists(FileName("gallery_1.sxrv")));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
+        public void CatalogRejectsCaseMismatchThatWouldFailOnTheDevice()
+        {
+            CatalogFiles();
+            File.Move(FileName("gallery.sxrh"), FileName("temporary"));
+            File.Move(FileName("temporary"), FileName("gallery.SXRH"));
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                var e = Assert.Throws<InvalidDataException>(() => QuestSceneCatalogEditor.Rebuild(catalog, folder));
+                StringAssert.Contains("gallery.SXRH", e.Message);
+                Assert.AreEqual(0, catalog.Count);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
     }
 }
