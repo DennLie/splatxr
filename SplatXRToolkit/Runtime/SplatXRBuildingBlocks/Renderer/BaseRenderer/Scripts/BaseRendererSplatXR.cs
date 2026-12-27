@@ -81,6 +81,8 @@ namespace SplatXR
         public bool questStabilizeLod;
         [Tooltip("Blend complete central proxy upgrades for three frames. For live prepared scans with stabilized LoD, precise sort, dense proxies, trimmed edges, a positive splat limit and Skip Pixel Estimate. Keep Pixel Budget at zero.")]
         public bool questBlendLod;
+        [Tooltip("With Blend Central LoD, try one upgrade within 30 degrees when no transition is selected. Experimental. Compare GPU time and detail stability on device.")]
+        public bool questBlendLodFallback;
         [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
         public bool questDenseProxies;
 
@@ -503,7 +505,7 @@ namespace SplatXR
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
                 questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod,
-                SignalSource ? SignalSource.CurrentPulseRegion : default);
+                SignalSource ? SignalSource.CurrentPulseRegion : default, questBlendLodFallback);
         }
 
         private void Update()

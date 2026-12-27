@@ -70,13 +70,13 @@ namespace SplatXR.Tests
 
             internal void Tick(int limit, bool draw = true, bool mix = true, bool dense = true,
                 QuestLocalPulse first = default, QuestLocalPulse second = default, QuestSplatColor color = default,
-                Camera[] portals = null)
+                Camera[] portals = null, bool fallback = false)
             {
                 Renderer.Render(Eye, Source, model.transform, 0, 0, false, default, default, default, limit,
                     0, trimEdges: true, denseProxies: dense, preciseDistance: true, submit: draw,
                     skipPixelEstimate: true, stabilizeLod: true, gamePulse: first, secondPulse: second,
                     gameColor: color, blendLod: mix, portalLeft: portals?[0], portalRight: portals?[1],
-                    queuePortal: portals != null);
+                    queuePortal: portals != null, blendLodFallback: fallback);
             }
 
             internal void Join()
@@ -649,6 +649,36 @@ namespace SplatXR.Tests
             Assert.Zero(active.LastSubmission.GameMotionGain2);
             Assert.AreEqual(0, active.BlendingGroups);
             Assert.That(scan.Centroid(), Is.EqualTo(0f).Within(.15f));
+        }
+
+        [UnityTest]
+        public IEnumerator IdleFallbackBlendsOffCenterOnlyWhenRequested()
+        {
+            // At 60 degrees the coarse group's bounds touch the frustum
+            // and cannot seed a transition. At 85 degrees the same group
+            // fits entirely, with its center still 21.8 degrees off axis.
+            foreach (float fov in new[] { 60f, 85f })
+            foreach (bool fallback in new[] { false, true })
+            {
+                using var scan = new LiveScan();
+                scan.Eye.fieldOfView = fov;
+                scan.Eye.transform.position = Vector3.left * .8f;
+                scan.Tick(8, fallback: fallback);
+                scan.Join();
+                yield return null;
+                scan.Tick(8, fallback: fallback);
+                Assert.AreEqual(4, scan.Renderer.SubmittedCount);
+                yield return null;
+                scan.Tick(24, fallback: fallback);
+                scan.Join();
+                yield return null;
+                scan.Tick(24, fallback: fallback);
+                bool eligible = fallback && fov == 85f;
+                Assert.AreEqual(eligible ? 20 : 16, scan.Renderer.SubmittedCount, $"fov={fov} fallback={fallback}");
+                Assert.AreEqual(eligible ? 1 : 0, scan.Renderer.BlendingGroups);
+                Assert.Greater(scan.Centroid(), 25f);
+                yield return null;
+            }
         }
 
         [UnityTest]

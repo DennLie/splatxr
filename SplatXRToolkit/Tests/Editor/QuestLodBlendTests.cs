@@ -9,13 +9,13 @@ namespace SplatXR.Tests
     {
         private static void Check(bool value, string what) => Assert.IsTrue(value, what);
         private static Matrix4x4 Identity => new Matrix4x4 { m00 = 1, m11 = 1, m22 = 1, m33 = 1 };
-        private static Blend.Pose Pose(float x = 0, float c = 1, float s = 0)
+        private static Blend.Pose Pose(float x = 0, float c = 1, float s = 0, bool fallback = false)
         {
             Matrix4x4 left = new Matrix4x4 { m00 = c, m02 = -s, m03 = -c*x+.032f, m11 = 1,
                                              m30 = s, m32 = c, m33 = -s*x };
             Matrix4x4 right = left;
             right.m03 -= .064f;
-            return new Blend.Pose(left, right, Identity, Identity, .05f, 500);
+            return new Blend.Pose(left, right, Identity, Identity, .05f, 500, fallback);
         }
 
         // Feed the real selector one or more complete mock ranges. Mirror
@@ -108,6 +108,97 @@ namespace SplatXR.Tests
                 Live.Publish();
                 return Draw(frame);
             }
+        }
+
+        private static void Place(Fixture f, int cell, float x)
+        {
+            for (int i = 0; i < 84; ++i) f.Centers[f.N + cell * 84 + i].x = x;
+        }
+
+        [TestCase(false, false, .40f, 20, 0)]
+        [TestCase(true, false, .40f, 20, 0)]
+        [TestCase(false, true, .40f, 20, 0)]
+        [TestCase(true, true, .40f, 20, 1)]
+        [TestCase(true, true, .40f, 19, 0)]
+        [TestCase(true, true, .55f, 20, 0)] // One eye lies outside 30 degrees.
+        [TestCase(false, false, .10f, 20, 1)]
+        public void FallbackRequiresTwoEligiblePosesAndSpareBudget(
+            bool before, bool after, float x, int cap, int expected)
+        {
+            var f = new Fixture(1);
+            Place(f, 0, x);
+            f.Current = Pose(fallback: before);
+            f.Width[0] = 4;
+            f.Step(1);
+            f.Current = Pose(fallback: after);
+            f.Width[0] = 16;
+            var packet = f.Step(2, cap);
+            Assert.AreEqual(expected, packet.Count);
+            Assert.AreEqual(expected * 4, f.Extra);
+            Assert.LessOrEqual(f.Base + f.Extra, cap);
+        }
+
+        [Test]
+        public void FallbackUsesOnlyOneIdleSlotAndDoesNotBlockTheNextList()
+        {
+            var f = new Fixture(3) { Current = Pose(fallback: true) };
+            for (int i = 0; i < 3; ++i)
+            {
+                Place(f, i, .45f - i * .05f);
+                f.Width[i] = 4;
+            }
+            f.Step(1);
+            for (int i = 0; i < 3; ++i) f.Width[i] = 16;
+            var a = f.Step(2);
+            Assert.AreEqual(1, a.Count);
+            Assert.AreEqual(f.N + 2 * 84 + 64, a[0].NewBase);
+            Assert.AreEqual(1, a[0].Quarter);
+            f.Current = Pose(fallback: false);
+            f.Build(frame: 2, allowSubmit: true);
+            Assert.IsTrue(f.Live.CanPublishAt(3));
+            f.Live.Publish();
+            var b = f.Draw(3);
+            Assert.AreEqual(1, b.Count);
+            Assert.AreEqual(2, b[0].Quarter);
+            Assert.AreEqual(a[0].NewBase, b[0].NewBase);
+            Assert.AreEqual(3, f.Draw(4)[0].Quarter);
+            Assert.AreEqual(4, f.Draw(5)[0].Quarter);
+        }
+
+        [Test]
+        public void SmallCentralUpgradePrecedesLargerOuterUpgrade()
+        {
+            var f = new Fixture(2) { Current = Pose(fallback: true) };
+            Place(f, 0, .4f);
+            f.Width[0] = 16;
+            f.Width[1] = 4;
+            f.Step(1);
+            f.Width[0] = 64;
+            f.Width[1] = 16;
+            var a = f.Step(2);
+            Assert.AreEqual(1, a.Count);
+            Assert.AreEqual(f.N + 84 + 64, a[0].NewBase);
+            Assert.AreEqual(4, f.Extra);
+        }
+
+        [Test]
+        public void OuterOpaquePairsCannotReorderCentralCandidates()
+        {
+            var f = new Fixture(2) { Current = Pose(fallback: true) };
+            for (int i = 0; i < 2; ++i)
+            {
+                Place(f, i, i == 0 ? .8f : .4f);
+                int start = 84 * i;
+                f.Centers[f.N + start + 80].x = .07f + .07f * i;
+                f.Centers[f.N + start + 64].x = .07f + .07f * i;
+                Blend.SetClass(f.Alpha, start + 64, 1);
+                f.Width[i] = 4;
+            }
+            f.Step(1);
+            f.Width[0] = f.Width[1] = 16;
+            var a = f.Step(2, 36);
+            Assert.AreEqual(1, a.Count);
+            Assert.AreEqual(f.N + 64, a[0].NewBase);
         }
 
         [Test]

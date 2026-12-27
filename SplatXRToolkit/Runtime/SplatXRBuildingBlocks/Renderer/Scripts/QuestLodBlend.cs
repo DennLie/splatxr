@@ -8,6 +8,8 @@ namespace SplatXR
     internal sealed class QuestLodBlend
     {
         internal const int MaxGroups = 5, MaxExtra = 80;
+        private const float CentralCone2 = .07179677f; // tan^2(15 degrees)
+        private const float FallbackCone2 = 1f / 3f;   // tan^2(30 degrees)
 
         // Classify once in the existing packed proxy load loop. The cut is
         // the first positive binary16 value >= 1/255, then 0.5.
@@ -34,16 +36,17 @@ namespace SplatXR
             private readonly Matrix4x4 left, right;
             private readonly float near, far;
             internal bool Valid => near > 0f && far > near && far < float.PositiveInfinity;
-            private const float Cone2 = 0.07179677f; // tan^2(15 degrees)
+            internal readonly bool AllowFallback;
 
             internal Pose(Matrix4x4 leftLocalClip, Matrix4x4 rightLocalClip,
-                in Matrix4x4 lp, in Matrix4x4 rp, float near, float far)
+                in Matrix4x4 lp, in Matrix4x4 rp, float near, float far, bool allowFallback = false)
             {
                 bool l = Normalize(ref leftLocalClip, lp), r = Normalize(ref rightLocalClip, rp);
                 left = leftLocalClip;
                 right = rightLocalClip;
                 this.near = l && r ? near : 0f;
                 this.far = far;
+                AllowFallback = allowFallback;
             }
 
             private static bool Finite(float v) => v >= float.MinValue && v <= float.MaxValue;
@@ -74,12 +77,12 @@ namespace SplatXR
                 return x * x + y * y;
             }
 
-            internal bool Inside(in Vector3 p, ref float worst)
+            internal bool Inside(in Vector3 p, ref float worst, float cone2 = CentralCone2)
             {
                 worst = Math.Max(worst, Eye(left, p));
-                if (!(worst <= Cone2)) return false;
+                if (!(worst <= cone2)) return false;
                 worst = Math.Max(worst, Eye(right, p));
-                return worst <= Cone2;
+                return worst <= cone2;
             }
         }
 
@@ -324,6 +327,7 @@ namespace SplatXR
                 internal int Cell, At, Covered;
                 internal float Angle2;
                 internal bool Opaque;
+                internal bool Fallback => Angle2 > CentralCone2;
             }
 
             private readonly QuestLodCell[] cells;
@@ -416,6 +420,8 @@ namespace SplatXR
             private bool Measure(ref Candidate c)
             {
                 Group group = c.Range;
+                bool allowFallback = previous.AllowFallback && Current.AllowFallback;
+                float cone2 = allowFallback ? FallbackCone2 : CentralCone2;
                 c.Angle2 = float.PositiveInfinity;
                 for (int i = 0; i < group.NewCount / 4; ++i)
                 {
@@ -423,14 +429,22 @@ namespace SplatXR
                     int oldAlpha = Opacity(alpha, a - originals);
                     if (oldAlpha == 0) continue;
                     float outer = 0;
-                    if (!previous.Inside(centers[a], ref outer) || !Current.Inside(centers[a], ref outer)) continue;
+                    if (!previous.Inside(centers[a], ref outer, cone2) || !Current.Inside(centers[a], ref outer, cone2)) continue;
                     for (int k = 0; k < 4; ++k)
                     {
                         int b = group.NewBase + 4 * i + k;
                         int newAlpha = Opacity(alpha, b - originals);
                         if (newAlpha == 0) continue;
                         float both = outer;
-                        if (!previous.Inside(centers[b], ref both) || !Current.Inside(centers[b], ref both)) continue;
+                        if (!previous.Inside(centers[b], ref both, cone2) || !Current.Inside(centers[b], ref both, cone2)) continue;
+                        // For a group that touches the center, keep exactly the
+                        // original coverage and opacity score regardless of pair order.
+                        if (allowFallback && c.Covered != 0 && (both > CentralCone2) != c.Fallback)
+                        {
+                            if (!c.Fallback) continue;
+                            c.Covered = 0;
+                            c.Opaque = false;
+                        }
                         c.Angle2 = Math.Min(c.Angle2, both);
                         c.Opaque |= oldAlpha == 2 && newAlpha == 2;
                         c.Covered += 256 / group.NewCount;
@@ -442,6 +456,7 @@ namespace SplatXR
             private static bool Better(in Candidate a, in Candidate b)
             {
                 if (a.Range.Quarter != b.Range.Quarter) return a.Range.Quarter < b.Range.Quarter;
+                if (a.Fallback != b.Fallback) return !a.Fallback;
                 if (a.Range.NewCount != b.Range.NewCount) return a.Range.NewCount > b.Range.NewCount;
                 if (a.Opaque != b.Opaque) return a.Opaque;
                 if (a.Angle2 != b.Angle2) return a.Angle2 < b.Angle2;
@@ -473,6 +488,9 @@ namespace SplatXR
                     bool useLarge = room >= 16 && l < nLarge && (s == nSmall || Better(large[l], small[s]));
                     if (!useLarge && s == nSmall) break;
                     Candidate c = useLarge ? large[l++] : small[s++];
+                    // Carries and central candidates sort first. Only an idle
+                    // list may start a single wider transition. Never wait for it.
+                    if (n != 0 && c.Fallback) break;
                     room -= c.Range.NewCount / 4;
                     int j = n++;
                     while (j > 0 && chosen[j - 1].At > c.At)

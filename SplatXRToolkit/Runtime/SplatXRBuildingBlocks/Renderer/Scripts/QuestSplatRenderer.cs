@@ -909,7 +909,8 @@ namespace SplatXR
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
             QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0,
-            QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default)
+            QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default,
+            bool blendLodFallback = false)
         {
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
@@ -1070,7 +1071,7 @@ namespace SplatXR
             {
                 var localLeft = view.Left * view.Matrix;
                 blendPose = new QuestLodBlend.Pose(localLeft, view.Stereo ? view.Right * view.Matrix : localLeft,
-                    lp, view.Stereo ? rp : lp, view.Lod.Near, view.Lod.Far);
+                    lp, view.Stereo ? rp : lp, view.Lod.Near, view.Lod.Far, blendLodFallback);
             }
             // If a lowered target consumes the spare space, evict outgoing
             // IDs immediately. The clean order keeps the usual update policy.
