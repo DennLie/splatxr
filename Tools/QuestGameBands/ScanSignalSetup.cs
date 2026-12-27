@@ -22,12 +22,20 @@ public static class ScanSignalSetup
         return (strength < 1f ? strength : 1f) * (float)(t * t * (3 - 2 * t));
     }
 
+    // Prefer absolute times on a song clock. At the exact end, subtracting
+    // the start can round the age down and leave an invisible active pulse.
+    public static float HitLevelAt(double now, double start, float strength)
+    {
+        if (!(now > start && now < start + .125)) return 0f;
+        return HitLevel(now - start, strength);
+    }
+
     // This path owns all four levels. Do not mix it with another input writer.
     // Send the band's current levels every update, also after a hit has ended.
     public static bool SongFrame(SplatAudioResponse response, float low, float mid, float high,
         double currentSongTime, double lastHitTime, float strength)
     {
         return response && response.SetFrame(low, mid, high,
-            HitLevel(currentSongTime - lastHitTime, strength));
+            HitLevelAt(currentSongTime, lastHitTime, strength));
     }
 }

@@ -158,13 +158,13 @@ response.colorRadius = 0f;
 Call on the main thread before the scan draws. The two levels in this
 example are independent envelopes in [0, 1]. For known timelines, each
 can come from a different `ScanBeatTrack.PeakLevel`. For physical hits,
-use the two event times on the gameplay clock. Check the end time before
-subtracting the start so the level becomes exactly zero at the boundary.
-Pass zero strength for an empty slot.
+use the two event times on the gameplay clock. `HitLevelAt` checks the
+end time before subtracting the start. Pass zero strength for an empty
+slot.
 
 ```csharp
-float levelA = now >= startA + .125 ? 0f : ScanSignalSetup.HitLevel(now - startA, strengthA);
-float levelB = now >= startB + .125 ? 0f : ScanSignalSetup.HitLevel(now - startB, strengthB);
+float levelA = ScanSignalSetup.HitLevelAt(now, startA, strengthA);
+float levelB = ScanSignalSetup.HitLevelAt(now, startB, strengthB);
 response.SetBandFrame(low, mid, high);
 bool accepted = response.SetPulseFrame(
     new SplatXR.QuestLocalPulse(localA, .65f, .4f * levelA),

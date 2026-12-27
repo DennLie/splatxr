@@ -281,4 +281,36 @@ public sealed class ScanBeatTrackChecks
         var pair = new ScanBeatTrack(new ScanBeatTrack.Cue(1), new ScanBeatTrack.Cue(1.075, .5f));
         Assert.AreEqual(.5f, pair.PeakLevel(1.075));
     }
+
+    [Test]
+    public void LiveHitEndsWithExactlyZeroAtTheSongTimeBoundary()
+    {
+        const double start = .020;
+        Assert.IsTrue(ScanSignalSetup.SongFrame(signal, .34f, .2f, .1f, start + .124, start, 1f));
+        Assert.Greater(signal.Beat, 0f);
+        Assert.IsTrue(ScanSignalSetup.SongFrame(signal, .34f, .2f, .1f, start + .125, start, 1f));
+        Assert.AreEqual(0f, signal.Beat);
+        Assert.AreEqual(.34f, signal.Bands.x);
+    }
+
+    [Test]
+    public void LiveHitSharesTheClockAndReleasesEachSideIndependently()
+    {
+        foreach (var t in new[] { -.220, 0, .020, .099, .25, 1, 3599.96, 7200.17, 36000.07 })
+        {
+            Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(t, t, 1));
+            Assert.AreEqual(.8f, ScanSignalSetup.HitLevelAt(t + .050, t, .8f));
+            Assert.Greater(ScanSignalSetup.HitLevelAt(t + .124, t, .8f), 0);
+            Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(t + .125, t, .8f));
+            Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(t + .126, t, .8f));
+        }
+
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(.145, .020, 1));
+        Assert.Greater(ScanSignalSetup.HitLevelAt(.145, .120, 1), 0);
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(double.NaN, 0, 1));
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(.2, double.NaN, 1));
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(.05, 0, float.NaN));
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(double.PositiveInfinity, 0, 1));
+        Assert.AreEqual(0f, ScanSignalSetup.HitLevelAt(.05, double.NegativeInfinity, 1));
+    }
 }
