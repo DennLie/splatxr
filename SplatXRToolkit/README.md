@@ -226,6 +226,28 @@ signals. `ColorSignals.None` disables the tint. A zero `motion` or
 envelopes, so the new choice can take effect immediately. Call
 `ResetSignals()` first to start from silence.
 
+**Optional local twist.** Set `response.twist = true` to turn a region
+around the line through the hit and the common camera position used for
+the latest visible sort. A positive or negative `motion` sets the direction.
+With direct control use `QuestLocalPulse.Twist(localHit, .5f, strength)`.
+The default remains radial. Keep the hit location steady during a peak.
+A newly published order can change the axis when you step sideways or
+rotate the scan. Use a short hit on a stable target. Avoid twisting a
+rapidly turning object when a world-fixed axis matters.
+
+Use a uniformly scaled packed base scan and a sphere fully within the
+guarded live view. A single eye can supply the coverage in a shared stereo
+list. The turn fades in the last quarter radius of clearance. Cropped or
+temporary views, nonuniform scaling, a center at the ordering eye and
+incomplete coverage suppress the turn. The independent tint can continue.
+Check `QuestPulseReady` after switching shapes. A zero amplitude restores
+the ordinary projection. Arming either motion can still switch a prepared
+view to live selection even at strength zero. Arm once before gameplay,
+wait for `QuestPulseReady` on a visible target and keep the radius and
+motion setting enabled across silent beats. Disarm after the song to
+allow prepared levels again. The twist deforms the rendered splats only.
+Physics and its collision meshes stay at rest.
+
 For scheduled hits and delayed spectra, use real elapsed seconds on
 one clock. Keep future markers in the game and submit each event once
 when due. A late event starts partway through its release. Queue data

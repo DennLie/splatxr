@@ -78,6 +78,8 @@ namespace SplatXR
         private const string GameColorKeyword = "SPLATXR_GAME_COLOR";
         private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
         private static readonly int LocalPulseId = Shader.PropertyToID("_SplatLocalPulse");
+        private const string GameTwistKeyword = "SPLATXR_GAME_TWIST";
+        private static readonly int TwistAxisId = Shader.PropertyToID("_SplatTwistAxis");
         private static readonly int LocalGainId = Shader.PropertyToID("_SplatLocalGain");
         private static readonly int GameTintId = Shader.PropertyToID("_SplatGameTint");
         private static readonly int GameSphereId = Shader.PropertyToID("_SplatGameSphere");
@@ -158,11 +160,12 @@ namespace SplatXR
         internal bool UsingLocalPulse { get; private set; }
         private bool keepInteriorPulse;
         private Vector4 submittedSphere;
+        private bool submittedTwist;
         // Never share these with the selection worker.
         private readonly Plane[] pulsePlanes = new Plane[6];
 
         internal bool SubmittedPulse(QuestLocalPulse pulse) => UsingLocalPulse && pulse.Armed &&
-            pulse.Sphere.Equals(submittedSphere);
+            pulse.IsTwist == submittedTwist && pulse.Sphere.Equals(submittedSphere);
         private bool hasShadow;
 
         // Direction points from the light toward receivers. Unity scales a
@@ -601,6 +604,9 @@ namespace SplatXR
             // The local pulse changes both center and covariance. The two
             // tangential stretches are 1 + gain * (1-q)^2 and the radial
             // stretch is 1 + gain * (1-q) * (1-5q) for 0 <= q <= 1.
+            // A twist rotates a center at most |gain| * (1-q)^2 radians.
+            // Its shear is bounded by 4 * |gain| * q * (1-q), at most .2.
+            // The same support and center bounds apply to both shapes.
             public float RadiusScale => Kind == Effect.LocalPulse ? 1.20001f :
                 Kind == Effect.Pulse ? 1f + .3f * PulseAmplitude : Mathf.Max(1f, Mathf.Abs(scale));
 
@@ -695,6 +701,14 @@ namespace SplatXR
                 !Crop && Detail == null &&
                 (pulse.Inside(Left, Matrix, scale, keep, scratch) ||
                  (Stereo && pulse.Inside(Right, Matrix, scale, keep, scratch)));
+
+            public float TwistWeight(QuestLocalPulse pulse, float scale, Plane[] scratch)
+            {
+                if (Crop || Detail != null) return 0f;
+                float left = pulse.Coverage(Left, Matrix, scale, true, scratch);
+                if (!Stereo || left >= 1f) return left;
+                return Mathf.Max(left, pulse.Coverage(Right, Matrix, scale, true, scratch));
+            }
 
             // Matches accepts small movement for normal order reuse. A pulse
             // round trip requires exactly the same camera and allocation inputs.
@@ -816,6 +830,7 @@ namespace SplatXR
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
             bool localPulse = baseShader && Packed && gamePulse.Armed;
+            bool twist = localPulse && gamePulse.IsTwist;
             float materialScale = source.GetFloat(ScaleId);
             var motion = Motion.Capture(shaderEffect, source);
             var view = new View
@@ -888,13 +903,15 @@ namespace SplatXR
             // A global support expansion changes the cost of distant cells
             // and can displace visible detail at the very first beat. Preserve
             // the static live plan when one eye contains every affected center.
-            bool interior = localPulse && LodActive && motion.Kind == Effect.Static &&
+            bool interior = localPulse && !twist && LodActive && motion.Kind == Effect.Static &&
                 (detailViews == null || !AllowDetailViews) &&
                 view.CoversPulse(gamePulse, materialScale, keepInteriorPulse, pulsePlanes);
             keepInteriorPulse = interior;
             var drawMotion = localPulse ? new Motion(Effect.LocalPulse) : motion;
             float drawPadding = localPulse ? view.Padding + drawMotion.PulsePadding(model) : view.Padding;
-            if (localPulse && !interior)
+            // Twist stays on live static selection. At the edge the effect
+            // fades out instead of changing the selected detail or the order.
+            if (localPulse && !interior && !twist)
             {
                 view.Motion = motion = drawMotion;
                 view.Padding = drawPadding;
@@ -1238,15 +1255,38 @@ namespace SplatXR
                 }
                 // The visible order can lag behind a turn, object transform
                 // or target change. Check the actual selection again at draw.
-                localPulse = localPulse && !TemporaryCoverage &&
-                    (interior
-                        ? (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
-                          publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)
-                        : publishedView.Motion.Kind == Effect.LocalPulse &&
-                          (publishedView.CanFinishTransition(view) ||
-                           publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)));
+                Vector3 axis = default;
+                float gain = gamePulse.Gain;
+                if (twist)
+                {
+                    // Preserve squared distances about the actual sort eye.
+                    // A more recent pose (or a different axis for each eye)
+                    // would invalidate the shared order on lateral movement.
+                    localPulse = !TemporaryCoverage && motion.Kind == Effect.Static &&
+                        (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
+                        QuestLocalPulse.Uniform(view.Matrix) &&
+                        gamePulse.TryTwistAxis(publishedView.Matrix, publishedView.Eye, materialScale, out axis);
+                    if (localPulse)
+                    {
+                        float weight = Mathf.Min(view.TwistWeight(gamePulse, materialScale, pulsePlanes),
+                            publishedView.TwistWeight(gamePulse, materialScale, pulsePlanes));
+                        localPulse = weight > 0;
+                        gain *= weight;
+                    }
+                }
+                else
+                {
+                    localPulse = localPulse && !TemporaryCoverage &&
+                        (interior
+                            ? (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
+                              publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)
+                            : publishedView.Motion.Kind == Effect.LocalPulse &&
+                              (publishedView.CanFinishTransition(view) ||
+                               publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)));
+                }
                 submittedSphere = localPulse ? gamePulse.Sphere : default;
-                bool deform = localPulse && gamePulse.Gain != 0f;
+                submittedTwist = localPulse && twist;
+                bool deform = localPulse && gain != 0f;
                 // Color alone must use the original projection arithmetic. Even
                 // a zero-strength displacement can change edge coverage by a bit.
                 if (baseShader)
@@ -1254,10 +1294,13 @@ namespace SplatXR
                     if (deform)
                     {
                         properties.SetVector(LocalPulseId, gamePulse.Sphere);
-                        properties.SetFloat(LocalGainId, gamePulse.Gain);
-                        material.EnableKeyword(GamePulseKeyword);
+                        properties.SetFloat(LocalGainId, gain);
+                        if (twist) properties.SetVector(TwistAxisId, axis);
                     }
+                    if (deform && !twist) material.EnableKeyword(GamePulseKeyword);
                     else material.DisableKeyword(GamePulseKeyword);
+                    if (deform && twist) material.EnableKeyword(GameTwistKeyword);
+                    else material.DisableKeyword(GameTwistKeyword);
                 }
                 bool colorOnly = Packed && gameColor.Active && !deform;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);

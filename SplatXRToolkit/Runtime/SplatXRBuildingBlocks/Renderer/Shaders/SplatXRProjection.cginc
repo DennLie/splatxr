@@ -213,15 +213,25 @@ float3 SplatRayColor(uint id, float3 world)
 }
 #endif
 
-#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE))
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST))
 #define SPLATXR_GAME_COLOR_ACTIVE
-#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_GAME_PULSE)
+#if defined(SPLATXR_BASE_PROJECTION) && (defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST))
 #define SPLATXR_LOCAL_PULSE
 float4 _SplatLocalPulse; // Local center after material scale, inverse radius squared
 float _SplatLocalGain;
 #endif
 float4 _SplatGameTint;    // Zero-luminance direction, mix
 float4 _SplatGameSphere;  // World point, inverse radius squared or zero
+#if defined(SPLATXR_LOCAL_PULSE) && defined(SPLATXR_GAME_TWIST)
+float4 _SplatTwistAxis; // Unit vector in the same model space as the pulse.
+float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, float3 gradient)
+{
+    // Apply the transpose rotation, followed by its radial angle derivative.
+    float3 z = row - turn.x * cross(axis, row)
+        + turn.y * (axis * dot(axis, row) - row);
+    return z + dot(z, tangent) * gradient;
+}
+#endif
 float3 SplatGameColor(float3 rgb, float3 world)
 {
     float3 delta = world - _SplatGameSphere.xyz;
@@ -410,9 +420,25 @@ v2f vert (appdata v)
     float3 localCenter = centerPos * _ScaleFactor;
     float3 radial = localCenter - _SplatLocalPulse.xyz;
     float w = saturate(1.0 - dot(radial, radial) * _SplatLocalPulse.w);
+#if defined(SPLATXR_GAME_TWIST)
+    // The signed angle is twice atan(t). Its radius falloff leaves both
+    // position and covariance unchanged at the support boundary.
+    float3 axisTwist = _SplatTwistAxis.xyz;
+    float tw_u = _SplatLocalGain * w;
+    float tw_t = (0.5 * tw_u) * w;
+    float tw_inv = rcp(1.0 + tw_t * tw_t);
+    float tw_sn = 2.0 * tw_t * tw_inv;
+    float2 turnTwist = float2(tw_sn, tw_t * tw_sn);
+    float3 tangentTwist = cross(axisTwist, radial);
+    float3 twistedCenter = localCenter + tw_sn * tangentTwist
+        + turnTwist.y * cross(axisTwist, tangentTwist);
+    float3 twistGradient = (-4.0 * tw_u * tw_inv * _SplatLocalPulse.w) * radial;
+    float4 worldCenter = mul(localToWorld, float4(twistedCenter, 1.0));
+#else
     float stretch = _SplatLocalGain * w;
     float expansion = stretch * w;
     float4 worldCenter = mul(localToWorld, float4(localCenter + expansion * radial, 1.0));
+#endif
 #elif defined(SPLATXR_PULSE)
     float4 worldCenter = mul(localToWorld, float4(pulsePosition, 1.0));
 #elif !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE) && !defined(SPLATXR_DIGITAL_RAIN)
@@ -456,9 +482,14 @@ v2f vert (appdata v)
 #if defined(SPLATXR_LOCAL_PULSE)
     // Chain the local deformation Jacobian into both projection rows.
     // Works on thin and singular Gaussians without inverting covariance.
+#if defined(SPLATXR_GAME_TWIST)
+    T0 = TwistProjectRow(T0, axisTwist, turnTwist, tangentTwist, twistGradient);
+    T1 = TwistProjectRow(T1, axisTwist, turnTwist, tangentTwist, twistGradient);
+#else
     float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
     T0 = (1.0 + expansion) * T0 + dot(T0, radial) * gradient;
     T1 = (1.0 + expansion) * T1 + dot(T1, radial) * gradient;
+#endif
 #endif
 
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)

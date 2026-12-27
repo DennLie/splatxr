@@ -37,7 +37,9 @@ namespace SplatXR
         [ColorUsage(false, false)] public Color beatColor = new Color(.9f, .25f, 1);
         [Min(0), Tooltip("Radius in renderer local units. Zero disarms the pulse and allows static prepared views.")]
         public float pulseRadius = .6f;
-        [Range(-1, 1), Tooltip("Use negative values to contract instead of expanding.")]
+        [Tooltip("Turn a fully visible, uniformly scaled region around its direction to the shared ordering eye.")]
+        public bool twist;
+        [Range(-1, 1), Tooltip("Negative values contract a radial pulse or reverse the local twist.")]
         public float motion = .4f;
         [Range(.01f, 1f), Tooltip("Seconds for a band to fall to half strength without new input.")]
         public float bandHalfLife = .07f;
@@ -263,7 +265,9 @@ namespace SplatXR
 
         private QuestLocalPulse PulseAt(Vector3 point) =>
             motion != 0 && pulseRadius > 0
-                ? new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius, motion * MotionLevel)
+                ? (twist
+                    ? QuestLocalPulse.Twist(transform.InverseTransformPoint(point), pulseRadius, motion * MotionLevel)
+                    : new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius, motion * MotionLevel))
                 : default;
 
         // Rebinding never advances the envelopes or consumes a marker.

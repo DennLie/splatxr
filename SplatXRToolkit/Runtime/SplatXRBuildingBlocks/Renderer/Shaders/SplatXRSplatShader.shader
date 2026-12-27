@@ -50,7 +50,7 @@ Shader "SplatXR/SplatShader"
 
             #pragma multi_compile_local_vertex _ SPLATXR_FILTER_THIN
             #pragma multi_compile_local_vertex _ SPLATXR_DIRECTIONAL
-            #pragma multi_compile_local_vertex _ SPLATXR_GAME_COLOR SPLATXR_GAME_PULSE
+            #pragma multi_compile_local_vertex _ SPLATXR_GAME_COLOR SPLATXR_GAME_PULSE SPLATXR_GAME_TWIST
             #pragma multi_compile_local_vertex _ SPLATXR_SPHERE_SHADOW
 
             #define SPLATXR_BASE_PROJECTION

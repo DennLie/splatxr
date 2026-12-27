@@ -2135,6 +2135,286 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator GameTwistUsesTheSelectedBeatAndResetsBetweenTargets()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            var point = new GameObject("Moving hit target");
+            try
+            {
+                Assert.IsFalse(input.twist);
+                input.motionFrom = SplatAudioResponse.MotionSignal.Beat;
+                input.colorFrom = SplatAudioResponse.ColorSignals.High;
+                input.focus = point.transform;
+                point.transform.position = new Vector3(0, -.2f, 2);
+                input.pulseRadius = .5f;
+                input.motion = -.75f;
+                input.twist = true;
+                Assert.IsTrue(input.SetFrame(1, 0, .6f, .8f));
+                var hit = input.CurrentPulse;
+                Assert.IsTrue(hit.IsTwist);
+                Assert.AreEqual(-.12f, hit.Gain, 1e-6f);
+                Assert.IsTrue(renderer.QuestColor.Active);
+                Assert.IsTrue(input.SetFrame(1, 0, .6f, 0));
+                Assert.IsTrue(input.CurrentPulse.IsTwist && input.CurrentPulse.Armed);
+                Assert.AreEqual(0, input.CurrentPulse.Gain);
+                input.twist = false;
+                Assert.IsFalse(input.CurrentPulse.IsTwist);
+                input.twist = true;
+                Object.DestroyImmediate(point);
+                Assert.IsFalse(input.CurrentPulse.Armed);
+                Assert.IsFalse(renderer.QuestPulseReady);
+                input.enabled = false;
+                Assert.IsFalse(renderer.QuestPulse.Armed);
+                Assert.IsFalse(renderer.QuestColor.Active);
+            }
+            finally { if (point) Object.Destroy(point); }
+        }
+
+        [Test]
+        public void GameTwistAxisUsesTheOrderingEyeAndUniformScanSpace()
+        {
+            var hit = new Vector3(.28f,-.2f,1.3f);
+            var pulse = QuestLocalPulse.Twist(hit,.5f,1);
+            var model = Matrix4x4.TRS(new Vector3(-2,.5f,1), Quaternion.Euler(12,75,-3), new Vector3(2,-2,2));
+            foreach (float scale in new[] { -.5f, .1f, 1f, 2f })
+            {
+                var order = model * Matrix4x4.Scale(Vector3.one*scale);
+                var eye = new Vector3(.3f,1.5f,-3);
+                Assert.IsTrue(pulse.TryTwistAxis(order,eye,scale,out var axis));
+                var expected = (model.inverse.MultiplyPoint3x4(eye)-hit).normalized;
+                Assert.Less((expected-axis).sqrMagnitude,1e-10f);
+                Assert.AreEqual(1f,axis.magnitude,2e-6f);
+                // Rotating around this line preserves the distance used to sort.
+                var point = hit + new Vector3(.01f,.22f,-.09f);
+                var moved = hit + Quaternion.AngleAxis(10,axis)*(point-hit);
+                Assert.AreEqual(Vector3.Distance(eye,order.MultiplyPoint3x4(point/scale)),
+                    Vector3.Distance(eye,order.MultiplyPoint3x4(moved/scale)),5e-6f);
+            }
+            // The currently drawn material can have a different scale
+            // from the scale captured in the last published record order.
+            var old = model * Matrix4x4.Scale(Vector3.one * .75f);
+            var previousEye = new Vector3(3, -1, 4);
+            Assert.IsTrue(pulse.TryTwistAxis(old, previousEye, -1.5f, out var active));
+            var expectedAxis = (-1.5f * old.inverse.MultiplyPoint3x4(previousEye) - hit).normalized;
+            Assert.Less((active - expectedAxis).sqrMagnitude, 1e-10f);
+            Assert.IsFalse(pulse.TryTwistAxis(Matrix4x4.identity,hit,1,out _));
+            Assert.IsFalse(pulse.TryTwistAxis(Matrix4x4.identity,Vector3.zero,0,out _));
+            Assert.IsFalse(pulse.TryTwistAxis(Matrix4x4.Scale(new Vector3(1,1,1.4f)),Vector3.zero,1,out _));
+            var shear=Matrix4x4.identity;
+            shear.m01=.02f;
+            Assert.IsFalse(pulse.TryTwistAxis(shear,Vector3.zero,1,out _));
+            Assert.IsFalse(QuestLocalPulse.Twist(hit,.005f,1).Armed);
+            Assert.IsFalse(QuestLocalPulse.Twist(hit,1,float.NaN).Armed);
+        }
+
+        [Test]
+        public void GameTwistFadesAtTheEdgeOfGuaranteedCoverage()
+        {
+            var planes=new Plane[6];
+            float Weight(float x) => QuestLocalPulse.Twist(new Vector3(x,0,0),.5f,1)
+                .Coverage(Matrix4x4.identity,Matrix4x4.identity,1,false,planes);
+            Assert.AreEqual(0,Weight(.51f));
+            Assert.AreEqual(.5f,Weight(.4375f),.02f);
+            Assert.AreEqual(1,Weight(.35f));
+            Assert.AreEqual(0,Weight(float.NaN));
+            float Guard(float x) => QuestLocalPulse.Twist(new Vector3(x, 0, 0), .5f, 1)
+                .Coverage(Matrix4x4.identity, Matrix4x4.identity, 1, true, planes);
+            Assert.AreEqual(1f, Guard(.4375f));
+            Assert.AreEqual(.5f, Guard(.5375f), .02f);
+            Assert.AreEqual(0f, Guard(.61f));
+            float previous=1;
+            for(int i=0;i<80;i++)
+            {
+                float next=Weight(.34f+.0025f*i);
+                Assert.LessOrEqual(next,previous);
+                Assert.Less(previous-next,.04f);
+                previous=next;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator GameTwistMovesAcrossTheRadiusWithoutReorderingOrLeavingATint()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            camera.backgroundColor = Color.clear;
+            camera.fieldOfView = 60f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 && Sample().r > .9f);
+            yield return null;
+            var gpu = library.Current;
+            var center = new Vector3(0,-.2f,2);
+            var line = new Texture2D(31,1,TextureFormat.RGBAFloat,false,true);
+            int original = gpu.LastSubmission.Order;
+            try
+            {
+                float x0 = PulseCentroid(line,out var rest);
+                foreach(float strength in new[]{ 0f,1f,-1f,.4f,0f })
+                {
+                    renderer.QuestPulse=QuestLocalPulse.Twist(center,.5f,strength);
+                    yield return null;
+                    Assert.IsTrue(renderer.QuestPulseReady);
+                    Assert.AreEqual(original,gpu.LastSubmission.Order);
+                    float dx=PulseCentroid(line,out var current)-x0;
+                    var axis=-center.normalized;
+                    var radius=Vector3.up*.2f;
+                    float angle=2f*Mathf.Atan(.1f*strength*Mathf.Pow(1f-.16f,2));
+                    var point=center+Quaternion.AngleAxis(angle*Mathf.Rad2Deg,axis)*radius;
+                    float expected=point.x*camera.projectionMatrix.m00*target.width/(2f*point.z);
+                    Assert.AreEqual(expected,dx,.19f);
+                    if (strength==0) Assert.AreEqual(rest,current);
+                }
+                renderer.QuestPulse=new QuestLocalPulse(center,.5f,1);
+                Assert.IsFalse(renderer.QuestPulseReady,"A different deformation needs a new draw");
+                yield return null;
+                Assert.IsTrue(renderer.QuestPulseReady);
+                Assert.AreEqual(x0,PulseCentroid(line,out _),.15f);
+                renderer.QuestColor=QuestSplatColor.Global(Vector3.up,.6f);
+                renderer.QuestPulse=QuestLocalPulse.Twist(center,.5f,1);
+                yield return null;
+                Assert.Greater(PulseCentroid(line,out var tinted)-x0,1f);
+                Assert.AreNotEqual(rest,tinted);
+                renderer.QuestPulse=QuestLocalPulse.Twist(new Vector3(0,0,.1f),.5f,1);
+                yield return null;
+                Assert.IsFalse(renderer.QuestPulseReady,"Sphere straddles the eye");
+                Assert.AreEqual(x0,PulseCentroid(line,out var colorOnly),.07f);
+                Assert.AreNotEqual(rest.g,colorOnly.g);
+                renderer.QuestPulse=default;
+                renderer.QuestColor=default;
+                yield return null;
+                Assert.AreEqual(rest,Sample());
+                Assert.AreEqual(original,gpu.LastSubmission.Order);
+            }
+            finally { Object.Destroy(line); }
+        }
+
+        [UnityTest]
+        public IEnumerator GameTwistKeepsOneLiveSelectionAcrossSilentBeatsAndReturnsToPrepared()
+        {
+            AddViews(red, red);
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var gpu = library.Current;
+            Assert.AreEqual(0, gpu.ProxyCount);
+            // Prime the live list once before the song. A neutral armed pulse
+            // and an entirely disarmed renderer are different states.
+            var hit = new Vector3(0, -.2f, 2);
+            renderer.QuestPulse = QuestLocalPulse.Twist(hit, .5f, 0);
+            yield return WaitFor(() => !library.UsingPreparedDetailView && renderer.QuestPulseReady &&
+                                       !library.UsingTemporaryCoverage && gpu.ProxyCount == 1);
+            yield return null;
+            int order = gpu.LastSubmission.Order;
+            foreach (float strength in new[] { 1f, 0f, -.7f, 0f, 1f })
+            {
+                renderer.QuestPulse = QuestLocalPulse.Twist(hit, .5f, strength);
+                yield return null;
+                yield return null;
+                Assert.IsTrue(renderer.QuestPulseReady);
+                Assert.IsFalse(library.UsingPreparedDetailView);
+                Assert.AreEqual(1, gpu.ProxyCount);
+                Assert.AreEqual(order, gpu.LastSubmission.Order);
+            }
+            renderer.QuestPulse = default;
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            Assert.AreEqual(0, gpu.ProxyCount);
+            Assert.IsFalse(renderer.QuestPulseReady);
+        }
+
+        [UnityTest]
+        public IEnumerator GameTwistRetainsColorInBothPortalEyesThroughEffectAndCoverageChanges()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 && Sample().r > .9f);
+            yield return null;
+            var gpu = library.Current;
+            var eyes = new Camera[2];
+            var line = new Texture2D(31, 1, TextureFormat.RGBAFloat, false, true);
+            var hit = new Vector3(0, -.2f, 2);
+            var pulse = QuestLocalPulse.Twist(hit, .5f, 1f);
+            var tint = QuestSplatColor.Global(Vector3.one, 1);
+            var plain = material.shader;
+            var scale = scene.transform.localScale;
+            void Submit(QuestLocalPulse p, bool crop) => gpu.Render(camera, material, scene.transform, 0, 0, crop,
+                Vector3.one * -5, Vector3.one * 5, default, 2, 0, trimEdges: true,
+                portalLeft: eyes[0], portalRight: eyes[1], queuePortal: true, gamePulse: p, gameColor: tint);
+            try
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Portal twist eye").AddComponent<Camera>();
+                    eye.transform.SetParent(camera.transform, false);
+                    eye.transform.localPosition = (i == 0 ? Vector3.left : Vector3.right) * .03f;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.cullingMask = 1 << scene.layer;
+                    eye.clearFlags = CameraClearFlags.SolidColor;
+                    eye.backgroundColor = Color.clear;
+                    eye.fieldOfView = 60;
+                    eye.targetTexture = new RenderTexture(target.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                foreach (string state in new[] { "left", "right", "absent", "crop", "stretch", "reveal", "restored" })
+                {
+                    bool crop = state == "crop";
+                    bool expected = state == "left" || state == "right" || state == "restored";
+                    scene.transform.localScale = state == "stretch" ? new Vector3(1.2f, 1, 1) : scale;
+                    eyes[0].farClipPlane = state == "right" || state == "absent" ? 2.2f : 9f;
+                    eyes[1].farClipPlane = state == "left" || state == "absent" ? 2.2f : 9f;
+                    material.shader = state == "reveal" ? Shader.Find("SplatXR/SplatEffectRadialReveal") : plain;
+                    gpu.SplatShader = material.shader;
+                    if (state == "reveal")
+                    {
+                        material.SetFloat("_EffectActive", 1f);
+                        material.SetFloat("_EffectTime", 1f);
+                    }
+                    Submit(default, crop);
+                    // Shader-only changes can reuse the previous list.
+                    var field = typeof(QuestSplatRenderer).GetField("pending",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    if (field.GetValue(gpu) != null) FinishSelection(gpu);
+                    Submit(default, crop);
+                    var x0 = PulseCentroid(line, out _, eyes[0]);
+                    var x1 = PulseCentroid(line, out _, eyes[1]);
+                    Submit(pulse, crop);
+                    Assert.AreEqual(2, gpu.LastSubmission.Passes, state);
+                    Assert.AreEqual(expected, gpu.SubmittedPulse(pulse), state);
+                    Assert.IsFalse(gpu.SubmittedPulse(new QuestLocalPulse(hit, .5f, 1f)), state);
+                    for (int i = 0; i < eyes.Length; ++i)
+                    {
+                        float dx = PulseCentroid(line, out var c, eyes[i]) - (i == 0 ? x0 : x1);
+                        Assert.AreEqual(expected ? 1.56f : 0f, dx, .22f, state + " eye " + i);
+                        Assert.Greater(c.g, .09f, state);
+                        Assert.AreEqual(c.r, c.g, .002f, state);
+                        Assert.AreEqual(c.r, c.b, .002f, state);
+                    }
+                    Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_GAME_TWIST"));
+                    Assert.IsFalse(material.IsKeywordEnabled("SPLATXR_GAME_PULSE"));
+                }
+            }
+            finally
+            {
+                scene.transform.localScale = scale;
+                gpu.SplatShader = material.shader = plain;
+                Object.Destroy(line);
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    eye.enabled = false;
+                    var texture = eye.targetTexture;
+                    eye.targetTexture = null;
+                    Object.Destroy(eye.gameObject);
+                    if (texture) Object.Destroy(texture);
+                }
+            }
+        }
+
+        [UnityTest]
         public IEnumerator AudioResponseAcceptsACompleteGameFrameWithoutOlderPeaks()
         {
             library.initialFile = red;
