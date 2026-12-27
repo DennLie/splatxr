@@ -34,6 +34,23 @@ namespace SplatXR
         private RenderTexture destination;
         private int width, height;
 
+        private const string FocusKeyword = "SPLATXR_SCAN_FOCUS";
+        private static readonly int RasterId = Shader.PropertyToID("_SplatScanRaster");
+        private MaterialPropertyBlock joinProperties;
+        private Vector2Int focusedSize;
+        internal Vector2Int FocusedSize => frame == Time.frameCount && attached ? focusedSize : default;
+
+        internal static Vector4 FocusRaster(int width, int height, int requested)
+        {
+            // Reserve a 320 pixel core and a 32 pixel transition on each
+            // side. Matching the parity keeps pixel centers exactly aligned.
+            if (requested < 384 || requested >= width || requested >= height) return default;
+            int x = requested - ((width ^ requested) & 1);
+            int y = requested - ((height ^ requested) & 1);
+            if (x < 384 || y < 384) return default;
+            return new Vector4(width, height, x, y);
+        }
+
         private static bool Target(Camera camera, out RenderTextureDescriptor desc)
         {
             desc = default;
@@ -76,7 +93,7 @@ namespace SplatXR
             material.GetFloat(Temperature) == 0f && material.GetFloat(Cdl) <= .5f;
 
         public bool Queue(Camera camera, Shader shader, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances)
+            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -96,8 +113,32 @@ namespace SplatXR
             int slice = camera.stereoEnabled ? RenderTargetIdentifier.AllDepthSlices : 0;
             var target = new RenderTargetIdentifier(BuiltinRenderTextureType.CameraTarget, 0, CubemapFace.Unknown, slice);
             var scan = new RenderTargetIdentifier(LayerId, 0, CubemapFace.Unknown, slice);
-            commands.GetTemporaryRT(LayerId, desc, FilterMode.Point);
-            commands.SetRenderTarget(scan, target);
+            var raster = FocusRaster(desc.width, desc.height, isolatedScanSide);
+            bool isolated = raster.z > 0 &&
+                shader.keywordSpace.FindKeyword(FocusKeyword).isValid &&
+                material.shader.keywordSpace.FindKeyword(FocusKeyword).isValid &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormatUsage.Linear);
+            var layerDesc = desc;
+            if (isolated)
+            {
+                // Only an explicitly isolated scan can forgo camera depth.
+                // Keep the destination descriptor intact for Expire().
+                layerDesc.width = (int)raster.z;
+                layerDesc.height = (int)raster.w;
+                material.EnableKeyword(FocusKeyword);
+                composite.EnableKeyword(FocusKeyword);
+                properties.SetVector(RasterId, raster);
+                joinProperties ??= new MaterialPropertyBlock();
+                joinProperties.SetVector(RasterId, raster);
+            }
+            else
+            {
+                material.DisableKeyword(FocusKeyword);
+                composite.DisableKeyword(FocusKeyword);
+            }
+            commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
+            if (isolated) commands.SetRenderTarget(scan);
+            else commands.SetRenderTarget(scan, target);
             commands.ClearRenderTarget(false, true, Color.clear);
             properties.SetFloat(EncodedId, 1f);
             try
@@ -106,7 +147,8 @@ namespace SplatXR
             }
             finally { properties.SetFloat(EncodedId, 0f); }
             commands.SetRenderTarget(target);
-            commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3);
+            commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
+                isolated ? joinProperties : null);
             commands.ReleaseTemporaryRT(LayerId);
             if (attached != camera)
             {
@@ -115,6 +157,7 @@ namespace SplatXR
                 attached = camera;
                 Camera.onPreCull += Expire;
             }
+            focusedSize = isolated ? new Vector2Int(layerDesc.width, layerDesc.height) : default;
             frame = Time.frameCount;
             layerMask = 1 << layer;
             destination = camera.targetTexture;
@@ -141,6 +184,7 @@ namespace SplatXR
             if (attached) attached.RemoveCommandBuffer(Stage, commands);
             attached = null;
             destination = null;
+            focusedSize = default;
         }
 
         public void Dispose()

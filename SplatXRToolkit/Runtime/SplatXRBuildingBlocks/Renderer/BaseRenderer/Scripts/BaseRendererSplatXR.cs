@@ -57,8 +57,10 @@ namespace SplatXR
         public bool questMatchViewFilter;
         [Tooltip("Keep small, round splats circular on the packed base path and compensate their opacity. This takes precedence over Filter Thin Splats for the main view. Effects and portal pairs keep their existing projections.")]
         public bool questCorrectSplatShape;
-        [Tooltip("Experimental. Assign QuestScanComposite to blend a single static scan in display colors. Requires a linear built-in forward camera with a single-sample stereo array or render texture. Effects, portal pairs and color adjustments use the ordinary path.")]
+        [Tooltip("Experimental. Assign QuestScanComposite to blend a single scan in display colors. Requires a linear built-in forward camera with a single-sample stereo array or render texture. Special effect materials, portal pairs and color adjustments use the ordinary path.")]
         public Shader questScanComposite;
+        [Min(0), Tooltip("Experimental isolated scan only. Use zero whenever opaque geometry needs to occlude the scan. A smaller side such as 592 keeps a native center and reduces peripheral resolution. Requires QuestScanComposite.")]
+        public int questIsolatedScanSide;
         [Min(0), Tooltip("With Trim Edges, crop nearly opaque splats beyond this radius from the asset origin more aggressively. Use only for dense background shells. Zero disables it. Sparse layers can show gaps or square edges.")]
         public float questBackdropStart;
         [Tooltip("Optional spatial detail levels baked from this renderer's splat asset.")]
@@ -107,6 +109,8 @@ namespace SplatXR
         public bool QuestRendererActive => ActiveRenderer != null && ActiveRenderer.Ready;
         // Read after LateUpdate. A retained order may be available even when no draw was queued.
         public QuestSubmission QuestLastSubmission => ActiveRenderer?.LastSubmission ?? default;
+        /// <summary>Isolated scan raster queued for the camera, or zero when camera depth is required.</summary>
+        public Vector2Int QuestFocusedScanSize => ActiveRenderer?.FocusedScanSize ?? default;
 
         /// <summary>
         /// Per-renderer game color for the packed Quest path. Set before Update.
@@ -492,7 +496,8 @@ namespace SplatXR
                 questPrioritizeLocalDetail, submit,
                 questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
-                questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse);
+                questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
+                questIsolatedScanSide);
         }
 
         private void Update()

@@ -49,6 +49,7 @@ Shader "SplatXR/SplatShader"
             #pragma target 4.5 SPLATXR_BUFFERED
 
             #pragma multi_compile_local_vertex _ SPLATXR_FILTER_THIN
+            #pragma multi_compile_local_vertex _ SPLATXR_SCAN_FOCUS
             #pragma multi_compile_local_vertex _ SPLATXR_DIRECTIONAL
             #pragma multi_compile_local_vertex _ SPLATXR_GAME_COLOR SPLATXR_GAME_PULSE SPLATXR_GAME_TWIST
             #pragma multi_compile_local_vertex _ SPLATXR_SPHERE_SHADOW

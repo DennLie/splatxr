@@ -111,6 +111,65 @@ struct appdata
 #endif
 };
 
+#if defined(SPLATXR_SCAN_FOCUS) && defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+#define SPLATXR_FOCUSED
+float4 _SplatScanRaster;
+
+// Keep the full-resolution part of an ellipse crossing the central area.
+// Bend a single quad with a moving diagonal, reusing its four vertices,
+// one instance, original blend order and per-eye projected footprint.
+void FitScanDiagonal(float2 rawCorner, float trim, float2 origin, float2 projected,
+             float2 axisA, float2 axisB, float2 scanCenter, float2 slope,
+             float2 drop, inout float2 warped, inout float2 uvScaled)
+{
+    float2 center = abs(origin);
+    float gap = center.x - center.y;
+    float2 pick = gap >= 0.0 ? float2(1,0) : float2(0,1);
+    float z = max(center.x, center.y);
+    float2 reach2 = (axisA*axisA + axisB*axisB) * (trim*trim);
+
+    // Decline footprints wholly outside or inside the transition without
+    // computing the two square roots. The latter already have unit slope.
+    float2 qOuter = max(0.0, center-164.0);
+    float qInner = 12.0+2.0*(160.0-z);
+    UNITY_BRANCH if (any(reach2 < qOuter*qOuter) ||
+        (z <= 160.0 && dot(pick,reach2) <= qInner*qInner)) return;
+
+    float2 reach = sqrt(reach2);
+    float2 nearPair = center-reach;
+    float blend = 1.0-smoothstep(160.0,164.0,max(nearPair.x,nearPair.y));
+    float r = dot(pick,reach);
+    float b = saturate((z-160.0 + 0.5*max(0.0,r-12.0))*(1.0/32.0));
+    // The tangent to the transition at 160 + 32*b meets the native
+    // projection at 160 + 16*b. Both sides match on the shared edge.
+    float cut = 160.0 + 16.0*b;
+    float hinge = b*smoothstep(4.0,8.0,r)*smoothstep(0.0,8.0,abs(gap));
+    UNITY_BRANCH if (blend <= 0.0 || b <= 0.0) return;
+    UNITY_BRANCH if (hinge <= 0.0 || r <= abs(z-cut))
+    {
+        warped = lerp(warped, origin + projected, blend);
+        return;
+    }
+
+    float side = dot(pick,origin) >= 0.0 ? 1.0 : -1.0;
+    float invR = rcp(r);
+    float2 n = float2(dot(pick,axisA),dot(pick,axisB))*(trim*invR);
+    float d = side*(cut-z)*invR;
+    // Two tangent triangles around the trimmed disc in kernel space.
+    // The shared edge spans (-1,+1) and (+1,-1) of the original quad.
+    float tipSign = 0.5*(rawCorner.x+rawCorner.y);
+    float edgeSign = 0.5*(rawCorner.y-rawCorner.x);
+    float q = tipSign == 0.0 ? d : tipSign*sqrt(2.0+2.0*d*d)-d;
+    float2 uv = trim*(q*n+(edgeSign*1.41421356237)*float2(-n.y,n.x));
+    float2 delta = uv.x*axisA + uv.y*axisB;
+    float2 p = origin + delta;
+    float outside = max(0.0,side*dot(pick,p)-cut);
+    float2 piece = p - pick*(side*drop*hinge*outside);
+    warped = lerp(scanCenter + slope*delta,piece,blend);
+    uvScaled = 2.82842712474619*uv;
+}
+#endif
+
 struct v2f
 {
     float4 vertex : SV_POSITION;
@@ -466,7 +525,11 @@ v2f vert (appdata v)
     // Using the same focal length in the Jacobian and the inverse projection
     // preserves the geometric footprint. A larger reference height reduces
     // the angular extent of the fixed pixel filter and the axis cap.
+    #if defined(SPLATXR_FOCUSED)
+    float filterHeight = _SplatScanRaster.y;
+    #else
     float filterHeight = _ScreenParams.y;
+    #endif
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
     filterHeight = max(filterHeight, _SplatFilterReferenceHeight);
 #endif
@@ -635,6 +698,24 @@ v2f vert (appdata v)
     o.vertex = clipCenter
              + projectionT[0] * viewOffset.x
              + projectionT[1] * viewOffset.y;
+    #if defined(SPLATXR_FOCUSED)
+    // Keep the original kernel in destination pixels. Width and height
+    // can differ on a headset even for the same square scan layer.
+    float2 nativeScale = (.5 * _SplatScanRaster.xy) / clipCenter.w;
+    float2 origin = clipCenter.xy * nativeScale;
+    float2 projected = o.vertex.xy * nativeScale - origin;
+    float2 drop = (_SplatScanRaster.xy - _SplatScanRaster.zw) / (_SplatScanRaster.xy - 352.0);
+    float2 outside = max(abs(origin) - 160.0, 0.0);
+    float2 tScan = saturate(outside / 32.0);
+    float2 scanCenter = origin - sign(origin) * drop * tScan * (outside - 16.0 * tScan);
+    float2 slope = 1.0 - drop * tScan;
+    float2 warped = scanCenter + slope * projected;
+    float2 axisA = (projectionT[0].xy * basisVector1.x + projectionT[1].xy * basisVector1.y) * (pixelToView * nativeScale);
+    float2 axisB = (projectionT[0].xy * basisVector2.x + projectionT[1].xy * basisVector2.y) * (pixelToView * nativeScale);
+    FitScanDiagonal(v.vertex.xy, abs(corner.x), origin, projected, axisA, axisB,
+        scanCenter, slope, drop, warped, o.vpositionScaled);
+    o.vertex.xy = warped * (clipCenter.w * 2.0) / _SplatScanRaster.zw;
+    #endif
 
     #if defined(SPLATXR_DIRECTIONAL_ACTIVE)
     UNITY_BRANCH if (splatIndex < _SplatOriginalCount)

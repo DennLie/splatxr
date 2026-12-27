@@ -41,6 +41,472 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator GameColorDoesNotToggleThePagedScanPass() => Exercise(true, true, false, false, Check.Color);
 
+
+        [Test]
+        public void FocusScanMatchesPixelCentersAndDeclinesAnInvalidSize()
+        {
+            Assert.AreEqual(new Vector4(1042, 1092, 592, 592),
+                QuestScanPass.FocusRaster(1042, 1092, 592));
+            // The common optical center must align with an exact texel on
+            // both axes. Discard one border pixel for unlike parities.
+            Assert.AreEqual(new Vector4(1041, 1092, 591, 592),
+                QuestScanPass.FocusRaster(1041, 1092, 592));
+            Assert.AreEqual(new Vector4(1681, 1704, 591, 592),
+                QuestScanPass.FocusRaster(1681, 1704, 592));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 592, 592));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(385, 386, 384));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 1092, 0));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 1092, 320));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 1092, 1042));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 1092, int.MaxValue));
+            Assert.AreEqual(Vector4.zero, QuestScanPass.FocusRaster(1042, 1092, -1));
+        }
+
+        [UnityTest]
+        public IEnumerator FocusScanReconstructsTheCentralScanAndReturnsToCameraDepth() =>
+            ExerciseIsolatedScan(false);
+
+        [UnityTest]
+        public IEnumerator FocusScanReleasesTheLayerForGradesEffectsAndStereoPortals() =>
+            ExerciseIsolatedScan(true);
+
+        static IEnumerator ExerciseIsolatedScan(bool switchViews)
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires a linear forward target and readback.");
+            const int w = 1042, h = 1092;
+            var camera = new GameObject("Isolated scan check").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.blue;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            camera.fieldOfView = 70;
+            camera.aspect = w / (float)h;
+            var target = new RenderTexture(w, h, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var read = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
+            var scan = new GameObject("Scan");
+            var shader = Shader.Find("SplatXR/SplatShader");
+            var source = new Material(shader);
+            var composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var renderer = new QuestSplatRenderer(source, 4, true, null, long.MaxValue);
+            GameObject block = null;
+            Material ink = null;
+            try
+            {
+                const float z = 2f;
+                Vector3 Point(float x, float y) => new Vector3(
+                    (x + .5f) * z * 2f / (camera.projectionMatrix.m00 * w),
+                    (y + .5f) * z * 2f / (camera.projectionMatrix.m11 * h), z);
+                // The raw input constructor reflects X. Game targets below
+                // already use the displayed local coordinate system.
+                Vector3 Raw(float x, float y) => Vector3.Scale(Point(x, y), new Vector3(-1, 1, 1));
+                var a = new Vector3(.0005f, 0, 0);
+                var b = new Vector3(.0005f, 0, .0005f);
+                Assert.IsTrue(renderer.Prepare(default,
+                    new[] { Raw(0, 0), Raw(120, -91), Raw(376, 216), Raw(-244, -410) },
+                    new[] { Vector3.right, Vector3.up, Vector3.right, Vector3.up },
+                    new[] { .5f, 1f, 1f, 1f }, new[] { a, a, a, a }, new[] { b, b, b, b }, 0));
+                void Submit(int side, QuestSplatColor tint = default, QuestLocalPulse hit = default)
+                {
+                    renderer.Render(camera, source, scan.transform, 0, 0, false, default, default, default, 0, 0,
+                        trimEdges: true, scanComposite: composite, gameColor: tint, gamePulse: hit,
+                        isolatedScanSide: side);
+                }
+                void Capture(Camera view = null)
+                {
+                    if (!view) view = camera;
+                    view.Render();
+                    var old = RenderTexture.active;
+                    try
+                    {
+                        RenderTexture.active = view.targetTexture;
+                        read.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                    }
+                    finally { RenderTexture.active = old; }
+                }
+                Color Pixel(int x, int y) => read.GetPixel(w / 2 + x, h / 2 + y);
+                for (int wait = 0; wait < 90; ++wait)
+                {
+                    Submit(0);
+                    if (renderer.SubmittedCount == 4) break;
+                    yield return null;
+                }
+                Assert.AreEqual(4, renderer.SubmittedCount);
+                Assert.IsTrue(renderer.LastSubmission.ScanPass);
+                Capture();
+                var center = Pixel(0, 0);
+                Assert.AreEqual(.5f, center.r, .01f);
+                Assert.AreEqual(.5f, center.b, .01f);
+                var flank = Pixel(128, -91);
+                Assert.That(flank.g, Is.InRange(.35f, .85f));
+                Assert.Greater(Pixel(376, 216).r, .96f);
+                Assert.Greater(Pixel(-244, -410).g, .96f);
+
+                if (switchViews)
+                {
+                    int Attached(Camera eye) => eye.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length;
+                    void RequireIsolated()
+                    {
+                        Submit(592);
+                        Assert.AreEqual(1, Attached(camera));
+                        Assert.AreEqual(new Vector2Int(592, 592), renderer.FocusedScanSize);
+                        Capture();
+                        Assert.AreEqual(center, Pixel(0, 0));
+                        Assert.Greater(Pixel(376, 216).r, .94f);
+                    }
+                    void RequireDirect()
+                    {
+                        Submit(592);
+                        Assert.IsTrue(renderer.LastSubmission.InFrame(Time.frameCount));
+                        Assert.IsFalse(renderer.LastSubmission.ScanPass);
+                        Assert.AreEqual(Vector2Int.zero, renderer.FocusedScanSize);
+                        Assert.AreEqual(0, Attached(camera));
+                        Capture();
+                    }
+
+                    RequireIsolated();
+                    yield return null;
+                    source.SetFloat("_Brightness", .5f);
+                    RequireDirect();
+                    Assert.AreEqual(.25f, Pixel(0, 0).r, .01f);
+                    yield return null;
+                    source.SetFloat("_Brightness", 1f);
+                    RequireIsolated();
+                    yield return null;
+                    source.shader = renderer.SplatShader = Shader.Find("SplatXR/SplatEffectRadialReveal");
+                    source.SetFloat("_EffectActive", 1);
+                    source.SetFloat("_EffectTime", 0);
+                    RequireDirect();
+                    Assert.Less(Pixel(0, 0).r, .01f);
+                    yield return null;
+                    source.SetFloat("_EffectTime", 1);
+                    RequireDirect();
+                    Assert.AreEqual(.5f, Pixel(0, 0).r, .01f);
+                    yield return null;
+                    source.shader = renderer.SplatShader = shader;
+                    RequireIsolated();
+
+                    var rig = new GameObject("Portal pair");
+                    var surfaces = new[] { new RenderTexture(target.descriptor), new RenderTexture(target.descriptor) };
+                    try
+                    {
+                        Camera Eye(int id)
+                        {
+                            var eye = new GameObject("Portal " + id).AddComponent<Camera>();
+                            eye.CopyFrom(camera);
+                            eye.transform.SetParent(rig.transform, false);
+                            eye.transform.localPosition = (id == 0 ? -.004f : .004f) * Vector3.right;
+                            eye.targetTexture = surfaces[id];
+                            Assert.IsTrue(surfaces[id].Create());
+                            eye.stereoTargetEye = StereoTargetEyeMask.None;
+                            eye.cullingMask = 1 << scan.layer;
+                            eye.enabled = true;
+                            return eye;
+                        }
+                        var left = Eye(0);
+                        var right = Eye(1);
+                        renderer.Render(camera, source, scan.transform, 0, 0, false, default, default, default,
+                            0, 0, trimEdges: true, portalLeft: left, portalRight: right, scanComposite: composite,
+                            queuePortal: true, isolatedScanSide: 592);
+                        Assert.IsTrue(renderer.LastSubmission.InFrame(Time.frameCount));
+                        Assert.IsFalse(renderer.LastSubmission.ScanPass);
+                        Assert.AreEqual(2, renderer.LastSubmission.Passes);
+                        Assert.AreEqual(0f, renderer.LastSubmission.GameMotionGain);
+                        Assert.IsFalse(renderer.LastSubmission.GameColor);
+                        Assert.AreEqual(Vector2Int.zero, renderer.FocusedScanSize);
+                        Assert.AreEqual(0, Attached(camera));
+                        foreach (var eye in new[] { left, right })
+                        {
+                            Assert.AreEqual(1, Attached(eye));
+                            Capture(eye);
+                            Assert.Greater(Pixel(376, 216).r, .90f);
+                        }
+                        RequireIsolated();
+                        Assert.AreEqual(0, Attached(left));
+                        Assert.AreEqual(0, Attached(right));
+                    }
+                    finally
+                    {
+                        rig.SetActive(false);
+                        Object.Destroy(rig);
+                        foreach (var surface in surfaces) Object.Destroy(surface);
+                    }
+                    yield break;
+                }
+
+                foreach (int side in new[] { 592, 704, 592 })
+                {
+                    Submit(side);
+                    Assert.IsTrue(renderer.LastSubmission.ScanPass);
+                    Assert.AreEqual(new Vector2Int(side, side), renderer.FocusedScanSize);
+                    Capture();
+                    Assert.AreEqual(center, Pixel(0, 0));
+                    Assert.AreEqual(flank.g, Pixel(128, -91).g, .005f);
+                    Assert.Greater(Pixel(376, 216).r, .94f);
+                    Assert.Greater(Pixel(-244, -410).g, .94f);
+                    Assert.Greater(Pixel(-376, 216).b, .99f);
+                    Assert.IsFalse(source.IsKeywordEnabled("SPLATXR_SCAN_FOCUS"));
+                }
+
+                // Both local reaction shapes share the warped raster. Always
+                // compare at the same strength against the full-sized layer.
+                foreach (bool twist in new[] { false, true })
+                {
+                    Vector3 hit = Point(0, -70);
+                    var pulse = twist ? QuestLocalPulse.Twist(hit, .4f, .8f) : new QuestLocalPulse(hit, .4f, .8f);
+                    var tint = QuestSplatColor.Global(Vector3.one, 1);
+                    for (int i = 0; i < 50; i++)
+                    {
+                        Submit(0, tint, pulse);
+                        if (renderer.SubmittedPulse(pulse)) break;
+                        yield return null;
+                    }
+                    Assert.IsTrue(renderer.SubmittedPulse(pulse));
+                    Assert.IsTrue(renderer.LastSubmission.GameColor);
+                    Assert.AreEqual(twist, renderer.LastSubmission.GameTwist);
+                    Assert.Greater(renderer.LastSubmission.GameMotionGain, 0f);
+                    Capture();
+                    var sample = Pixel(4, 4);
+                    Assert.Greater(sample.g, .004f);
+                    Submit(592, tint, pulse);
+                    Assert.AreEqual(new Vector2Int(592, 592), renderer.FocusedScanSize);
+                    Capture();
+                    Assert.AreEqual(sample.r, Pixel(4, 4).r, .005f);
+                    Assert.AreEqual(sample.b, Pixel(4, 4).b, .005f);
+                    Assert.IsTrue(renderer.LastSubmission.GameColor);
+                    Assert.AreEqual(twist, renderer.LastSubmission.GameTwist);
+                    Assert.Greater(renderer.LastSubmission.GameMotionGain, 0f);
+
+                    var armed = twist ? QuestLocalPulse.Twist(hit, .4f, 0f) : new QuestLocalPulse(hit, .4f, 0f);
+                    Submit(592, tint, armed);
+                    Assert.IsTrue(renderer.SubmittedPulse(armed));
+                    Assert.AreEqual(0f, renderer.LastSubmission.GameMotionGain);
+                    Assert.IsFalse(renderer.LastSubmission.GameTwist);
+                    Assert.IsTrue(renderer.LastSubmission.GameColor);
+                    Submit(592);
+                    Assert.IsFalse(renderer.LastSubmission.GameColor);
+                    Assert.AreEqual(0f, renderer.LastSubmission.GameMotionGain);
+                    Assert.IsFalse(renderer.LastSubmission.GameTwist);
+                }
+
+                // End the isolated mode before the first opaque object.
+                block = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                block.transform.position = Vector3.forward;
+                block.transform.localScale = Vector3.one * .25f;
+                ink = new Material(Shader.Find("Unlit/Color")) { color = Color.green };
+                block.GetComponent<MeshRenderer>().sharedMaterial = ink;
+                foreach (int side in new[] { 0, -1, 128, 4096 })
+                {
+                    Submit(side);
+                    Assert.AreEqual(Vector2Int.zero, renderer.FocusedScanSize);
+                    Assert.IsTrue(renderer.LastSubmission.ScanPass);
+                    Capture();
+                    Assert.Greater(Pixel(0, 0).g, .98f);
+                }
+                block.SetActive(false);
+                Submit(592);
+                Assert.AreEqual(new Vector2Int(592, 592), renderer.FocusedScanSize);
+                yield return null;
+                Assert.AreEqual(Vector2Int.zero, renderer.FocusedScanSize, "No draw this frame");
+                Submit(592);
+                Assert.AreEqual(new Vector2Int(592, 592), renderer.FocusedScanSize);
+                Submit(0);
+                Capture();
+                Assert.AreEqual(Vector2Int.zero, renderer.FocusedScanSize);
+                Assert.AreEqual(center, Pixel(0, 0));
+                yield return null;
+                Capture();
+                Assert.AreEqual(0, camera.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
+                Assert.Greater(Pixel(0, 0).b, .99f);
+            }
+            finally
+            {
+                renderer.Dispose();
+                if (block) Object.Destroy(block);
+                if (ink) Object.Destroy(ink);
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(scan);
+                Object.Destroy(target);
+                Object.Destroy(read);
+                Object.Destroy(source);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator FocusScanKeepsLargeCrossingEllipsesInTheCentralRegion() => CheckCrossing(false);
+
+        [UnityTest]
+        public IEnumerator FocusScanKeepsMediumCrossingEllipsesInTheCentralRegion() => CheckCrossing(true);
+
+        static IEnumerator CheckCrossing(bool medium)
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires a linear forward target and readback.");
+            const int w = 1042, h = 1092;
+            var camera = new GameObject("Isolated scan check").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.blue;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            camera.fieldOfView = 70;
+            camera.aspect = w / (float)h;
+            var target = new RenderTexture(w, h, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            camera.targetTexture = target;
+            var read = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
+            var scan = new GameObject("Scan");
+            var shader = Shader.Find("SplatXR/SplatShader");
+            var source = new Material(shader);
+            var composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var renderer = new QuestSplatRenderer(source, 4, true, null, long.MaxValue);
+            try
+            {
+                const float z = 2f;
+                Vector3 Point(float x, float y) => new Vector3(
+                    (x + .5f) * z * 2f / (camera.projectionMatrix.m00 * w),
+                    (y + .5f) * z * 2f / (camera.projectionMatrix.m11 * h), z);
+                // The raw input constructor reflects X. Game targets below
+                // already use the displayed local coordinate system.
+                Vector3 Raw(float x, float y) => Vector3.Scale(Point(x, y), new Vector3(-1, 1, 1));
+                // Large tilted splats on either side of the change in density.
+                // Their centers are outside the central area but their footprints
+                // cover many pixels inside it. Check both axes and both signs.
+                var wide = medium ? new Vector3(.00336f, 0, 0) : new Vector3(.016f, .003f, 0);
+                var thin = medium ? new Vector3(.0005f, 0, .000001f) : new Vector3(.002f, 0, .0001f);
+                var tall = new Vector3(thin.x, -wide.y, 0);
+                var shortAxis = new Vector3(wide.x, 0, thin.z);
+                var points = medium
+                    ? new[] { Raw(192, 0), Raw(-192, 0), Raw(0, 192), Raw(0, -192) }
+                    : new[] { Raw(194, 45), Raw(-194, -45), Raw(-45, 196), Raw(45, -196) };
+                Assert.IsTrue(renderer.Prepare(default,
+                    points,
+                    new[] { Vector3.right, Vector3.up, Vector3.right, Vector3.up },
+                    new[] { 1f, 1f, 1f, 1f }, new[] { wide, wide, tall, tall },
+                    new[] { thin, thin, shortAxis, shortAxis }, 0));
+                void Submit(int side)
+                {
+                    renderer.Render(camera, source, scan.transform, 0, 0, false, default, default, default, 0, 0,
+                        trimEdges: true, correctSplatShape: true, scanComposite: composite,
+                        isolatedScanSide: side);
+                }
+                void Capture()
+                {
+                    camera.Render();
+                    var old = RenderTexture.active;
+                    try
+                    {
+                        RenderTexture.active = target;
+                        read.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                    }
+                    finally { RenderTexture.active = old; }
+                }
+                for (int wait = 0; wait < 90; ++wait)
+                {
+                    Submit(0);
+                    if (renderer.SubmittedCount == 4) break;
+                    yield return null;
+                }
+                Assert.AreEqual(4, renderer.SubmittedCount);
+                Assert.IsTrue(renderer.LastSubmission.ScanPass);
+                Capture();
+                var expected = read.GetPixels(w / 2 - 160, h / 2 - 160, 320, 320);
+                foreach (int side in new[] { 592, 704 })
+                {
+                    Submit(side);
+                    Assert.AreEqual(new Vector2Int(side, side), renderer.FocusedScanSize);
+                    Capture();
+                    var actual = read.GetPixels(w / 2 - 160, h / 2 - 160, 320, 320);
+                    float peak = 0;
+                    int covered = 0;
+                    for (int i = 0; i < expected.Length; ++i)
+                    {
+                        if (expected[i].b < .9f) ++covered;
+                        peak = Mathf.Max(peak, Mathf.Abs(actual[i].b - expected[i].b));
+                    }
+                    Assert.Greater(covered, medium ? 500 : 3000);
+                    if (medium)
+                        Assert.That(expected[160 * 320 + 318].b, Is.InRange(.63f, .72f));
+                    Assert.Less(peak, .015f, "Central transmission, side " + side);
+                }
+            }
+            finally
+            {
+                renderer.Dispose();
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+                Object.Destroy(scan);
+                Object.Destroy(target);
+                Object.Destroy(read);
+                Object.Destroy(source);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator FocusScanDecodesTheColorOfAFractionalCoverageSample()
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear ||
+                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAHalf) ||
+                !SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat))
+                Assert.Ignore("Requires linear half-float filtering and readback.");
+            const int w = 1042, h = 1092, side = 592;
+            var target = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var layer = new Texture2D(side, side, TextureFormat.RGBAHalf, false, true);
+            var read = new Texture2D(3, 1, TextureFormat.RGBAFloat, false, true);
+            var composite = new Material(Shader.Find("Hidden/SplatXR/QuestScanComposite"));
+            var cb = new CommandBuffer();
+            var old = RenderTexture.active;
+            try
+            {
+                // A vertical, fully red line on transparent black. The sampled
+                // offset 210.5 lands halfway between texels 483 and 484.
+                var pixels = new Color[side * side];
+                for (int y = 0; y < side; ++y)
+                    pixels[y * side + 483] = new Color(1f / 255, 0, 0, 1f / 255);
+                layer.SetPixels(pixels);
+                layer.Apply(false);
+                layer.filterMode = FilterMode.Bilinear;
+                composite.EnableKeyword("SPLATXR_SCAN_FOCUS");
+                var block = new MaterialPropertyBlock();
+                block.SetTexture("_SplatXRScanLayer", layer);
+                block.SetVector("_SplatScanRaster", new Vector4(w, h, side, side));
+                target.Create();
+                cb.SetRenderTarget(target);
+                cb.ClearRenderTarget(false, true, Color.clear);
+                cb.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1, block);
+                Graphics.ExecuteCommandBuffer(cb);
+                RenderTexture.active = target;
+                read.ReadPixels(new Rect(w / 2 + 210, h / 2, 3, 1), 0, 0);
+                Color sample = read.GetPixel(0, 0);
+                Assert.That(sample.a * 255f, Is.InRange(.47f, .53f));
+                Assert.AreEqual(sample.a, sample.r, .00002f);
+                Assert.AreEqual(Color.clear, read.GetPixel(2, 0));
+            }
+            finally
+            {
+                RenderTexture.active = old;
+                cb.Release();
+                Object.Destroy(composite);
+                Object.Destroy(target);
+                Object.Destroy(layer);
+                Object.Destroy(read);
+            }
+            yield return null;
+        }
+
         enum Check { Blend, Mask, Target, Authoring, Portals, Fallback, Color }
         static IEnumerator Exercise(bool packed, bool paged, bool clear, bool opaque, Check check = Check.Blend)
         {

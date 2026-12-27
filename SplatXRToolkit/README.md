@@ -133,9 +133,40 @@ Use **Quest Scan Composite** for a single scan whose colors were authored for di
 2. Drag `Runtime/SplatXRBuildingBlocks/Renderer/Shaders/QuestScanComposite.shader` into **Quest Scan Composite**. Keep the base splat shader, default color controls, disabled ASC CDL and zero backdrop distance. Assigning the shader also references it for player builds.
 3. Compare a close object, an opaque occluder, shadows in the scan, and the same view in motion. Profile the complete application at the intended eye resolution on the target headset. Clear the shader field to restore the usual path.
 
-The scan blends into a cleared UNorm texture using camera depth. The last pass recovers straight RGB, decodes sRGB, restores premultiplication and blends over the camera just before forward transparency. Very dark colors, thin edges and HDR highlights may lose precision. Transparent objects drawn later appear in front of this layer. Use a single scan on that camera when exact interleaving with other transparent geometry is unnecessary.
+By default, the scan blends into a cleared UNorm texture using camera depth. The last pass recovers straight RGB, decodes sRGB, restores premultiplication and blends over the camera just before forward transparency. Very dark colors, thin edges and HDR highlights may lose precision. Transparent objects drawn later appear in front of this layer. Use a single scan on that camera when exact interleaving with other transparent geometry is unnecessary.
 
 Effect shaders, portal pairs, edited color grading and unsupported camera targets retain the ordinary draw. Switching paths can change the appearance. The optional pass has no knowledge of directional color beyond the values already stored in the scan. Verify per-eye rendering, performance and comfort on device before enabling it in a release.
+
+### Isolated scan with a fixed center (experimental)
+
+Only use this mode when the scan has **no opaque occluders**. It renders
+the selected 3D splats again for each view. The camera can still translate
+and rotate. No background is baked into the scan.
+
+Set `questIsolatedScanSide` to 592 or 704 before the renderer updates.
+Keep `questScanComposite` assigned. A temporary color target of that
+approximate size is used per eye. Its width and height can each lose one
+pixel so the central samples align with the destination. The requested
+side must be smaller than both target dimensions and the aligned sides
+must be at least 384 pixels. Read `QuestFocusedScanSize` after LateUpdate
+to see the dimensions queued this frame. Zero means no isolated draw.
+
+The middle 320 × 320 pixels use the destination pixel spacing. A 32-pixel
+transition on each side connects this region to a coarser periphery.
+Wide footprints use the two existing triangles to approximate that bend.
+This is a fixed screen-space center. Detail and opacity can change near
+the edges, especially with broad, translucent splats over a bright
+background. Compare against the same selection with the side set to zero.
+Test small head turns and the blend over a light background before
+choosing a size. Lowering this value does not reduce the number of
+selected splats or guarantee a particular frame rate.
+
+**Depth is the caller's responsibility.** The smaller target cannot share
+the camera's depth buffer. Set the side to zero before showing any object
+that should occlude the scan, including a ball with its shadow disabled.
+The ordinary full-sized scan pass then uses camera depth again. Portal
+pairs and special effect materials retain their own paths. The packed base
+shader can still use game tint, pulse and twist during an isolated draw.
 
 ## Quest directional colors (experimental)
 
@@ -384,6 +415,14 @@ limit, and `Order` identifies the published order within this renderer.
 or a queued scan pass. `ScanPass` identifies the latter. An order can stay
 available through `QuestSubmittedCount` when drawing is suspended. Commands
 can still be culled or dropped. Use headset telemetry for delivered frames.
+
+`GameColor` reports a queued game tint. `GameMotionGain` is the signed
+shader gain after motion coverage checks. It is zero on silent frames or
+when the renderer suppressed the deformation. `GameTwist` is true on a
+draw with a nonzero twist. These values can describe a draw even when the
+effect's target is off screen. Count them on each fresh submission. Use
+`QuestPulseReady` separately to check whether the current order can accept
+a pulse before triggering the first beat.
 
 The optional editor mesher now runs in an isolated temporary folder.
 A new mesh gets a fresh OBJ name when a previous OBJ or its metadata exists.

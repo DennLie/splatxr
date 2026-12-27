@@ -46,8 +46,15 @@ namespace SplatXR
     {
         public readonly int Frame, Passes, Splats, Order, Budget;
         public readonly bool ScanPass;
+        // These describe the queued draw, not whether a splat at the target
+        // was visible. A warmed-up pulse with zero gain is color-only or idle.
+        public readonly bool GameColor;
+        public readonly bool GameTwist;
+        /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
+        public readonly float GameMotionGain;
 
-        internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass)
+        internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
+            bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false)
         {
             Frame = frame;
             Passes = passes;
@@ -55,6 +62,9 @@ namespace SplatXR
             Order = order;
             Budget = budget;
             ScanPass = scanPass;
+            GameColor = gameColor;
+            GameMotionGain = gameMotionGain;
+            GameTwist = gameTwist && gameMotionGain != 0f;
         }
 
         public bool InFrame(int frame) => Passes > 0 && Frame == frame;
@@ -190,6 +200,7 @@ namespace SplatXR
         }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
+        internal Vector2Int FocusedScanSize => scanPass?.FocusedSize ?? default;
         private QuestPortalCommands portalCommands;
 
         internal bool PortalQueued(Camera left, Camera right) => portalCommands?.Queued(left, right) == true;
@@ -820,7 +831,7 @@ namespace SplatXR
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
-            QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default)
+            QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0)
         {
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
@@ -1215,6 +1226,7 @@ namespace SplatXR
                 }
                 material.enableInstancing = true;
                 material.EnableKeyword("SPLATXR_BUFFERED");
+                if (baseShader) material.DisableKeyword("SPLATXR_SCAN_FOCUS");
                 if (pages.Length > 1) material.EnableKeyword("SPLATXR_PAGED");
                 else material.DisableKeyword("SPLATXR_PAGED");
                 if (Packed) material.EnableKeyword("SPLATXR_PACKED");
@@ -1302,7 +1314,8 @@ namespace SplatXR
                     if (deform && twist) material.EnableKeyword(GameTwistKeyword);
                     else material.DisableKeyword(GameTwistKeyword);
                 }
-                bool colorOnly = Packed && gameColor.Active && !deform;
+                bool tinted = Packed && gameColor.Active;
+                bool colorOnly = tinted && !deform;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);
                 else material.DisableKeyword(GameColorKeyword);
                 if (colorOnly || deform)
@@ -1325,12 +1338,21 @@ namespace SplatXR
                     lightProbeUsage = LightProbeUsage.Off
                 };
                 int instances = 1 + (SubmittedCount - 1) / batchSize;
+                void Record(int passes, bool scanPass)
+                {
+                    UsingDirectionalColors = directional;
+                    UsingSphereShadow = shadow;
+                    UsingLocalPulse = localPulse;
+                    LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
+                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist);
+                }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
-                    if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties, instances))
+                    if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
+                        instances, isolatedScanSide))
                     {
-                        RecordSubmission(1, true, directional, shadow, localPulse);
+                        Record(1, true);
                         return;
                     }
                 }
@@ -1339,27 +1361,18 @@ namespace SplatXR
                 {
                     portalCommands ??= new QuestPortalCommands();
                     if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances))
-                        RecordSubmission(2, false, directional, shadow, localPulse);
+                        Record(2, false);
                     return;
                 }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                RecordSubmission(1, false, directional, shadow, localPulse);
+                Record(1, false);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                    RecordSubmission(2, false, directional, shadow, localPulse);
+                    Record(2, false);
                 }
             }
-        }
-
-        private void RecordSubmission(int passes, bool scanPass, bool directional, bool shadow, bool localPulse)
-        {
-            UsingDirectionalColors = directional;
-            UsingSphereShadow = shadow;
-            UsingLocalPulse = localPulse;
-            LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
-                AppliedSplatBudget, scanPass);
         }
 
         private void ClearOrder()
