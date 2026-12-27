@@ -150,6 +150,97 @@ The companion has 160 bytes of header and checksum, 16 bytes per pair of origina
 
 Validation uses Unity Edit Mode, Play Mode on desktop Vulkan and D3D11, Android Vulkan compilation and fixed-view captures. No additional runtime package is required. Measure GPU time, frame delivery and memory in your application on the headset before enabling this in production.
 
+## Quest game signals and audio response (experimental)
+
+Add `SplatAudioResponse` to an object with a packed `BaseRendererSplatXR`.
+Use a small set of game signals to drive the visible splats, including
+proxies. The component has no audio dependencies. It neither plays music
+nor records sound.
+
+1. Assign `focus` to a persistent transform at the target. An unset
+   reference uses the renderer origin. Set `colorRadius` in world units
+   for a soft spot, or leave it at zero to tint the whole scan.
+   Destroying the tracked transform clears the effect. Assign a new
+   target or explicitly set `focus = null` to return to the origin.
+2. Set `pulseRadius` in renderer-local units to arm the movement envelope.
+   Arm before showing the scene if possible. Keep the radius and
+   `motion` enabled between hits. Use a negative `motion` for contraction.
+   Set either to zero for color alone. Changing the movement envelope
+   can change which parts of the scene receive the most detail.
+3. On the main thread, send normalized band levels once per frame and
+   call `Hit` once per accent. Run the sender before the renderer's
+   `Update`. The bridge runs at execution order -50. It takes the peak
+   of simultaneous events, then releases according to the half-lives
+   in seconds. Low frequencies and accents drive movement.
+4. Call `ResetSignals()` before seeking, changing scenes or switching
+   targets. Stop sending values and reset on an in-game pause. Application
+   pause clears the levels and ignores incoming hits until resume.
+   Disabling the component releases its two renderer properties.
+
+```csharp
+using SplatXR;
+using UnityEngine;
+
+[DefaultExecutionOrder(-100)]
+public sealed class ScanGameInput : MonoBehaviour
+{
+    public SplatAudioResponse response;
+
+    // Call these from the game's main-thread update before drawing.
+    public void Levels(float low, float mid, float high)
+        => response.SetBands(low, mid, high);
+
+    public void Hit(float strength) => response.Hit(strength);
+
+    public bool TryScheduledHit(float strength, double now, double marker)
+        => response.HitAt(strength, now - marker);
+
+    public void ResetTrack() => response.ResetSignals();
+}
+```
+
+For a scheduled hit use the same clock for both arguments. Keep future
+markers in the game and submit each event once when due. A late event
+starts partway through its release. The bridge uses unscaled Unity time
+between inputs. Queue data from audio callbacks in your game and consume
+it on the main thread.
+
+### Direct control
+
+If you own the envelopes in your game, leave the bridge disabled and
+assign the properties yourself before drawing.
+
+```csharp
+scan.QuestColor = QuestSplatColor.Spot(worldHit, 0.8f,
+    new Vector3(0f, 0.35f, 1f), 0.6f);
+scan.QuestPulse = new QuestLocalPulse(
+    scan.transform.InverseTransformPoint(worldHit), 0.65f, strength);
+```
+
+- `QuestSplatColor.Global(linearRgb, amount)` and `Spot` select a hue
+  from linear RGB. Neutral gray desaturates. The shader mixes toward
+  that hue at the graded splat's linear luminance before the sphere shadow.
+  It leaves opacity alone. Final pixel luminance can still change with
+  transfer functions, blending and quantization. Color works in the
+  packed base and five packed animation shaders, including portal draws.
+- `QuestLocalPulse` moves the packed base shader's centers and deforms
+  their projected ellipses. Use local coordinates after the material
+  scale. The effect tapers to zero at the radius. Strength is clamped
+  to [-1, 1]. A radius in [0.01, 100] with zero strength keeps conservative
+  culling active. To synchronize the first visible motion, check
+  `scan.QuestPulseReady` before starting a track. It reports a recent
+  submission with an armed selection, including portal draws. Arming
+  temporarily bypasses prepared views. Color can still respond during
+  warm-up or while a separate animation shader controls movement.
+- This is a visual effect. Physics, picking and depth order use the
+  resting geometry. Large overlapping splats can still change their
+  appearance during head movement. No per-hit sorting, additional
+  render target or per-splat audio buffer is required.
+- Direct properties can persist across a library scene switch. Set
+  either property to `default` to release it. Compare the effect
+  in both eyes and measure the full application's frame times on
+  your target device.
+
 ## Quest sphere shadow (experimental)
 
 The optional sphere shadow lets a moving virtual object darken a scanned

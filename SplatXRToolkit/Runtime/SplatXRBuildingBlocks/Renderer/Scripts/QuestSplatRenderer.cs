@@ -75,6 +75,12 @@ namespace SplatXR
         private static readonly int FilterHeightId = Shader.PropertyToID("_SplatFilterReferenceHeight");
         private static readonly int CorrectShapeId = Shader.PropertyToID("_SplatCorrectShape");
         private const string SphereKeyword = "SPLATXR_SPHERE_SHADOW";
+        private const string GameColorKeyword = "SPLATXR_GAME_COLOR";
+        private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
+        private static readonly int LocalPulseId = Shader.PropertyToID("_SplatLocalPulse");
+        private static readonly int LocalGainId = Shader.PropertyToID("_SplatLocalGain");
+        private static readonly int GameTintId = Shader.PropertyToID("_SplatGameTint");
+        private static readonly int GameSphereId = Shader.PropertyToID("_SplatGameSphere");
         private static readonly int SphereId = Shader.PropertyToID("_SplatShadowSphere");
         private static readonly int SphereRayId = Shader.PropertyToID("_SplatShadowRay");
         private static readonly int SphereReachId = Shader.PropertyToID("_SplatShadowReach");
@@ -149,6 +155,7 @@ namespace SplatXR
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
+        internal bool UsingLocalPulse { get; private set; }
         private bool hasShadow;
 
         // Direction points from the light toward receivers. Unity scales a
@@ -201,7 +208,7 @@ namespace SplatXR
         private float workerMs;
 
         private Effect shaderEffect;
-        private Motion orderMotion;
+        private View publishedView;
 
         // Supported shaders share the buffer layout and sort by the original centers.
         // Change only our private material. Keep both buffers and any pending selection.
@@ -562,7 +569,7 @@ namespace SplatXR
             }
         }
 
-        internal enum Effect { Static, Disintegrate, Rain, Pulse }
+        internal enum Effect { Static, Disintegrate, Rain, Pulse, LocalPulse }
 
         private static Effect ShaderEffect(Shader shader)
         {
@@ -584,7 +591,11 @@ namespace SplatXR
             private readonly float height, scale, streak;
             internal readonly Vector3 Offset, Extension;
             internal readonly float PulseAmplitude;
-            public float RadiusScale => Kind == Effect.Pulse ? 1f + .3f * PulseAmplitude : Mathf.Max(1f, Mathf.Abs(scale));
+            // The local pulse changes both center and covariance. The two
+            // tangential stretches are 1 + gain * (1-q)^2 and the radial
+            // stretch is 1 + gain * (1-q) * (1-5q) for 0 <= q <= 1.
+            public float RadiusScale => Kind == Effect.LocalPulse ? 1.20001f :
+                Kind == Effect.Pulse ? 1f + .3f * PulseAmplitude : Mathf.Max(1f, Mathf.Abs(scale));
 
             internal Motion(Effect kind, Vector3 rainDirection = default, float rainHeight = 0f,
                 float rainScale = 1f, float streakLength = 0f, float pulseIntensity = 0f)
@@ -619,13 +630,16 @@ namespace SplatXR
             // Max absolute row sum of M^T M bounds its largest eigenvalue.
             internal float PulsePadding(Matrix4x4 model)
             {
-                if (Kind != Effect.Pulse) return 0f;
+                if (Kind != Effect.Pulse && Kind != Effect.LocalPulse) return 0f;
                 Vector3 x = model.GetColumn(0), y = model.GetColumn(1), z = model.GetColumn(2);
                 float xy = Mathf.Abs(Vector3.Dot(x, y)), xz = Mathf.Abs(Vector3.Dot(x, z));
                 float yz = Mathf.Abs(Vector3.Dot(y, z));
                 float max = Mathf.Max(x.sqrMagnitude + xy + xz,
                     Mathf.Max(y.sqrMagnitude + xy + yz, z.sqrMagnitude + xz + yz));
-                return .100001f * PulseAmplitude * Mathf.Sqrt(max);
+                // max[x(1-x²)²] = 16/(25 sqrt(5)). The gain times
+                // radius never exceeds .1 local units, even with live input.
+                float reach = Kind == Effect.LocalPulse ? .02863f : .100001f * PulseAmplitude;
+                return reach * Mathf.Sqrt(max);
             }
 
             public bool Matches(in Motion other) => Kind == other.Kind && PulseAmplitude == other.PulseAmplitude &&
@@ -755,12 +769,13 @@ namespace SplatXR
                 (detailViews != null && AllowDetailViews)) return PulseHistory.None;
             if (saved && next.Motion.Kind == Effect.Static && next.SameStaticView(beforePulse))
                 return PulseHistory.Restore;
-            if (next.Motion.Kind != Effect.Pulse || lastView.Motion.Kind != Effect.Static ||
+            if ((next.Motion.Kind != Effect.Pulse && next.Motion.Kind != Effect.LocalPulse) ||
+                lastView.Motion.Kind != Effect.Static ||
                 lastView.Detail != null) return PulseHistory.None;
             // Another pulse can supersede an already completed restore before
             // that static order is displayed. The worker has restored its
             // own input history even if the visible order is still pulsing.
-            if (orderMotion.Kind != Effect.Static && lastView.History != PulseHistory.Restore)
+            if (publishedView.Motion.Kind != Effect.Static && lastView.History != PulseHistory.Restore)
                 return PulseHistory.None;
             var atRest = next;
             atRest.Motion = default;
@@ -778,15 +793,20 @@ namespace SplatXR
             Camera portalLeft = null, Camera portalRight = null, bool prioritizeLocalDetail = false, bool submit = true,
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
-            Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false)
+            Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
+            QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default)
         {
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
+            UsingLocalPulse = false;
             if (!Ready) { scanPass?.Detach(); portalCommands?.Detach(); return; }
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
-            var motion = Motion.Capture(shaderEffect, source);
+            // Center, radius and signed strength can all change on a beat.
+            // One bounded envelope covers them without a per-beat selection.
+            bool localPulse = baseShader && Packed && gamePulse.Armed;
+            var motion = localPulse ? new Motion(Effect.LocalPulse) : Motion.Capture(shaderEffect, source);
             var view = new View
             {
                 Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
@@ -894,7 +914,7 @@ namespace SplatXR
             // Reveal and finished Rain may have static sort keys while active.
             bool effectMaterial = detailViews != null && AllowDetailViews && detailEffect != null &&
                 source.shader == detailEffect;
-            bool stationary = baseShader || (effectMaterial && motion.Kind == Effect.Static &&
+            bool stationary = (baseShader && !localPulse) || (effectMaterial && motion.Kind == Effect.Static &&
                 source.GetFloat(EffectActiveId) <= .5f);
             // Complete one live selection before preparing detail. The library
             // can then switch scenes even while the head keeps moving.
@@ -911,7 +931,7 @@ namespace SplatXR
             // first detail publication. The live worker uses separate storage.
             bool canPauseEffect = shaderEffect == Effect.Pulse || shaderEffect == Effect.Disintegrate;
             bool CanDrawCoarse() => !pair && !crop && !camera.orthographic &&
-                (stationary || canPauseEffect || (effectMaterial && shaderEffect == Effect.Static)) &&
+                (stationary || localPulse || canPauseEffect || (effectMaterial && shaderEffect == Effect.Static)) &&
                 denseProxies && trimEdges && backdropStart <= 0f && pixelBudget <= 0f &&
                 source.GetFloat(TransparencyId) == 1f && coarseOrder != null &&
                 // The temporary order is excluded from feedback. Respect the
@@ -1027,6 +1047,16 @@ namespace SplatXR
                     // Retry immediately without touching the displayed buffer.
                     hasView = false;
                 }
+                else if (lastView.Motion.Kind == Effect.LocalPulse && motion.Kind == Effect.Static &&
+                    HasOrder && !requireLive && !TemporaryCoverage && publishedView.SameStaticView(view))
+                {
+                    // The game cancelled arming before that list reached the GPU.
+                    // Keep the matching static draw. The worker has overwritten
+                    // its CPU order, so it cannot serve as a live fallback.
+                    liveCount = 0;
+                    liveView = default;
+                    // Motion mismatch below still schedules the static restore.
+                }
                 else if (motion.Kind == Effect.Static || lastView.Motion.Kind == motion.Kind)
                 {
                     if (detailViews != null && lastView.Detail == null)
@@ -1098,7 +1128,7 @@ namespace SplatXR
             // while waiting for the first order that covers the fall path.
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
-                (orderMotion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
+                (publishedView.Motion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
             if (!submit || SubmittedCount == 0)
             {
                 scanPass?.Detach();
@@ -1115,22 +1145,22 @@ namespace SplatXR
                 // A complete static order can bridge a change to pulse or
                 // disintegration. Apply the effect only to its live order.
                 if ((TemporaryCoverage && canPauseEffect) ||
-                    (motion.Kind == Effect.Disintegrate && motion.Kind != orderMotion.Kind))
+                    (motion.Kind == Effect.Disintegrate && motion.Kind != publishedView.Motion.Kind))
                 {
                     material.SetFloat(EffectActiveId, 0f);
                     material.SetFloat(EffectTimeId, 0f);
                     motion = default;
                 }
-                else if (motion.Kind == Effect.Pulse && motion.PulseAmplitude > orderMotion.PulseAmplitude)
+                else if (motion.Kind == Effect.Pulse && motion.PulseAmplitude > publishedView.Motion.PulseAmplitude)
                 {
                     // A previous order may not cover a larger swing. Keep the
                     // phase live, limiting only our private copy until publication.
-                    float limit = orderMotion.PulseAmplitude;
+                    float limit = publishedView.Motion.PulseAmplitude;
                     material.SetFloat(InflationId, Mathf.Clamp(source.GetFloat(InflationId), -limit, limit));
                 }
-                else if (motion.Kind == Effect.Rain && !motion.Matches(orderMotion))
+                else if (motion.Kind == Effect.Rain && !motion.Matches(publishedView.Motion))
                 {
-                    motion = orderMotion;
+                    motion = publishedView.Motion;
                     motion.ApplyRain(material);
                 }
                 material.enableInstancing = true;
@@ -1173,6 +1203,29 @@ namespace SplatXR
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
                     else material.DisableKeyword("SPLATXR_FILTER_THIN");
                 }
+                // The old static order may still be visible on startup or
+                // after a teleport. Never deform it outside its bounds.
+                localPulse &= !TemporaryCoverage && publishedView.Motion.Kind == Effect.LocalPulse;
+                // Color alone must use the original projection arithmetic. Even
+                // a zero-strength displacement can change edge coverage by a bit.
+                if (baseShader)
+                {
+                    if (localPulse)
+                    {
+                        properties.SetVector(LocalPulseId, gamePulse.Sphere);
+                        properties.SetFloat(LocalGainId, gamePulse.Gain);
+                        material.EnableKeyword(GamePulseKeyword);
+                    }
+                    else material.DisableKeyword(GamePulseKeyword);
+                }
+                bool colorOnly = Packed && gameColor.Active && !localPulse;
+                if (colorOnly) material.EnableKeyword(GameColorKeyword);
+                else material.DisableKeyword(GameColorKeyword);
+                if (colorOnly || localPulse)
+                {
+                    properties.SetVector(GameTintId, gameColor.Tint);
+                    properties.SetVector(GameSphereId, gameColor.Sphere);
+                }
                 properties.SetMatrix(MatrixId, model);
                 var renderParams = new RenderParams(material)
                 {
@@ -1190,7 +1243,7 @@ namespace SplatXR
                     scanPass ??= new QuestScanPass();
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties, instances))
                     {
-                        RecordSubmission(1, true, directional, shadow);
+                        RecordSubmission(1, true, directional, shadow, localPulse);
                         return;
                     }
                 }
@@ -1199,24 +1252,25 @@ namespace SplatXR
                 {
                     portalCommands ??= new QuestPortalCommands();
                     if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances))
-                        RecordSubmission(2, false, directional, shadow);
+                        RecordSubmission(2, false, directional, shadow, localPulse);
                     return;
                 }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                RecordSubmission(1, false, directional, shadow);
+                RecordSubmission(1, false, directional, shadow, localPulse);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                    RecordSubmission(2, false, directional, shadow);
+                    RecordSubmission(2, false, directional, shadow, localPulse);
                 }
             }
         }
 
-        private void RecordSubmission(int passes, bool scanPass, bool directional, bool shadow)
+        private void RecordSubmission(int passes, bool scanPass, bool directional, bool shadow, bool localPulse)
         {
             UsingDirectionalColors = directional;
             UsingSphereShadow = shadow;
+            UsingLocalPulse = localPulse;
             LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                 AppliedSplatBudget, scanPass);
         }
@@ -1238,7 +1292,7 @@ namespace SplatXR
             HeldOrder saved = default, int[] transition = null)
         {
             TemporaryCoverage = coarse != null;
-            orderMotion = finished.Motion;
+            publishedView = finished;
             orderCount = count;
             AppliedSplatBudget = finished.Lod.SplatBudget;
             AppliedPixelBudget = finished.Lod.PixelBudget;

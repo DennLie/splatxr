@@ -38,7 +38,10 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator ScanPassRejectsIncompatibleDraws() => Exercise(true, false, false, false, Check.Fallback);
 
-        enum Check { Blend, Mask, Target, Authoring, Portals, Fallback }
+        [UnityTest]
+        public IEnumerator GameColorDoesNotToggleThePagedScanPass() => Exercise(true, true, false, false, Check.Color);
+
+        enum Check { Blend, Mask, Target, Authoring, Portals, Fallback, Color }
         static IEnumerator Exercise(bool packed, bool paged, bool clear, bool opaque, Check check = Check.Blend)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
@@ -95,10 +98,10 @@ namespace SplatXR.Tests
                 var renderer = new QuestSplatRenderer(source, 2, packed, null, paged ? 32 : long.MaxValue);
                 var a = new Vector3(.01f, 0, 0);
                 var b = new Vector3(.01f, 0, .01f);
-                void Submit(Shader pass)
+                void Submit(Shader pass, QuestSplatColor gameColor = default)
                 {
                     renderer.Render(camera, source, scan.transform, 0, 0, false, default, default, default, 0, 0,
-                        trimEdges: true, scanComposite: pass);
+                        trimEdges: true, scanComposite: pass, gameColor: gameColor);
                 }
 
                 void Commands(int n)
@@ -184,6 +187,31 @@ namespace SplatXR.Tests
                         Assert.AreEqual(Mathf.GammaToLinearSpace(.5f), result.r, .007f);
                         Assert.AreEqual(Mathf.GammaToLinearSpace(.5f), result.b, .007f);
                         Assert.AreEqual(1f, result.a, .005f);
+                    }
+
+                    if (check == Check.Color)
+                    {
+                        int order = renderer.LastSubmission.Order;
+                        yield return null;
+                        Submit(composite, QuestSplatColor.Global(Vector3.one, 1));
+                        Commands(1);
+                        Assert.IsTrue(renderer.LastSubmission.ScanPass);
+                        var gray = Pixel();
+                        Assert.AreEqual(result.a, gray.a, .001f);
+                        Assert.AreEqual(gray.g, gray.r, .002f);
+                        Assert.AreEqual(gray.g, gray.b, .002f);
+                        float mix = .5f * (Mathf.LinearToGammaSpace(.2126f) + Mathf.LinearToGammaSpace(.0722f));
+                        Assert.AreEqual(Mathf.GammaToLinearSpace(mix), gray.g, .01f);
+                        yield return null;
+                        Submit(composite, QuestSplatColor.Spot(Vector3.zero, .5f, Vector3.up, .9f));
+                        Commands(1);
+                        Assert.AreEqual(result, Pixel());
+                        yield return null;
+                        Submit(composite);
+                        Commands(1);
+                        Assert.AreEqual(result, Pixel());
+                        Assert.AreEqual(order, renderer.LastSubmission.Order);
+                        yield break;
                     }
 
                     if (check == Check.Authoring)

@@ -1,0 +1,114 @@
+using NUnit.Framework;
+using UnityEngine;
+
+namespace SplatXR.Tests
+{
+    public class QuestSplatColorTests
+    {
+        [Test]
+        public void ColorDefaultsToNoOpAndRejectsBadInput()
+        {
+            Assert.IsFalse(default(QuestSplatColor).Active);
+            foreach (float bad in new[] { float.NaN, float.NegativeInfinity, float.PositiveInfinity, -1f, 0f })
+            {
+                Assert.IsFalse(QuestSplatColor.Spot(Vector3.zero, bad, Vector3.one, 1).Active);
+                Assert.IsFalse(QuestSplatColor.Global(Vector3.forward, bad).Active);
+            }
+            Assert.IsFalse(QuestSplatColor.Global(new Vector3(1, float.NaN, 0), 1).Active);
+            Assert.IsFalse(QuestSplatColor.Global(new Vector3(1, 0, float.PositiveInfinity), 1).Active);
+            Assert.IsFalse(QuestSplatColor.Spot(Vector3.positiveInfinity, 2, Vector3.one, 1).Active);
+            Assert.IsFalse(QuestSplatColor.Spot(Vector3.zero, float.Epsilon, Vector3.one, 1).Active);
+            Assert.IsFalse(QuestSplatColor.Spot(Vector3.zero, float.MaxValue, Vector3.one, 1).Active);
+        }
+
+        [Test]
+        public void ColorNormalizesPaletteOncePerCue()
+        {
+            var white = QuestSplatColor.Global(Vector3.one, 2);
+            Assert.IsTrue(white.Active);
+            Assert.AreEqual(new Vector4(0, 0, 0, 1), white.Tint);
+            Assert.AreEqual(Vector4.zero, white.Sphere);
+            var position = new Vector3(1, -3, .7f);
+            var cue = QuestSplatColor.Spot(position, .5f, Vector3.forward, .75f);
+            Assert.IsTrue(cue.Active);
+            Assert.AreEqual(new Vector4(1, -3, .7f, 4), cue.Sphere);
+            Assert.AreEqual(.75f, cue.Tint.w);
+            Assert.AreEqual(1, cue.Tint.z, 1e-6f);
+            var weights = new Vector3(.2126f, .7152f, .0722f);
+            for (int i = 0; i < 125; ++i)
+            {
+                var rgb = new Vector3(i % 5, i / 5 % 5, i / 25) * .25f;
+                Vector3 axis = QuestSplatColor.Global(rgb, 1).Tint;
+                Assert.AreEqual(0, Vector3.Dot(weights, axis), .000002f);
+                Assert.That(Mathf.Max(Mathf.Abs(axis.x), Mathf.Max(Mathf.Abs(axis.y), Mathf.Abs(axis.z))),
+                    Is.LessThanOrEqualTo(1.000001f));
+            }
+        }
+
+        [Test]
+        public void PulseEnvelopeContainsDisplacedCentersAndCovarianceUnderShear()
+        {
+            var motion = new QuestSplatRenderer.Motion(QuestSplatRenderer.Effect.LocalPulse);
+            var shear = Matrix4x4.TRS(new Vector3(1, -3, 5), Quaternion.Euler(13, 30, 60), new Vector3(-3, .7f, .5f))
+                * Matrix4x4.Rotate(Quaternion.Euler(50, -20, 33));
+            float padding = motion.PulsePadding(shear);
+            Assert.IsFalse(default(QuestLocalPulse).Armed);
+            Assert.IsTrue(new QuestLocalPulse(Vector3.zero, .5f, 0).Armed);
+            Assert.IsFalse(new QuestLocalPulse(Vector3.zero, -.1f, 1).Armed);
+            Assert.IsFalse(new QuestLocalPulse(Vector3.zero, .1f, float.NaN).Armed);
+            Assert.IsFalse(new QuestLocalPulse(Vector3.positiveInfinity, .1f, 1).Armed);
+            Assert.IsFalse(new QuestLocalPulse(Vector3.zero, float.PositiveInfinity, 1).Armed);
+            foreach (float radius in new[] { .01f, .1f, .5f, 1f, 5f, 100f })
+            foreach (float level in new[] { -3f, -.3f, 0, .4f, 3f })
+            {
+                var pulse = new QuestLocalPulse(Vector3.zero, radius, level);
+                Assert.IsTrue(pulse.Armed);
+                for (int i = 0; i <= 1024; ++i)
+                {
+                    float d = radius * i / 1024f;
+                    float q = d * d * pulse.Sphere.w;
+                    float t = Mathf.Clamp01(1 - q);
+                    float radial = 1 + pulse.Gain * t * (1 - 5 * q);
+                    float tangent = 1 + pulse.Gain * t * t;
+                    if (Mathf.Min(radial, tangent) < .79999f || Mathf.Max(radial, tangent) > motion.RadiusScale)
+                        Assert.Fail("Pulse folded or exceeded support");
+                    var offset = new Vector3(Mathf.Sin(i), Mathf.Cos(i), 1).normalized * (pulse.Gain * t * t * d);
+                    if (offset.magnitude > motion.PulsePadding(Matrix4x4.identity) ||
+                        shear.MultiplyVector(offset).magnitude > padding)
+                        Assert.Fail("Center escaped frustum padding");
+                }
+            }
+        }
+
+        [Test]
+        public void AudioSignalsRespectGameClockAndNeverDependOnDisplayRate()
+        {
+            foreach (int hz in new[] { 72, 90, 120 })
+            {
+                var state = default(SplatAudioResponse.Envelope);
+                state.Step(10, .25f, .5f, new Vector3(.5f, 1, .2f), 1f, .5);
+                Assert.AreEqual(.5f, state.Beat, .00001f);
+                for (int i = 1; i <= hz; ++i) state.Step(10 + (double)i / hz, .25f, .5f);
+                Assert.AreEqual(.125f, state.Beat, .00001f);
+                Assert.AreEqual(.03125f, state.Bands.x, .00001f);
+                Assert.AreEqual(.0625f, state.Bands.y, .00001f);
+                Assert.AreEqual(.0125f, state.Bands.z, .00001f);
+                state.Step(11, .25f, .5f, new Vector3(2f, -1f, float.NaN), 1f, -.1);
+                Assert.AreEqual(.125f, state.Beat, .00001f);
+                Assert.AreEqual(1, state.Bands.x);
+                state.Step(11, .25f, .5f, default, .9f);
+                state.Step(11, .25f, .5f, default, .1f);
+                Assert.AreEqual(.9f, state.Beat);
+                state.Step(12, .25f, .5f, default, float.PositiveInfinity);
+                Assert.AreEqual(.225f, state.Beat, .00001f);
+                state.Step(4, .25f, .5f);
+                Assert.AreEqual(0, state.Beat, "seek clears the old hit");
+                Assert.AreEqual(Vector3.zero, state.Bands);
+                state.Step(5, .25f, .5f, Vector3.one, 1);
+                state.Step(15, .25f, .5f);
+                Assert.AreEqual(0, state.Beat);
+                Assert.AreEqual(Vector3.zero, state.Bands);
+            }
+        }
+    }
+}

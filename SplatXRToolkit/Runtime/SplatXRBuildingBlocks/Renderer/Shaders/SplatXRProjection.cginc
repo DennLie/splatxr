@@ -213,6 +213,42 @@ float3 SplatRayColor(uint id, float3 world)
 }
 #endif
 
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE))
+#define SPLATXR_GAME_COLOR_ACTIVE
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_GAME_PULSE)
+#define SPLATXR_LOCAL_PULSE
+float4 _SplatLocalPulse; // Local center after material scale, inverse radius squared
+float _SplatLocalGain;
+#endif
+float4 _SplatGameTint;    // Zero-luminance direction, mix
+float4 _SplatGameSphere;  // World point, inverse radius squared or zero
+float3 SplatGameColor(float3 rgb, float3 world)
+{
+    float3 delta = world - _SplatGameSphere.xyz;
+    float falloff = saturate(1.0 - dot(delta, delta) * _SplatGameSphere.w);
+    float amount = _SplatGameTint.w * falloff * falloff;
+    float3 linearRGB = rgb;
+    #if defined(SPLATXR_BASE_PROJECTION)
+    // Keep the selected blend space through both silence and attacks.
+    if (_SplatEncodedScan > 0.5) linearRGB = GammaToLinearSpace(rgb);
+    #endif
+    // Fade out on over-range SH and authored glow. Never clamp the scan.
+    float hi = max(linearRGB.r, max(linearRGB.g, linearRGB.b));
+    float lo = min(linearRGB.r, min(linearRGB.g, linearRGB.b));
+    amount *= saturate(1.0 + 8.0 * min(lo, 1.0 - hi));
+    float y = dot(linearRGB, float3(0.2126, 0.7152, 0.0722));
+    float3 target = y + saturate(min(y, 1.0 - y)) * _SplatGameTint.xyz;
+    float3 change = (target - linearRGB) * amount;
+    #if defined(SPLATXR_BASE_PROJECTION)
+    // Subtract the same approximate transfer function at rest. Points
+    // outside the sphere retain the exact input even on the scan path.
+    if (_SplatEncodedScan > 0.5)
+        change = LinearToGammaSpace(linearRGB + change) - LinearToGammaSpace(linearRGB);
+    #endif
+    return rgb + change;
+}
+#endif
+
 float3 gradeColor(float3 color, float3 effectData)
 {
 #if defined(SPLATXR_EFFECT)
@@ -370,7 +406,14 @@ v2f vert (appdata v)
         return o;
     }
 
-#if defined(SPLATXR_PULSE)
+#if defined(SPLATXR_LOCAL_PULSE)
+    float3 localCenter = centerPos * _ScaleFactor;
+    float3 radial = localCenter - _SplatLocalPulse.xyz;
+    float w = saturate(1.0 - dot(radial, radial) * _SplatLocalPulse.w);
+    float stretch = _SplatLocalGain * w;
+    float expansion = stretch * w;
+    float4 worldCenter = mul(localToWorld, float4(localCenter + expansion * radial, 1.0));
+#elif defined(SPLATXR_PULSE)
     float4 worldCenter = mul(localToWorld, float4(pulsePosition, 1.0));
 #elif !defined(SPLATXR_RADIAL_REVEAL) && !defined(SPLATXR_DISINTEGRATE) && !defined(SPLATXR_DIGITAL_RAIN)
     float4 worldCenter = mul(localToWorld, float4(centerPos * _ScaleFactor, 1.0));
@@ -410,6 +453,13 @@ v2f vert (appdata v)
     float3 J1 = float3(0, focal * invZ, -(focal * viewCenter.y) * s);
     float3 T0 = mul(J0, MV);
     float3 T1 = mul(J1, MV);
+#if defined(SPLATXR_LOCAL_PULSE)
+    // Chain the local deformation Jacobian into both projection rows.
+    // Works on thin and singular Gaussians without inverting covariance.
+    float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
+    T0 = (1.0 + expansion) * T0 + dot(T0, radial) * gradient;
+    T1 = (1.0 + expansion) * T1 + dot(T1, radial) * gradient;
+#endif
 
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
     // Project the factor directly: T (L L^T) T^T = (T L) (T L)^T.
@@ -560,6 +610,10 @@ v2f vert (appdata v)
         color = SplatRayColor(splatIndex, worldCenter.xyz);
     #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
+    #if defined(SPLATXR_GAME_COLOR_ACTIVE)
+    UNITY_BRANCH if (_SplatGameTint.w > 0.0)
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz);
+    #endif
     #if defined(SPLATXR_SPHERE_ACTIVE)
     o.colorOpacity.rgb *= SplatShadowFactor(worldCenter.xyz);
     #endif

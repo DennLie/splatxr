@@ -107,6 +107,29 @@ namespace SplatXR
         public bool QuestRendererActive => ActiveRenderer != null && ActiveRenderer.Ready;
         // Read after LateUpdate. A retained order may be available even when no draw was queued.
         public QuestSubmission QuestLastSubmission => ActiveRenderer?.LastSubmission ?? default;
+
+        /// <summary>
+        /// Per-renderer game color for the packed Quest path. Set before Update.
+        /// Persists across scene loads. Clear with default to restore the scan.
+        /// </summary>
+        public QuestSplatColor QuestColor { get; set; }
+        /// <summary>Local deformation on the packed base scan. Set before Update.</summary>
+        public QuestLocalPulse QuestPulse { get; set; }
+        /// <summary>A recent visible draw has a conservative selection for this pulse.</summary>
+        public bool QuestPulseReady
+        {
+            get
+            {
+                if (!QuestPulse.Armed || !meshRenderer || !meshRenderer.enabled || meshRenderer.forceRenderingOff)
+                    return false;
+                var active = ActiveRenderer;
+                // Early game code sees the preceding frame. Late readers can
+                // already see the current submission, including a portal pair.
+                return active != null && active.UsingLocalPulse &&
+                    unchecked((uint)(Time.frameCount - active.LastSubmission.Frame)) <= 1u;
+            }
+        }
+        internal SplatAudioResponse SignalSource { get; set; }
         internal bool PortalQueued(Camera left, Camera right) => ActiveRenderer?.PortalQueued(left, right) == true;
         public int QuestSubmittedCount => ActiveRenderer != null && meshRenderer != null &&
             meshRenderer.enabled && !meshRenderer.forceRenderingOff ? ActiveRenderer.SubmittedCount : 0;
@@ -184,6 +207,8 @@ namespace SplatXR
     #if UNITY_EDITOR
             SceneView.duringSceneGui -= OnSceneGUI;
     #endif
+            QuestColor = default;
+            QuestPulse = default;
             Library?.Suspend();
             ReleaseQuestRenderer();
         }
@@ -455,15 +480,18 @@ namespace SplatXR
             bool prepareHidden = false)
         {
             bool submit = meshRenderer.enabled && !meshRenderer.forceRenderingOff;
-            if (submit || prepareHidden)
-                target.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
-                    Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
-                    Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
-                    questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
-                    questPrioritizeLocalDetail, submit,
-                    questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
-                    questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
-                    questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter);
+            if (!submit && !prepareHidden) return;
+            // A grab or a tracked target can move between the signal update
+            // and this draw. Resolve both coordinate systems together.
+            if (SignalSource) SignalSource.BindToPose();
+            target.Render(camera, source, transform, Mathf.Max(0, questSortInterval),
+                Mathf.Max(0, questFrustumPadding), enableCropping, cropBoundsMin, cropBoundsMax, cropBoundsRotation,
+                Mathf.Max(0, questSplatBudget), Mathf.Max(0, questPixelBudget) * 1000000f, questTurnMode,
+                questTrimEdges, questBackdropStart, questPeripheralPriority, questDenseProxies, questPreciseRoomSort, left, right,
+                questPrioritizeLocalDetail, submit,
+                questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
+                questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
+                questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse);
         }
 
         private void Update()
