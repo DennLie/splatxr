@@ -272,12 +272,16 @@ float3 SplatRayColor(uint id, float3 world)
 }
 #endif
 
-#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST))
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST) || defined(SPLATXR_GAME_DUAL_PULSE))
 #define SPLATXR_GAME_COLOR_ACTIVE
-#if defined(SPLATXR_BASE_PROJECTION) && (defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST))
+#if defined(SPLATXR_BASE_PROJECTION) && (defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST) || defined(SPLATXR_GAME_DUAL_PULSE))
 #define SPLATXR_LOCAL_PULSE
 float4 _SplatLocalPulse; // Local center after material scale, inverse radius squared
 float _SplatLocalGain;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+float4 _SplatSecondPulse;
+float _SplatSecondGain;
+#endif
 #endif
 float4 _SplatGameTint;    // Zero-luminance direction, mix
 float4 _SplatGameSphere;  // World point, inverse radius squared or zero
@@ -496,7 +500,18 @@ v2f vert (appdata v)
 #else
     float stretch = _SplatLocalGain * w;
     float expansion = stretch * w;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+    // Evaluate both hits at rest. Sequential displacements would move
+    // the second support and make the result depend on submission order.
+    float3 radialB = localCenter - _SplatSecondPulse.xyz;
+    float wB = saturate(1.0 - dot(radialB, radialB) * _SplatSecondPulse.w);
+    float stretchB = _SplatSecondGain * wB;
+    float expansionB = stretchB * wB;
+    float3 offset = expansion * radial + expansionB * radialB;
+    float4 worldCenter = mul(localToWorld, float4(localCenter + offset, 1.0));
+#else
     float4 worldCenter = mul(localToWorld, float4(localCenter + expansion * radial, 1.0));
+#endif
 #endif
 #elif defined(SPLATXR_PULSE)
     float4 worldCenter = mul(localToWorld, float4(pulsePosition, 1.0));
@@ -550,8 +565,16 @@ v2f vert (appdata v)
     T1 = TwistProjectRow(T1, axisTwist, turnTwist, tangentTwist, twistGradient);
 #else
     float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
+#if defined(SPLATXR_GAME_DUAL_PULSE)
+    // One identity term and the sum of the two displacement derivatives.
+    float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
+    float scaleAB = 1.0 + (expansion + expansionB);
+    T0 = scaleAB * T0 + (dot(T0, radial) * gradient + dot(T0, radialB) * gradientB);
+    T1 = scaleAB * T1 + (dot(T1, radial) * gradient + dot(T1, radialB) * gradientB);
+#else
     T0 = (1.0 + expansion) * T0 + dot(T0, radial) * gradient;
     T1 = (1.0 + expansion) * T1 + dot(T1, radial) * gradient;
+#endif
 #endif
 #endif
 

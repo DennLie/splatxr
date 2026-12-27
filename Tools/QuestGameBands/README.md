@@ -138,6 +138,74 @@ assembly referencing `SplatXRToolkit.Runtime`. Keep the test file outside
 the player. It checks missed updates, repeated timestamps, pauses, seeks,
 target changes, signed offsets, overlapping peaks and invalid input.
 
+## Two targets on the same scan
+
+Use `SplatAudioResponse.SetPulseFrame` if two targets can respond in a
+single frame, for example the two hands of a player. Keep hits anchored
+to the scan by saving each hit point in renderer-local units once, at
+the time of the hit. Radius uses the same local units, after material
+scale. The shared music color can remain global or follow `focus`.
+
+Set up the response once. This example leaves ordinary motion disabled
+between frames and reserves the palette for the music.
+
+```csharp
+ScanSignalSetup.MusicColorsAndHitMotion(response);
+response.motion = 0f;
+response.colorRadius = 0f;
+```
+
+Call on the main thread before the scan draws. The two levels in this
+example are independent envelopes in [0, 1]. For known timelines, each
+can come from a different `ScanBeatTrack.PeakLevel`. For physical hits,
+use the two event times on the gameplay clock. Check the end time before
+subtracting the start so the level becomes exactly zero at the boundary.
+Pass zero strength for an empty slot.
+
+```csharp
+float levelA = now >= startA + .125 ? 0f : ScanSignalSetup.HitLevel(now - startA, strengthA);
+float levelB = now >= startB + .125 ? 0f : ScanSignalSetup.HitLevel(now - startB, strengthB);
+response.SetBandFrame(low, mid, high);
+bool accepted = response.SetPulseFrame(
+    new SplatXR.QuestLocalPulse(localA, .65f, .4f * levelA),
+    new SplatXR.QuestLocalPulse(localB, .5f, -.4f * levelB));
+```
+
+When using the automatic reader below, omit the `SetBandFrame` call.
+The positive hit expands its neighborhood and the negative one pulls
+inward. Both use the same undeformed scan and ordering. The music color
+is evaluated independently. The motion override lasts one Unity frame
+across cameras. Send it every frame while active. Omitting the second
+hit clears that slot. `SetPulseFrame(default)` silences both movements
+for this frame without changing the music or the beat envelope.
+`ResetSignals()` clears everything.
+
+- Keep each absolute strength at or below 0.5 for a guaranteed pair
+  within the existing displacement and stretch bounds. Valid radii
+  range from 0.01 to 100. Invalid constructor inputs can yield an
+  unarmed pulse. Use finite positions and levels.
+- The paired input supports radial pulses. For a single twist use
+  `response.twist` and the ordinary motion signal instead. An invalid
+  combination returns false and keeps the last accepted pair on a valid
+  target. Never reinterpret rejection as a missed gameplay hit.
+- An accepted input can still be waiting for a suitable visible order.
+  Check `QuestPulseReady` after submission. A loaded, visible packed
+  base scan with live detail is the best starting point. At view edges,
+  during loading or on a prepared static view, a short event can expire
+  before the order is ready. Keep a separate gameplay marker for timing
+  feedback. A zero-strength pair requests no motion. Returning to a
+  static view can still update the order after an edge hit.
+- Only a pair of covered, active hits needs the additional shader variant.
+  If just one is ready, its gain occupies `GameMotionGain`. A simultaneous
+  second movement appears in `GameMotionGain2`. These values describe
+  the queued draw. Visibility of the target and headset presentation
+  require separate checks.
+- For a new impact on just one side of the same scan, replace that side's
+  point, start and strength. Continue sending both levels. Resetting the
+  response would also stop the other side and clear the music bands.
+  On scene, song or receiver changes stop the sender, reset the response
+  and clear the saved hit times.
+
 ## Reading the game's own music source
 
 1. Use the toolkit from the same commit, with the packed Quest renderer

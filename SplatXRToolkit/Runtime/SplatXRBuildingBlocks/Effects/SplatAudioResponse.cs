@@ -64,6 +64,9 @@ namespace SplatXR
         private BaseRendererSplatXR scan;
         private Envelope envelope;
         private bool paused;
+        private bool hasPulseFrame;
+        private int pulseFrame;
+        private QuestLocalPulse firstHit, secondHit;
 
         // A game can rebind the same palette for several cameras in one frame.
         // Compare components exactly, including small changes close to grey.
@@ -209,17 +212,20 @@ namespace SplatXR
             return Drive(default, strength, ageSeconds);
         }
 
+        private bool AcceptInput()
+        {
+            if (!isActiveAndEnabled || !scan || paused) return false;
+            if (!LostTarget) return true;
+            Clear();
+            return false;
+        }
+
         private enum UpdateKind { Peak, Frame, BandFrame }
 
         private bool Drive(Vector3 levels, float hit, double age, double bandAge = 0,
             UpdateKind update = UpdateKind.Peak)
         {
-            if (!isActiveAndEnabled || !scan || paused) return false;
-            if (LostTarget)
-            {
-                Clear();
-                return false;
-            }
+            if (!AcceptInput()) return false;
             double now = Time.unscaledTimeAsDouble;
             if (update == UpdateKind.BandFrame)
             {
@@ -264,11 +270,37 @@ namespace SplatXR
             _ => 0f
         };
 
+        /// <summary>
+        /// Override movement for this Unity frame with up to two radial hits
+        /// in scan-local space, after material scale. Call before drawing.
+        /// Music color and the normal envelopes keep running independently.
+        /// Use at most half strength per hit to guarantee the shared bounds.
+        /// A rejected pair on a valid target retains the previous frame input.
+        /// A true result confirms receipt, even while the renderer is loading.
+        /// Check QuestPulseReady after drawing. Send default to silence
+        /// motion for the frame. The usual motion source resumes next frame.
+        /// </summary>
+        public bool SetPulseFrame(QuestLocalPulse first, QuestLocalPulse second = default)
+        {
+            if (!AcceptInput() || !QuestLocalPulse.TryPair(ref first, ref second)) return false;
+            pulseFrame = Time.frameCount;
+            hasPulseFrame = true;
+            firstHit = first;
+            secondHit = second;
+            BindToPose();
+            return true;
+        }
+
+        private bool PulseFrameActive => hasPulseFrame && pulseFrame == Time.frameCount;
+        internal QuestLocalPulse CurrentSecondPulse =>
+            PulseFrameActive && !paused && !LostTarget ? secondHit : default;
+
         private Vector3 Point => focus ? focus.position : transform.position;
 
         // A game can move the target or disarm motion before Update.
         // Querying readiness must neither publish values nor advance time.
-        internal QuestLocalPulse CurrentPulse => paused || LostTarget ? default : PulseAt(Point);
+        internal QuestLocalPulse CurrentPulse =>
+            paused || LostTarget ? default : PulseFrameActive ? firstHit : PulseAt(Point);
 
         private QuestLocalPulse PulseAt(Vector3 point) =>
             motion != 0 && pulseRadius > 0
@@ -287,13 +319,15 @@ namespace SplatXR
             }
             Vector3 point = Point;
             scan.QuestColor = ColorAt(point);
-            scan.QuestPulse = PulseAt(point);
+            hasPulseFrame = PulseFrameActive;
+            scan.QuestPulse = hasPulseFrame ? firstHit : PulseAt(point);
         }
 
         /// <summary>Clear a previous track, seek or pause. Keep the movement envelope ready.</summary>
         public void ResetSignals()
         {
             unchecked { ResetVersion++; }
+            hasPulseFrame = false;
             envelope = default;
             if (isActiveAndEnabled && scan) BindToPose();
         }
@@ -313,6 +347,7 @@ namespace SplatXR
 
         private void Clear()
         {
+            hasPulseFrame = false;
             envelope = default;
             if (!scan) return;
             scan.QuestColor = default;

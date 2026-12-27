@@ -107,6 +107,33 @@ namespace SplatXR
             return weight * weight * (3f - 2f * weight);
         }
 
+        // Both deformations use the original center and share the existing
+        // sort and culling envelope. Bound stretch and travel independently.
+        // Never reduce the first hit when a second target appears.
+        internal static bool TryPair(ref QuestLocalPulse a, ref QuestLocalPulse b)
+        {
+            if (a.IsTwist || b.IsTwist) return false;
+            if (a.Gain == 0f)
+            {
+                a = b.Gain != 0f ? b : default;
+                b = default;
+                return true;
+            }
+            if (b.Gain == 0f)
+            {
+                b = default;
+                return true;
+            }
+            if (a.Sphere.Equals(b.Sphere) && a.Gain == -b.Gain)
+            {
+                a = b = default;
+                return true;
+            }
+            float x = Mathf.Abs(a.Gain), y = Mathf.Abs(b.Gain);
+            return x + y <= .200001f &&
+                x / Mathf.Sqrt(a.Sphere.w) + y / Mathf.Sqrt(b.Sphere.w) <= .100001f;
+        }
+
         public QuestLocalPulse(Vector3 localCenter, float radius, float strength)
             : this(localCenter, radius, strength, false) { }
 

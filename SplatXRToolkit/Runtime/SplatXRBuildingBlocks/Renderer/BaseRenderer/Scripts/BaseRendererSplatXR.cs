@@ -130,7 +130,8 @@ namespace SplatXR
                 // Early game code sees the preceding frame. Late readers can
                 // already see the current submission, including a portal pair.
                 var pulse = SignalSource ? SignalSource.CurrentPulse : QuestPulse;
-                return active != null && active.SubmittedPulse(pulse) &&
+                var second = SignalSource ? SignalSource.CurrentSecondPulse : default;
+                return active != null && active.SubmittedPulse(pulse, second) &&
                     unchecked((uint)(Time.frameCount - active.LastSubmission.Frame)) <= 1u;
             }
         }
@@ -497,7 +498,7 @@ namespace SplatXR
                 questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
-                questIsolatedScanSide);
+                questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default);
         }
 
         private void Update()

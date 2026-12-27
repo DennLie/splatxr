@@ -52,9 +52,11 @@ namespace SplatXR
         public readonly bool GameTwist;
         /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
         public readonly float GameMotionGain;
+        /// <summary>Gain of the second simultaneous radial movement. Zero for any single hit.</summary>
+        public readonly float GameMotionGain2;
 
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
-            bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false)
+            bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f)
         {
             Frame = frame;
             Passes = passes;
@@ -64,6 +66,7 @@ namespace SplatXR
             ScanPass = scanPass;
             GameColor = gameColor;
             GameMotionGain = gameMotionGain;
+            GameMotionGain2 = gameMotionGain2;
             GameTwist = gameTwist && gameMotionGain != 0f;
         }
 
@@ -88,6 +91,9 @@ namespace SplatXR
         private const string GameColorKeyword = "SPLATXR_GAME_COLOR";
         private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
         private static readonly int LocalPulseId = Shader.PropertyToID("_SplatLocalPulse");
+        private const string GameDualKeyword = "SPLATXR_GAME_DUAL_PULSE";
+        private static readonly int SecondPulseId = Shader.PropertyToID("_SplatSecondPulse");
+        private static readonly int SecondGainId = Shader.PropertyToID("_SplatSecondGain");
         private const string GameTwistKeyword = "SPLATXR_GAME_TWIST";
         private static readonly int TwistAxisId = Shader.PropertyToID("_SplatTwistAxis");
         private static readonly int LocalGainId = Shader.PropertyToID("_SplatLocalGain");
@@ -163,19 +169,31 @@ namespace SplatXR
         private readonly QuestHarmonicBuffer harmonicBuffer;
         internal bool AllowDirectionalColors { get; set; }
         internal bool ExtendDirectionalColors { get; set; }
-        private bool hasDirectionalKeyword;
+        private bool hasDirectionalKeyword, hasDualKeyword;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
         internal bool UsingLocalPulse { get; private set; }
         private bool keepInteriorPulse;
-        private Vector4 submittedSphere;
+        private Vector4 submittedSphere, submittedSecond;
         private bool submittedTwist;
         // Never share these with the selection worker.
         private readonly Plane[] pulsePlanes = new Plane[6];
 
-        internal bool SubmittedPulse(QuestLocalPulse pulse) => UsingLocalPulse && pulse.Armed &&
-            pulse.IsTwist == submittedTwist && pulse.Sphere.Equals(submittedSphere);
+        internal bool SubmittedPulse(QuestLocalPulse pulse, QuestLocalPulse second = default) =>
+            UsingLocalPulse && pulse.Armed && pulse.IsTwist == submittedTwist &&
+            pulse.Sphere.Equals(submittedSphere) && second.Sphere.Equals(submittedSecond);
+
+        private bool SupportsHit(QuestLocalPulse hit, float scale, bool interior, in View view)
+        {
+            if (interior)
+                return (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
+                    publishedView.CoversPulse(hit, scale, true, pulsePlanes);
+            return publishedView.Motion.Kind == Effect.LocalPulse &&
+                (publishedView.CanFinishTransition(view) ||
+                 publishedView.CoversPulse(hit, scale, true, pulsePlanes));
+        }
+
         private bool hasShadow;
 
         // Direction points from the light toward receivers. Unity scales a
@@ -248,6 +266,7 @@ namespace SplatXR
             shaderEffect = ShaderEffect(shader);
             hasDirectionalKeyword = shader && shader.keywordSpace.FindKeyword(QuestHarmonicBuffer.Keyword).isValid;
             baseShader = shader == Shader.Find("SplatXR/SplatShader");
+            hasDualKeyword = baseShader && shader && shader.keywordSpace.FindKeyword(GameDualKeyword).isValid;
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
 
@@ -831,7 +850,8 @@ namespace SplatXR
             QuestDisplayTiming timing = default, bool skipPixelEstimate = false, bool filterThinSplats = false,
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
-            QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0)
+            QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0,
+            QuestLocalPulse secondPulse = default)
         {
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
@@ -840,7 +860,10 @@ namespace SplatXR
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
+            if (secondPulse.Armed && !QuestLocalPulse.TryPair(ref gamePulse, ref secondPulse))
+                secondPulse = default;
             bool localPulse = baseShader && Packed && gamePulse.Armed;
+            bool dual = localPulse && secondPulse.Armed && hasDualKeyword;
             bool twist = localPulse && gamePulse.IsTwist;
             float materialScale = source.GetFloat(ScaleId);
             var motion = Motion.Capture(shaderEffect, source);
@@ -914,10 +937,15 @@ namespace SplatXR
             // A global support expansion changes the cost of distant cells
             // and can displace visible detail at the very first beat. Preserve
             // the static live plan when one eye contains every affected center.
-            bool interior = localPulse && !twist && LodActive && motion.Kind == Effect.Static &&
-                (detailViews == null || !AllowDetailViews) &&
-                view.CoversPulse(gamePulse, materialScale, keepInteriorPulse, pulsePlanes);
-            keepInteriorPulse = interior;
+            bool canReuse = localPulse && !twist && LodActive && motion.Kind == Effect.Static &&
+                (detailViews == null || !AllowDetailViews);
+            bool insideFirst = canReuse && view.CoversPulse(gamePulse, materialScale, keepInteriorPulse, pulsePlanes);
+            bool insideSecond = dual && canReuse &&
+                view.CoversPulse(secondPulse, materialScale, keepInteriorPulse, pulsePlanes);
+            bool interior = insideFirst && (!dual || insideSecond);
+            // A second target can ask for expansion without revoking
+            // the padded live coverage of the first one (in either slot).
+            keepInteriorPulse = insideFirst || insideSecond;
             var drawMotion = localPulse ? new Motion(Effect.LocalPulse) : motion;
             float drawPadding = localPulse ? view.Padding + drawMotion.PulsePadding(model) : view.Padding;
             // Twist stays on live static selection. At the edge the effect
@@ -1289,14 +1317,21 @@ namespace SplatXR
                 else
                 {
                     localPulse = localPulse && !TemporaryCoverage &&
-                        (interior
-                            ? (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
-                              publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)
-                            : publishedView.Motion.Kind == Effect.LocalPulse &&
-                              (publishedView.CanFinishTransition(view) ||
-                               publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)));
+                        SupportsHit(gamePulse, materialScale, insideFirst, view);
+                    dual = dual && !TemporaryCoverage &&
+                        SupportsHit(secondPulse, materialScale, insideSecond, view);
+                    // The newly requested order may not have arrived yet.
+                    // Keep a covered hit even when its partner has to wait.
+                    if (!localPulse && dual)
+                    {
+                        gamePulse = secondPulse;
+                        gain = gamePulse.Gain;
+                        localPulse = true;
+                        dual = false;
+                    }
                 }
                 submittedSphere = localPulse ? gamePulse.Sphere : default;
+                submittedSecond = dual ? secondPulse.Sphere : default;
                 submittedTwist = localPulse && twist;
                 bool deform = localPulse && gain != 0f;
                 // Color alone must use the original projection arithmetic. Even
@@ -1308,8 +1343,15 @@ namespace SplatXR
                         properties.SetVector(LocalPulseId, gamePulse.Sphere);
                         properties.SetFloat(LocalGainId, gain);
                         if (twist) properties.SetVector(TwistAxisId, axis);
+                        if (dual)
+                        {
+                            properties.SetVector(SecondPulseId, secondPulse.Sphere);
+                            properties.SetFloat(SecondGainId, secondPulse.Gain);
+                        }
                     }
-                    if (deform && !twist) material.EnableKeyword(GamePulseKeyword);
+                    if (dual) material.EnableKeyword(GameDualKeyword);
+                    else material.DisableKeyword(GameDualKeyword);
+                    if (deform && !twist && !dual) material.EnableKeyword(GamePulseKeyword);
                     else material.DisableKeyword(GamePulseKeyword);
                     if (deform && twist) material.EnableKeyword(GameTwistKeyword);
                     else material.DisableKeyword(GameTwistKeyword);
@@ -1344,7 +1386,7 @@ namespace SplatXR
                     UsingSphereShadow = shadow;
                     UsingLocalPulse = localPulse;
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
-                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist);
+                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f);
                 }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
