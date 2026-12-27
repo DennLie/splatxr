@@ -125,7 +125,8 @@ namespace SplatXR
                 var active = ActiveRenderer;
                 // Early game code sees the preceding frame. Late readers can
                 // already see the current submission, including a portal pair.
-                return active != null && active.UsingLocalPulse &&
+                var pulse = SignalSource ? SignalSource.CurrentPulse : QuestPulse;
+                return active != null && active.SubmittedPulse(pulse) &&
                     unchecked((uint)(Time.frameCount - active.LastSubmission.Frame)) <= 1u;
             }
         }

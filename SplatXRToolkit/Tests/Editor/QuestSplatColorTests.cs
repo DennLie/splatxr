@@ -81,6 +81,129 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void PulseSupportRequiresTheWholeSphereInOneEye()
+        {
+            var planes = new Plane[6];
+            var clip = Matrix4x4.Ortho(-1, 1, -1, 1, .1f, 4) *
+                Matrix4x4.Scale(new Vector3(1, 1, -1));
+            bool Fits(Vector3 center, float radius, bool keep = false) =>
+                new QuestLocalPulse(center, radius, 1).Inside(clip, Matrix4x4.identity, 1, keep, planes);
+            Assert.IsTrue(Fits(new Vector3(0, 0, 2), .9f));
+            foreach (var axis in new[] { Vector3.left, Vector3.right, Vector3.up, Vector3.down })
+            {
+                var point = 2 * Vector3.forward + .8f * axis;
+                Assert.IsFalse(Fits(point, .2f), "Reject a tangent sphere at entry");
+                Assert.IsTrue(Fits(point, .2f, true));
+                Assert.IsFalse(Fits(point, .31f, true));
+            }
+            Assert.IsFalse(Fits(new Vector3(0, 0, .28f), .19f, true));
+            Assert.IsFalse(Fits(new Vector3(0, 0, 3.8f), .21f, true));
+            Assert.IsFalse(default(QuestLocalPulse).Inside(clip, Matrix4x4.identity, 1, true, planes));
+        }
+
+        [Test]
+        public void PulseSupportUsesCurrentScaleAgainstTheActualPublishedTransform()
+        {
+            var planes = new Plane[6];
+            var clip = Matrix4x4.Ortho(-1, 1, -1, 1, .1f, 4) *
+                Matrix4x4.Scale(new Vector3(1, 1, -1));
+            var pulse = new QuestLocalPulse(new Vector3(.5f, 0, 2), .28f, 1);
+            foreach (float factor in new[] { -.5f, .5f, -2f, 2f })
+            {
+                Matrix4x4 published = Matrix4x4.Scale(Vector3.one * factor);
+                Assert.IsTrue(pulse.Inside(clip, published, factor, false, planes));
+                Assert.IsFalse(pulse.Inside(clip, published, factor * .25f, false, planes));
+                Assert.IsFalse(pulse.Inside(clip, published, -factor, false, planes));
+            }
+            foreach (float bad in new[] { float.NaN, float.PositiveInfinity, 0f, .0000001f })
+                Assert.IsFalse(pulse.Inside(clip, Matrix4x4.identity, bad, false, planes));
+            var shear = Matrix4x4.identity;
+            shear.m01 = 2;
+            Assert.IsFalse(pulse.Inside(clip, shear, 1, false, planes));
+            shear.m03 = -.5f;
+            Assert.IsTrue(pulse.Inside(clip, shear, 1, false, planes));
+        }
+
+        [Test]
+        public void PulseSupportForPerspectiveViewsContainsEverySampledPoint()
+        {
+            var random = new System.Random(943);
+            float F(float a, float b) => Mathf.Lerp(a, b, (float)random.NextDouble());
+            var planes = new Plane[6];
+            Matrix4x4 frame = Matrix4x4.Perspective(77, 1.2f, .1f, 10);
+            frame.m02 = -.12f;
+            var clip = frame * Matrix4x4.Scale(new Vector3(1, 1, -1));
+            int accepted = 0;
+            for (int i = 0; i < 384; ++i)
+            {
+                var model = Matrix4x4.TRS(new Vector3(F(-3, 3), F(-2, 2), F(-1, 9)),
+                    Quaternion.Euler(F(-50, 50), F(-80, 80), F(-45, 45)),
+                    new Vector3(F(-2, 2), F(.1f, 1), F(.5f, 1.5f)));
+                model.m01 += F(-1, 1);
+                var center = new Vector3(F(-1, 1), F(-1, 1), F(-1, 1));
+                var radius = F(.01f, 1.5f);
+                var scale = F(.25f, 1.5f);
+                var pulse = new QuestLocalPulse(center, radius, -1);
+                bool keep = (i & 1) != 0;
+                if (!pulse.Inside(clip, model, scale, keep, planes)) continue;
+                ++accepted;
+                // Validate directly in homogeneous clip space without using
+                // the test's plane normals or their lengths.
+                for (int k = 0; k < 64; ++k)
+                {
+                    Vector3 unit = new Vector3(F(-1, 1), F(-1, 1), F(-1, 1)).normalized;
+                    Vector3 record = (center + unit * radius) / scale;
+                    Vector4 point = clip * (model * new Vector4(record.x, record.y, record.z, 1));
+                    float side = point.w * (keep ? 1.1f : 1f);
+                    Assert.Less(Mathf.Abs(point.x), side);
+                    Assert.Less(Mathf.Abs(point.y), side);
+                    Assert.Less(Mathf.Abs(point.z), point.w);
+                }
+            }
+            Assert.Greater(accepted, 50);
+            Assert.Less(accepted, 350);
+        }
+
+        [TestCase(72)]
+        [TestCase(90)]
+        [TestCase(120)]
+        public void DelayedSpectraMatchAClockedSequenceAfterSkippedUpdates(int hz)
+        {
+            const float halfLife = .07f;
+            const int count = 128;
+            float Value(int i) => (1 + (i * 61) % 100) / 100f;
+            var timed = default(SplatAudioResponse.Envelope);
+            var fresh = default(SplatAudioResponse.Envelope);
+            int next = 0;
+            float maximumError = 0, maximumFreshError = 0;
+            for (int frame = 0; frame <= 2 * hz; ++frame)
+            {
+                if (frame % 11 >= 2 && frame % 11 <= 4) continue;
+                double now = (double)frame / hz;
+                timed.Step(now, halfLife, .085f);
+                fresh.Step(now, halfLife, .085f);
+                while (next < count && next * hz <= frame * 100)
+                {
+                    Vector3 levels = Vector3.right * Value(next);
+                    timed.Step(now, halfLife, .085f, levels, bandAge: now - next / 100.0);
+                    fresh.Step(now, halfLife, .085f, levels);
+                    ++next;
+                }
+                // Independent direct reference, no envelope carried between frames.
+                double target = 0;
+                for (int i = 0; i < next; ++i)
+                    target = System.Math.Max(target, Value(i) * System.Math.Pow(.5, (now - i / 100.0) / halfLife));
+                float expected = target < .001 ? 0f : (float)target;
+                maximumError = Mathf.Max(maximumError, Mathf.Abs(timed.Bands.x - expected));
+                maximumFreshError = Mathf.Max(maximumFreshError, Mathf.Abs(fresh.Bands.x - expected));
+            }
+            Assert.AreEqual(count, next);
+            Assert.Greater(maximumFreshError, .1f, "Fixture must include stale peaks");
+            TestContext.WriteLine($"hz={hz} delayed={maximumError:G9} asFresh={maximumFreshError:G9}");
+            Assert.Less(maximumError, .00001f);
+        }
+
+        [Test]
         public void AudioSignalsRespectGameClockAndNeverDependOnDisplayRate()
         {
             foreach (int hz in new[] { 72, 90, 120 })

@@ -32,15 +32,14 @@ namespace SplatXR
 
         private BaseRendererSplatXR scan;
         private Envelope envelope;
-        private Transform previousFocus;
         private Vector3 linearColor;
         private float mix;
         private bool paused;
 
         // Unity compares a destroyed transform equal to null. A destroyed
         // target must not move its last hit to the renderer's origin.
-        private bool LostTarget => !ReferenceEquals(previousFocus, null) &&
-            ReferenceEquals(previousFocus, focus) && !focus;
+        // Unassigned inspector slots can use a zero-ID editor placeholder.
+        private bool LostTarget => !ReferenceEquals(focus, null) && !focus && focus.GetInstanceID() != 0;
 
         internal struct Envelope
         {
@@ -55,19 +54,39 @@ namespace SplatXR
                 return Mathf.Exp(-.69314718f * (float)age / Mathf.Clamp(halfLife, .01f, 1f));
             }
 
+            private static float Audible(float level) => level >= .001f ? level : 0f;
+            private static Vector3 Clamp(Vector3 levels) =>
+                new Vector3(Unit(levels.x), Unit(levels.y), Unit(levels.z));
+            private static Vector3 Audible(Vector3 levels) =>
+                new Vector3(Audible(levels.x), Audible(levels.y), Audible(levels.z));
+
+            internal void Replace(double now, Vector3 levels, float beat)
+            {
+                last = now;
+                Bands = Clamp(levels);
+                Beat = Unit(beat);
+            }
+
             internal void Step(double now, float bandDecay, float beatDecay, Vector3 levels = default,
-                float hit = 0, double age = 0)
+                float hit = 0, double age = 0, double bandAge = 0)
             {
                 if (!double.IsFinite(now) || now < last) this = default;
                 if (!double.IsFinite(now)) return;
                 double dt = now - last;
                 last = now;
-                var previous = Bands * Tail(dt, bandDecay);
-                Bands = Vector3.Max(previous, new Vector3(Unit(levels.x), Unit(levels.y), Unit(levels.z)));
-                if (Bands.sqrMagnitude < 1e-6f) Bands = default;
+                // Multiple packets in one update must commute. Gate each
+                // band separately and preserve any explicit frame at dt=0.
+                if (dt > 0)
+                {
+                    Bands = Audible(Bands * Tail(dt, bandDecay));
+                    Beat = Audible(Beat * Tail(dt, beatDecay));
+                }
+                var incoming = Clamp(levels);
+                if (bandAge != 0)
+                    incoming *= double.IsFinite(bandAge) && bandAge > 0 ? Tail(bandAge, bandDecay) : 0f;
+                Bands = Vector3.Max(Bands, Audible(incoming));
                 float current = double.IsFinite(age) && age >= 0 ? Unit(hit) * Tail(age, beatDecay) : 0f;
-                Beat = Mathf.Max(Beat * Tail(dt, beatDecay), current);
-                if (Beat < .001f) Beat = 0f;
+                Beat = Mathf.Max(Beat, Audible(current));
             }
         }
 
@@ -77,7 +96,6 @@ namespace SplatXR
         {
             scan = GetComponent<BaseRendererSplatXR>();
             scan.SignalSource = this;
-            paused = false;
             ResetSignals();
         }
 
@@ -86,12 +104,34 @@ namespace SplatXR
         /// <summary>Normalized low, mid and high energy. Call before the renderer's Update.</summary>
         public void SetBands(float bass, float mid, float high) => Drive(new Vector3(bass, mid, high), 0, 0);
 
+        /// <summary>
+        /// Add a delayed spectrum sample. Pass its age in real seconds, e.g.
+        /// current time minus sample time on the same clock. Deliver each sample
+        /// once. At the same update, peaks combine independently in each band.
+        /// A sample from the future is rejected, so the caller can retry later.
+        /// </summary>
+        public bool SetBandsAt(float bass, float mid, float high, double ageSeconds)
+        {
+            if (!double.IsFinite(ageSeconds) || ageSeconds < 0) return false;
+            return Drive(new Vector3(bass, mid, high), 0, 0, bandAge: ageSeconds);
+        }
+
+        /// <summary>
+        /// Replace all four levels in a single update. Use for a game-controlled
+        /// envelope, including scrubbing or a variable playback rate. Supply
+        /// one normalized frame before each draw. With no further input the
+        /// ordinary unscaled release resumes from this frame.
+        /// </summary>
+        public bool SetFrame(float bass, float mid, float high, float beat) =>
+            Drive(new Vector3(bass, mid, high), beat, 0, replace: true);
+
         /// <summary>One main-thread event, or a UnityEvent with a normalized strength.</summary>
         public void Hit(float strength) => Drive(default, strength, 0);
 
         /// <summary>
         /// Use the game's clock for scheduled beats. Call once at or after the marker.
-        /// Age is current time minus marker time, in seconds on the same clock.
+        /// Pass real elapsed seconds since the marker, matching the unscaled
+        /// release. Use SetFrame if the game controls the entire time envelope.
         /// Future or invalid markers are not consumed.
         /// </summary>
         public bool HitAt(float strength, double ageSeconds)
@@ -101,7 +141,7 @@ namespace SplatXR
             return Drive(default, strength, ageSeconds);
         }
 
-        private bool Drive(Vector3 levels, float hit, double age)
+        private bool Drive(Vector3 levels, float hit, double age, double bandAge = 0, bool replace = false)
         {
             if (!isActiveAndEnabled || !scan || paused) return false;
             if (LostTarget)
@@ -109,7 +149,8 @@ namespace SplatXR
                 Clear();
                 return false;
             }
-            envelope.Step(Time.unscaledTimeAsDouble, bandHalfLife, beatHalfLife, levels, hit, age);
+            if (replace) envelope.Replace(Time.unscaledTimeAsDouble, levels, hit);
+            else envelope.Step(Time.unscaledTimeAsDouble, bandHalfLife, beatHalfLife, levels, hit, age, bandAge);
             Apply();
             return true;
         }
@@ -128,6 +169,18 @@ namespace SplatXR
             BindToPose();
         }
 
+        private Vector3 Point => focus ? focus.position : transform.position;
+
+        // A game can move the target or disarm motion before Update.
+        // Querying readiness must neither publish values nor advance time.
+        internal QuestLocalPulse CurrentPulse => paused || LostTarget ? default : PulseAt(Point);
+
+        private QuestLocalPulse PulseAt(Vector3 point) =>
+            motion != 0 && pulseRadius > 0
+                ? new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius,
+                    motion * Mathf.Max(Beat, Bands.x))
+                : default;
+
         // Rebinding never advances the envelopes or consumes a marker.
         internal void BindToPose()
         {
@@ -136,15 +189,11 @@ namespace SplatXR
                 Clear();
                 return;
             }
-            previousFocus = focus ? focus : null;
-            Vector3 point = focus ? focus.position : transform.position;
+            Vector3 point = Point;
             scan.QuestColor = colorRadius == 0f
                 ? QuestSplatColor.Global(linearColor, mix)
                 : QuestSplatColor.Spot(point, colorRadius, linearColor, mix);
-            scan.QuestPulse = motion != 0 && pulseRadius > 0
-                ? new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius,
-                    motion * Mathf.Max(Beat, Bands.x))
-                : default;
+            scan.QuestPulse = PulseAt(point);
         }
 
         /// <summary>Clear a previous track, seek or pause. Keep the movement envelope ready.</summary>

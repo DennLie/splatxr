@@ -165,8 +165,9 @@ nor records sound.
 2. Set `pulseRadius` in renderer-local units to arm the movement envelope.
    Arm before showing the scene if possible. Keep the radius and
    `motion` enabled between hits. Use a negative `motion` for contraction.
-   Set either to zero for color alone. Changing the movement envelope
-   can change which parts of the scene receive the most detail.
+   Set either to zero for color alone. In live LoD mode an interior
+   pulse can use the existing selection, preserving the detail at rest.
+   Near the boundary, a wider selection can redistribute detail.
 3. On the main thread, send normalized band levels once per frame and
    call `Hit` once per accent. Run the sender before the renderer's
    `Update`. The bridge runs at execution order -50. It takes the peak
@@ -195,15 +196,31 @@ public sealed class ScanGameInput : MonoBehaviour
     public bool TryScheduledHit(float strength, double now, double marker)
         => response.HitAt(strength, now - marker);
 
+    public bool TryDelayedLevels(float low, float mid, float high, double ageSeconds)
+        => response.SetBandsAt(low, mid, high, ageSeconds);
+
+    public bool GameFrame(float low, float mid, float high, float beat)
+        => response.SetFrame(low, mid, high, beat);
+
     public void ResetTrack() => response.ResetSignals();
 }
 ```
 
-For a scheduled hit use the same clock for both arguments. Keep future
-markers in the game and submit each event once when due. A late event
-starts partway through its release. The bridge uses unscaled Unity time
-between inputs. Queue data from audio callbacks in your game and consume
-it on the main thread.
+For scheduled hits and delayed spectra, use real elapsed seconds on
+one clock. Keep future markers in the game and submit each event once
+when due. A late event starts partway through its release. Queue data
+from audio callbacks and consume it on the main thread. After a stall,
+call `SetBandsAt` for each packet with its own age. For example, with a
+70 ms half-life a low band of 1 received 100 ms late contributes about
+0.37 even if a fresh high band arrives on the same frame. The automatic
+release drops each band and beat independently below 0.001. `SetFrame`
+keeps explicit values below that threshold for the supplied update.
+
+If the game controls playback speed or already computes the full
+envelope, call `SetFrame` once per update instead. It replaces the three
+bands and beat together, including lower levels and silence. Without a
+new frame, release resumes in unscaled Unity time. Pause or seek with
+`ResetSignals` and discard queued samples from the previous segment.
 
 ### Direct control
 
@@ -229,9 +246,12 @@ scan.QuestPulse = new QuestLocalPulse(
   to [-1, 1]. A radius in [0.01, 100] with zero strength keeps conservative
   culling active. To synchronize the first visible motion, check
   `scan.QuestPulseReady` before starting a track. It reports a recent
-  submission with an armed selection, including portal draws. Arming
-  temporarily bypasses prepared views. Color can still respond during
-  warm-up or while a separate animation shader controls movement.
+  submission for the same target and radius, including portal draws.
+  An interior pulse reuses live LoD only when the affected centers fit
+  in one eye of both the requested and the published view. After a jump,
+  wait for a fresh draw before relying on readiness. A cropped scan or
+  an active prepared-view mode still needs a wider live order. Color can
+  respond while that order is pending or another shader controls motion.
 - This is a visual effect. Physics, picking and depth order use the
   resting geometry. Large overlapping splats can still change their
   appearance during head movement. No per-hit sorting, additional

@@ -156,6 +156,13 @@ namespace SplatXR
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
         internal bool UsingLocalPulse { get; private set; }
+        private bool keepInteriorPulse;
+        private Vector4 submittedSphere;
+        // Never share these with the selection worker.
+        private readonly Plane[] pulsePlanes = new Plane[6];
+
+        internal bool SubmittedPulse(QuestLocalPulse pulse) => UsingLocalPulse && pulse.Armed &&
+            pulse.Sphere.Equals(submittedSphere);
         private bool hasShadow;
 
         // Direction points from the light toward receivers. Unity scales a
@@ -684,6 +691,11 @@ namespace SplatXR
             public QuestDetailView Detail;
             public PulseHistory History;
 
+            public bool CoversPulse(QuestLocalPulse pulse, float scale, bool keep, Plane[] scratch) =>
+                !Crop && Detail == null &&
+                (pulse.Inside(Left, Matrix, scale, keep, scratch) ||
+                 (Stereo && pulse.Inside(Right, Matrix, scale, keep, scratch)));
+
             // Matches accepts small movement for normal order reuse. A pulse
             // round trip requires exactly the same camera and allocation inputs.
             public bool SameStaticView(in View other) =>
@@ -803,13 +815,12 @@ namespace SplatXR
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
-            // Center, radius and signed strength can all change on a beat.
-            // One bounded envelope covers them without a per-beat selection.
             bool localPulse = baseShader && Packed && gamePulse.Armed;
-            var motion = localPulse ? new Motion(Effect.LocalPulse) : Motion.Capture(shaderEffect, source);
+            float materialScale = source.GetFloat(ScaleId);
+            var motion = Motion.Capture(shaderEffect, source);
             var view = new View
             {
-                Matrix = model * Matrix4x4.Scale(Vector3.one * source.GetFloat(ScaleId)),
+                Matrix = model * Matrix4x4.Scale(Vector3.one * materialScale),
                 Eye = camera.transform.position, Stereo = pair || camera.stereoEnabled, Portal = pair,
                 Motion = motion,
                 Padding = Mathf.Max(0, padding) + motion.PulsePadding(model) +
@@ -873,6 +884,20 @@ namespace SplatXR
                     lp = camera.projectionMatrix;
                     view.Lod.Left = new QuestLodEye(view.Left, lp, hint);
                 }
+            }
+            // A global support expansion changes the cost of distant cells
+            // and can displace visible detail at the very first beat. Preserve
+            // the static live plan when one eye contains every affected center.
+            bool interior = localPulse && LodActive && motion.Kind == Effect.Static &&
+                (detailViews == null || !AllowDetailViews) &&
+                view.CoversPulse(gamePulse, materialScale, keepInteriorPulse, pulsePlanes);
+            keepInteriorPulse = interior;
+            var drawMotion = localPulse ? new Motion(Effect.LocalPulse) : motion;
+            float drawPadding = localPulse ? view.Padding + drawMotion.PulsePadding(model) : view.Padding;
+            if (localPulse && !interior)
+            {
+                view.Motion = motion = drawMotion;
+                view.Padding = drawPadding;
             }
             int applicationCap = splatBudget;
             if (LodActive)
@@ -998,6 +1023,7 @@ namespace SplatXR
             bool completed = pending != null && pending.IsCompleted;
             bool readySuccessor = completed && view.Detail != null && lastView.Detail == view.Detail;
             bool bridged = false;
+            bool cancelledExpansion = false;
             if (displayedDetail != null && !displayedValid && !changingLevel && !readySuccessor)
             {
                 // A fast turn can leave no overlap in which to queue a sort.
@@ -1048,11 +1074,14 @@ namespace SplatXR
                     hasView = false;
                 }
                 else if (lastView.Motion.Kind == Effect.LocalPulse && motion.Kind == Effect.Static &&
-                    HasOrder && !requireLive && !TemporaryCoverage && publishedView.SameStaticView(view))
+                    HasOrder && !requireLive && !TemporaryCoverage && publishedView.Detail == null &&
+                    (publishedView.SameStaticView(view) || (view.Detail == null && publishedView.CanCover(view, 0))))
                 {
-                    // The game cancelled arming before that list reached the GPU.
-                    // Keep the matching static draw. The worker has overwritten
-                    // its CPU order, so it cannot serve as a live fallback.
+                    // The game cancelled arming, or moved its target back inside,
+                    // before that order reached the GPU. Keep a usable static draw
+                    // even if the viewer moved slightly. The worker has overwritten
+                    // its CPU order and can no longer serve as a live fallback.
+                    cancelledExpansion = true;
                     liveCount = 0;
                     liveView = default;
                     // Motion mismatch below still schedules the static restore.
@@ -1095,6 +1124,10 @@ namespace SplatXR
                 startedAt = now;
                 view.InverseCropRotation = crop ? Quaternion.Inverse(Quaternion.Euler(rotation)) : Quaternion.identity;
                 view.History = PlanPulse(view);
+                // An exact replay needs the inputs to the last static sort.
+                // A moving camera needs its output instead. Consider kept
+                // these levels in Previous even for cells outside the mask.
+                view.Lod.DiscardLastLevels = cancelledExpansion && view.History != PulseHistory.Restore;
                 lastView = view;
                 hasView = true;
                 pending = Task.Run(Select);
@@ -1203,14 +1236,22 @@ namespace SplatXR
                     if (Packed && filterThinSplats) material.EnableKeyword("SPLATXR_FILTER_THIN");
                     else material.DisableKeyword("SPLATXR_FILTER_THIN");
                 }
-                // The old static order may still be visible on startup or
-                // after a teleport. Never deform it outside its bounds.
-                localPulse &= !TemporaryCoverage && publishedView.Motion.Kind == Effect.LocalPulse;
+                // The visible order can lag behind a turn, object transform
+                // or target change. Check the actual selection again at draw.
+                localPulse = localPulse && !TemporaryCoverage &&
+                    (interior
+                        ? (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
+                          publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)
+                        : publishedView.Motion.Kind == Effect.LocalPulse &&
+                          (publishedView.CanFinishTransition(view) ||
+                           publishedView.CoversPulse(gamePulse, materialScale, true, pulsePlanes)));
+                submittedSphere = localPulse ? gamePulse.Sphere : default;
+                bool deform = localPulse && gamePulse.Gain != 0f;
                 // Color alone must use the original projection arithmetic. Even
                 // a zero-strength displacement can change edge coverage by a bit.
                 if (baseShader)
                 {
-                    if (localPulse)
+                    if (deform)
                     {
                         properties.SetVector(LocalPulseId, gamePulse.Sphere);
                         properties.SetFloat(LocalGainId, gamePulse.Gain);
@@ -1218,10 +1259,10 @@ namespace SplatXR
                     }
                     else material.DisableKeyword(GamePulseKeyword);
                 }
-                bool colorOnly = Packed && gameColor.Active && !localPulse;
+                bool colorOnly = Packed && gameColor.Active && !deform;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);
                 else material.DisableKeyword(GameColorKeyword);
-                if (colorOnly || localPulse)
+                if (colorOnly || deform)
                 {
                     properties.SetVector(GameTintId, gameColor.Tint);
                     properties.SetVector(GameSphereId, gameColor.Sphere);
@@ -1231,7 +1272,10 @@ namespace SplatXR
                 {
                     camera = pair ? portalLeft : camera,
                     layer = transform.gameObject.layer,
-                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, view.Padding, motion),
+                    // Keep the displacement envelope in the draw bounds even
+                    // when reusing the original live order for a contained pulse.
+                    worldBounds = WorldBounds(selection.LocalBounds, view.Matrix, drawPadding,
+                        localPulse ? drawMotion : motion),
                     matProps = properties,
                     shadowCastingMode = ShadowCastingMode.Off,
                     receiveShadows = false,
