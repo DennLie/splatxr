@@ -12,10 +12,12 @@ namespace SplatXR.GameInput
             public readonly float Low, Mid, High;
             public readonly double BassTime, DetailTime;
             internal readonly int Generation;
-            public Packet(float low, float mid, float high, double lowTime, double highTime, int generation)
+            internal readonly double Origin;
+            public Packet(float low, float mid, float high, double lowTime, double highTime, int generation, double origin)
             {
                 Low = low; Mid = mid; High = high;
                 Generation = generation;
+                Origin = origin;
                 BassTime = lowTime;
                 DetailTime = highTime;
             }
@@ -59,7 +61,8 @@ namespace SplatXR.GameInput
         readonly int sampleRate;
         int channels, step, left, head, tail, dropped, rejected;
         Power sum;
-        double previous;
+        double previous, buffered, origin, newestOrigin;
+        long frames;
         int generation;
 
         // Only the writer advances the stream identity. Pending messages from a
@@ -92,6 +95,7 @@ namespace SplatXR.GameInput
             sum = default;
             step = 0;
             channels = count;
+            buffered = 0;
             left = NextLength();
         }
 
@@ -106,14 +110,30 @@ namespace SplatXR.GameInput
                 Volatile.Write(ref rejected, unchecked(rejected+1));
                 return;
             }
-            // Time is measured at callback availability. Unity may batch adjacent
-            // callbacks. A long silence beyond the duration of this block, or a
-            // backwards host clock, starts a new stream. The game signals seeks.
             double duration = input.Length/(double)(count*sampleRate);
-            if (channels != 0 && (channels != count || endSeconds < previous ||
-                endSeconds - previous > duration + .100)) Invalidate();
+            if (channels != 0 && (channels != count || endSeconds < previous)) Invalidate();
+            if (channels != 0)
+            {
+                double gap = endSeconds - previous - duration;
+                // The mixer can submit several blocks ahead of time. Allow
+                // the following wait to use that lead plus one analysis step.
+                // A long unexplained gap invalidates queued messages as well.
+                if (gap > .100 && gap > buffered + .005) Invalidate();
+                else if (gap >= .020 - .5/sampleRate && Silent(input))
+                {
+                    // A silent block after a missing window must not reissue
+                    // the energy of the previous filter tail with a fresh date.
+                    if (gap > .100) Invalidate();
+                    else Begin(count);
+                }
+                else buffered = Math.Max(0, Math.Min(.250, buffered - gap));
+            }
             if (channels == 0) Begin(count);
             previous = endSeconds;
+            frames += input.Length/count;
+            origin = endSeconds - frames/(double)sampleRate;
+            // Keep the sample clock advancing even when the queue is full.
+            Volatile.Write(ref newestOrigin, origin);
             int i = 0;
             while (i < input.Length)
             {
@@ -135,6 +155,13 @@ namespace SplatXR.GameInput
                 left = NextLength();
                 sum = default;
             }
+        }
+
+        static bool Silent(float[] input)
+        {
+            foreach (float x in input)
+                if (x != 0f && float.IsFinite(x)) return false;
+            return true;
         }
 
         void Close(double end)
@@ -159,21 +186,29 @@ namespace SplatXR.GameInput
                 (float)Math.Sqrt(low/(longCount*channels)),
                 (float)Math.Sqrt((sum.Mid+last.Mid)/frames10),
                 (float)Math.Sqrt((sum.High+last.High)/frames10),
-                end - longCount/(2.0*sampleRate), end - shortCount/(2.0*sampleRate), generation);
+                end - longCount/(2.0*sampleRate), end - shortCount/(2.0*sampleRate), generation, origin);
             Volatile.Write(ref head, next);
         }
 
         // Main thread only. Consume every ready entry, not only the latest silence.
-        internal bool TryTake(out Packet item)
+        internal bool TryTake(out Packet item) => TryTake(out item, out _);
+
+        internal bool TryTake(out Packet item, out double lag)
         {
+            lag = 0;
             int stop = Volatile.Read(ref head);
             while (tail != stop)
             {
                 item = messages[tail];
+                // At a fixed sample rate the elapsed sample count gives a
+                // lower bound on packet age. Catch-up callbacks can make
+                // the observed host-clock difference much smaller.
+                lag = Math.Max(0, item.Origin - Volatile.Read(ref newestOrigin));
                 Volatile.Write(ref tail, (tail + 1) % messages.Length);
                 if (item.Generation == Volatile.Read(ref generation)) return true;
             }
             item = default;
+            lag = 0;
             return false;
         }
     }

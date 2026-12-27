@@ -97,12 +97,25 @@ The default RMS levels for full response are 0.20, 0.12 and 0.06.
 Lower them to increase sensitivity. Start with a noise floor of 0.001.
 Keep each full-scale value above the floor.
 
-The mixer queues measurements for the main thread. The score for each
-window starts at its midpoint, estimated from the callback's availability
-time. The reader keeps the largest decayed level in each band and rejects
-new packets older than 250 ms. Unity can batch callbacks. Device buffering
-and the display add delay. Use the game's timed events for precise hits.
-The adapter measures energy, with no beat detection or automatic lip sync.
+The mixer queues measurements for the main thread. A measurement starts
+at its window midpoint relative to callback availability. To age unread
+measurements we also count the samples delivered since that window. This
+prevents an old bass peak from appearing current when several callbacks
+arrive together. The counter keeps advancing even on queue overflow.
+The reader keeps the largest decayed value in each band and rejects new
+packets older than 250 ms. This estimates input age. Audio buffering,
+display delay and events already sent to a scan are outside this estimate.
+Use the game's timed events for precise hits. The adapter measures
+energy, with no beat detection or automatic lip sync.
+
+A fully silent block after a gap of at least one 20 ms window clears the
+filter history. A gap exceeding 100 ms beyond the block's duration also
+discards queued measurements unless prior samples account for the wait
+and audio continues. The timing check allows up to 250 ms of buffered
+samples and one 5 ms step of jitter. Short unannounced pauses followed
+by nonzero audio can look like delayed callbacks. Use `PreparePlayback`
+or `ResetTrack` before restarting. Neither timing check changes audio
+or the game's hit clock.
 
 This sample assumes one audio producer and one main-thread reader. It
 supports 1 to 8 channels and 8 to 192 kHz output. The queue holds 64
@@ -118,3 +131,20 @@ See the [toolkit setup](../../SplatXRToolkit/README.md) and Unity's
 [OnAudioFilterRead documentation](https://docs.unity.com/en-us/engine/6000.6/script-reference/unityengine/monobehaviour/onaudiofilterread)
 for the audio thread rules. The optional [single pulse example](../QuestAudioPulse/README.md)
 is independent. Do not have both scripts drive the same scan's pulse.
+
+## Reproducing the meter checks
+
+With the .NET 10 SDK or a compatible later SDK, run the following from
+this directory. Only the optional checks use this SDK. The Unity adapter
+does not need it.
+
+```sh
+dotnet run --project Checks/MeterChecks.csproj -c Release
+```
+
+The [checks](Checks/MeterChecks.cs) use generated numeric buffers, with
+no audio device. They cover regular and delayed blocks, active input
+after prebuffering, silent gaps, overflow, channel layout changes,
+concurrent queue access and allocations after warmup. Timing output
+describes the computer running the checks. Copy only the adapter scripts
+into Unity. The test project stays outside the game.

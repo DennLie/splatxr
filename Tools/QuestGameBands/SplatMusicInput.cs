@@ -178,14 +178,14 @@ namespace SplatXR.GameInput
                     levels *= Mathf.Exp(decay * (float)(now-last));
                 else levels = default;
                 last = now;
-                // Batched audio can give adjacent windows overlapping timestamps.
-                // Independently age each packet, then publish only one peak per band.
-                for (int i=0; i<64 && input.TryTake(out var sample); ++i)
+                // Honor both elapsed wall time and the samples processed since
+                // each packet, even when callbacks arrive in quick succession.
+                for (int i=0; i<64 && input.TryTake(out var sample, out double lag); ++i)
                 {
                     if (!valid) continue;
-                    levels.x = Mathf.Max(levels.x, Level(sample.Low, reference.x, gate, now-sample.BassTime, decay));
-                    levels.y = Mathf.Max(levels.y, Level(sample.Mid, reference.y, gate, now-sample.DetailTime, decay));
-                    levels.z = Mathf.Max(levels.z, Level(sample.High, reference.z, gate, now-sample.DetailTime, decay));
+                    levels.x = Mathf.Max(levels.x, Level(sample.Low, reference.x, gate, now-sample.BassTime+lag, decay));
+                    levels.y = Mathf.Max(levels.y, Level(sample.Mid, reference.y, gate, now-sample.DetailTime+lag, decay));
+                    levels.z = Mathf.Max(levels.z, Level(sample.High, reference.z, gate, now-sample.DetailTime+lag, decay));
                 }
                 levels = new Vector3(Audible(levels.x), Audible(levels.y), Audible(levels.z));
                 if (!valid)
