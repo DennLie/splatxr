@@ -80,7 +80,28 @@ namespace SplatXR.Tests
         private sealed class ShortReads : MemoryStream
         {
             public ShortReads(byte[] bytes) : base(bytes) { }
-            public override int Read(byte[] data, int offset, int count) => base.Read(data, offset, Math.Min(count, 97));
+            public long BytesRead { get; private set; }
+            public override int Read(byte[] data, int offset, int count)
+            {
+                int n = base.Read(data, offset, Math.Min(count, 97));
+                BytesRead += n;
+                return n;
+            }
+        }
+
+        [Test]
+        public void ExpectedPayloadRequiresTheRightSceneInOnePass()
+        {
+            var bytes = Export(Raw(257));
+            using var sha = SHA256.Create();
+            string id = BitConverter.ToString(sha.ComputeHash(bytes, 0, bytes.Length - 32)).Replace("-", "").ToLowerInvariant();
+            using var input = new ShortReads(bytes);
+            Assert.AreEqual(id, QuestScenePackage.Read(input, expectedId: id).ContentId);
+            Assert.AreEqual(input.Length, input.BytesRead);
+            string whole = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            Assert.Throws<InvalidDataException>(() => QuestScenePackage.Read(new MemoryStream(bytes), expectedId: whole));
+            bytes[bytes.Length - 1] ^= 1;
+            Assert.Throws<InvalidDataException>(() => QuestScenePackage.Read(new MemoryStream(bytes), expectedId: id));
         }
 
         [TestCase(1)]

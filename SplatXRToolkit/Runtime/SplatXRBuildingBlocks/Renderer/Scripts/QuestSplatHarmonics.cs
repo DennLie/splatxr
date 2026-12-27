@@ -39,10 +39,7 @@ namespace SplatXR
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Expected little endian data.");
             QuestScenePackage.RecordCount(count);
             if (palette < 1 || palette > 65536) throw new InvalidDataException("Invalid directional color palette size.");
-            if (id == null || id.Length != 64) throw new InvalidDataException("Missing parent scene ID.");
-            foreach (char c in id)
-                if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f'))
-                    throw new InvalidDataException("Invalid parent scene ID.");
+            if (!QuestScenePackage.ValidId(id)) throw new InvalidDataException("Invalid parent scene ID.");
             return (count + 1) / 2 + 3 * palette;
         }
 
@@ -116,7 +113,7 @@ namespace SplatXR
         }
 
         internal static QuestSplatHarmonics Read(Stream source, string sceneId, int count,
-            CancellationToken token = default)
+            CancellationToken token = default, string expectedId = null)
         {
             if (source == null || !source.CanRead || !source.CanSeek || source.Position != 0)
                 throw new ArgumentException("Expected a readable stream at the start.", nameof(source));
@@ -139,7 +136,7 @@ namespace SplatXR
             CheckBasis(basis);
             var blocks = new Block[length];
             io.Move(MemoryMarshal.AsBytes(blocks.AsSpan()));
-            io.Finish();
+            io.Finish(expectedId);
             CheckData(blocks, count, palette, token);
             return new QuestSplatHarmonics(sceneId, count, basis, blocks);
         }

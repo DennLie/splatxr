@@ -26,6 +26,21 @@ namespace SplatXR.Tests
         });
 
         [Test]
+        public void ExpectedViewsRequireTheirOwnPayloadAndTrailer()
+        {
+            using var output = new MemoryStream();
+            Make().Write(output);
+            byte[] bytes = output.ToArray();
+            string id = BitConverter.ToString(bytes, bytes.Length - 32).Replace("-", "").ToLowerInvariant();
+            output.Position = 0;
+            Assert.AreEqual(Id, QuestDetailViews.Read(output, Id, Source, expectedId: id).ContentId);
+            Assert.AreEqual(output.Length, output.Position);
+            Assert.Throws<InvalidDataException>(() => QuestDetailViews.Read(new MemoryStream(bytes), Id, Source, expectedId: Id));
+            bytes[bytes.Length - 1] ^= 1;
+            Assert.Throws<InvalidDataException>(() => QuestDetailViews.Read(new MemoryStream(bytes), Id, Source, expectedId: id));
+        }
+
+        [Test]
         public void NearbyOrderToleranceUsesWorldDistanceAndLocalEyeSeparation()
         {
             var view = View(new[] { 0 });

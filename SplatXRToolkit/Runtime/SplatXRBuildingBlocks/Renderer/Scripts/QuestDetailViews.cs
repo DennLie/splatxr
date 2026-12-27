@@ -177,11 +177,8 @@ namespace SplatXR
 
         static void ValidateId(string contentId)
         {
-            if (string.IsNullOrEmpty(contentId) || contentId.Length != 64)
+            if (!QuestScenePackage.ValidId(contentId))
                 throw new InvalidDataException("Invalid Quest content ID.");
-            foreach (char c in contentId)
-                if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f'))
-                    throw new InvalidDataException("Invalid Quest content ID.");
         }
 
         public QuestDetailViews(string contentId, int originalCount, QuestDetailView[] items)
@@ -325,7 +322,7 @@ namespace SplatXR
         }
 #endif
 
-        static byte[] VerifiedBytes(Stream source, CancellationToken cancellation)
+        static byte[] VerifiedBytes(Stream source, CancellationToken cancellation, string expectedId = null)
         {
             cancellation.ThrowIfCancellationRequested();
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian required.");
@@ -343,15 +340,17 @@ namespace SplatXR
             }
             int size = bytes.Length - Digest;
             using var sha = SHA256.Create();
-            if (source.Length != bytes.Length || !bytes.AsSpan(size).SequenceEqual(sha.ComputeHash(bytes, 0, size)))
+            byte[] digest = sha.ComputeHash(bytes, 0, size);
+            if (source.Length != bytes.Length || !bytes.AsSpan(size).SequenceEqual(digest))
                 throw new InvalidDataException("Quest detail view integrity check failed.");
+            if (expectedId != null) QuestScenePackage.VerifiedId(digest, expectedId);
             return bytes;
         }
 
         internal static QuestDetailViews Read(Stream source, string contentId, int originalCount,
-            CancellationToken cancellation = default)
+            CancellationToken cancellation = default, string expectedId = null)
         {
-            byte[] bytes = VerifiedBytes(source, cancellation);
+            byte[] bytes = VerifiedBytes(source, cancellation, expectedId);
             int size = bytes.Length - Digest;
             using var buffer = new MemoryStream(bytes, 0, size, false);
             using var reader = new BinaryReader(buffer);

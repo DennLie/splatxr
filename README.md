@@ -127,6 +127,20 @@ adb shell mv -n /sdcard/Android/data/com.example.viewer/files/SplatXR/orchard.pa
 
 5. Choose **Initial File** (a file name only) or leave **Load First On Enable** on for the first file in ordinal name order. Bind controller or UI events to `NextScene()`, `PreviousScene()` or `LoadScene(string fileName)`. In Play Mode the library inspector shows the local folder, files and status. `Refresh()` updates `Files`. Copying files into the app directory needs no app rebuild. Keep your original exports outside the app directory.
 
+**Loading a known build of a scene**
+
+For a catalog bundled with your app, set **Load First On Enable** off and leave **Initial File** empty. Call the following method on the active library from the main thread.
+
+```csharp
+library.LoadVerifiedScene("orchard.sxrq", sceneId, detailId, directionalId);
+```
+
+Record the IDs from the trusted exports during the build. Each file has its own ID, written as 64 lowercase hexadecimal digits. Compute SHA-256 over all bytes except the last 32 and verify that those 32 bytes equal the computed digest. Store the resulting IDs with the app. A hash of the whole file includes the trailer and has a different value. The scene ID embedded in a companion identifies the parent scene.
+
+The reader checks the actual bytes against the trailer and the supplied ID during one pass per file. Supply `sceneId` for the geometry and an optional `detailId` for the .sxrv file. When specified, the views are required even if rendering live. On a mismatch the current scene stays visible and `LastError` describes the failure. An optional `directionalId` selects the .sxrh companion when directional colors or their preload are enabled. A missing or mismatched color file falls back to the scene colors and sets `DirectionalColorWarning`. Omit either companion ID to ignore that file.
+
+Wait for `sceneChanged` to confirm publication, including on a reload of the same name. `CurrentFile` continues to refer to the displayed scene while a replacement is loading. The IDs follow the selected scene through suspension. Use a verified request for every catalog switch. Ordinary `LoadScene`, `NextScene` and `PreviousScene` continue to accept independently prepared files.
+
 **Supported inputs**
 
 | Input | Interpretation |

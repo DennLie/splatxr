@@ -1035,6 +1035,169 @@ namespace SplatXR.Tests
             Assert.IsNull(Reserve());
         }
 
+        // Only fixture files written locally by the test. Shipping apps
+        // supply these IDs from the build, never from the file being opened.
+        private static string FixtureId(string path)
+        {
+            var bytes = File.ReadAllBytes(path);
+            return System.BitConverter.ToString(bytes, bytes.Length - 32).Replace("-", "").ToLowerInvariant();
+        }
+
+        private string SceneId(string name) => FixtureId(Path.Combine(library.FolderPath, name));
+
+        [UnityTest]
+        public IEnumerator VerifiedLoadRejectsAnIntactSubstituteWithoutReplacingTheVisibleScene()
+        {
+            scene.SetActive(true);
+            string id = SceneId(red);
+            library.LoadVerifiedScene(red, id);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.AreEqual(id, library.CurrentContentId);
+            string path = Path.Combine(library.FolderPath, red);
+            string other = Path.Combine(library.FolderPath, green);
+            Assert.AreEqual(new FileInfo(path).Length, new FileInfo(other).Length);
+            File.Copy(other, path, true);
+            library.LoadVerifiedScene(red, id);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.AreEqual(id, library.CurrentContentId);
+            CollectionAssert.AreEqual(new[] { red }, changes);
+            yield return null;
+            Assert.Greater(Sample().r, .9f);
+            library.LoadScene(red);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.LastError);
+            Assert.AreEqual(SceneId(green), library.CurrentContentId);
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedLoadRequiresNamedViewsEvenWhenLiveAndKeepsColorsOptional()
+        {
+            var views = AddViews(red, red);
+            var colors = AddHarmonics(red, red);
+            string id = SceneId(red), viewId = FixtureId(views), colorId = FixtureId(colors);
+            library.preloadDirectionalColors = true;
+            library.preloadDetailViews = true;
+            scene.SetActive(true);
+            library.LoadVerifiedScene(red, id, viewId, colorId);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.LastError);
+            Assert.IsTrue(library.HasDirectionalColors);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            File.Delete(colors);
+            AddHarmonics(red, red, reflect: true);
+            library.LoadVerifiedScene(red, id, viewId, colorId);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.LastError);
+            Assert.IsNotEmpty(library.DirectionalColorWarning);
+            Assert.IsFalse(library.HasDirectionalColors);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            library.preloadDetailViews = false;
+            File.Delete(views);
+            AddViews(red, red, degrees: 8f);
+            library.LoadVerifiedScene(red, id, viewId);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            File.Delete(views);
+            library.LoadVerifiedScene(red, id, viewId);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.AreEqual(2, changes.Count);
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedLoadRestoresCurrentIdsAcrossAnInterruptedSwitch()
+        {
+            string id = SceneId(red), next = SceneId(green);
+            scene.SetActive(true);
+            library.LoadVerifiedScene(red, id);
+            yield return WaitFor(() => library.CurrentFile == red);
+            library.LoadVerifiedScene(green, next);
+            scene.SetActive(false);
+            File.Copy(Path.Combine(library.FolderPath, green), Path.Combine(library.FolderPath, red), true);
+            scene.SetActive(true);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.IsNull(library.CurrentFile);
+            CollectionAssert.AreEqual(new[] { red }, changes);
+            library.LoadVerifiedScene(green, next);
+            library.CancelLoad();
+            library.LoadScene(red);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(next, library.CurrentContentId);
+            Assert.AreEqual(red, library.CurrentFile);
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedLoadResumesTheFirstPendingRequestWithoutAddingUnlistedCompanions()
+        {
+            AddViews(red, red);
+            AddHarmonics(red, red);
+            scene.SetActive(true);
+            library.LoadVerifiedScene(red, SceneId(green));
+            scene.SetActive(false);
+            scene.SetActive(true);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.IsNull(library.CurrentFile);
+            library.LoadVerifiedScene(red, SceneId(red));
+            yield return WaitFor(() => library.CurrentFile == red);
+            scene.SetActive(false);
+            library.preloadDetailViews = library.preloadDirectionalColors = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.AreEqual(0, library.PreparedDetailViewCount);
+            Assert.IsFalse(library.HasDirectionalColors);
+            Assert.AreEqual(2, changes.Count);
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedLoadCancelledDuringSuspensionDoesNotRestartFromTheInitialFile()
+        {
+            scene.SetActive(true);
+            library.initialFile = red;
+            library.loadFirstOnEnable = true;
+            library.LoadVerifiedScene(green, SceneId(green));
+            scene.SetActive(false);
+            library.CancelLoad();
+            scene.SetActive(true);
+            yield return null;
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNull(library.CurrentFile);
+            Assert.AreEqual(0, changes.Count);
+            library.LoadVerifiedScene(red, SceneId(red));
+            yield return WaitFor(() => library.CurrentFile == red);
+            library.LoadVerifiedScene(green, SceneId(green));
+            scene.SetActive(false);
+            library.CancelLoad();
+            scene.SetActive(true);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.AreEqual(SceneId(red), library.CurrentContentId);
+        }
+
+        [Test]
+        public void VerifiedLoadRejectsMissingOrMalformedBuildIdsBeforeStartingAReader()
+        {
+            scene.SetActive(true);
+            string id = SceneId(red);
+            foreach (string bad in new[] { null, "", id.Substring(1), new string('x', 64) })
+            {
+                library.LoadVerifiedScene(red, bad);
+                Assert.IsFalse(library.IsLoading);
+                Assert.IsNotEmpty(library.LastError);
+            }
+            library.LoadVerifiedScene(red, id, "");
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            library.LoadVerifiedScene(red, id, null, new string('x', 64));
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+        }
+
         [UnityTest]
         public IEnumerator CompanionLoadIsOptInAndDamagedOrUnrelatedFilesUseRegularViews()
         {

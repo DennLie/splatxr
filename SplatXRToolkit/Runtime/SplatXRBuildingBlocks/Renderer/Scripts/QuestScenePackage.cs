@@ -251,7 +251,7 @@ namespace SplatXR
 
         // This method may run on a worker. It never uses a material, camera or GPU handle.
         internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
-            int recordLimit = MaxRecords)
+            int recordLimit = MaxRecords, string expectedId = null)
         {
             if (!input.CanRead || !input.CanSeek || input.Position != 0)
                 throw new ArgumentException("Expected a seekable input stream at byte zero.", nameof(input));
@@ -290,7 +290,7 @@ namespace SplatXR
             io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
             var weights = new Vector4[cells.Length];
             io.Move(MemoryMarshal.AsBytes(weights.AsSpan()));
-            var contentId = io.Finish();
+            var contentId = io.Finish(expectedId);
             CheckWeights(weights);
             var centers = new Vector3[total];
             // Two bits per proxy for optional live transitions. Reuse the
@@ -308,6 +308,24 @@ namespace SplatXR
             while (!selection.BuildBounds(32)) token.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             return new QuestScenePackage(records, ids, centers, selection, contentId);
+        }
+
+        internal static bool ValidId(string id)
+        {
+            if (id == null || id.Length != 64) return false;
+            foreach (char c in id)
+                if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f')) return false;
+            return true;
+        }
+
+        // The trailer and an optional ID from the build are independent checks
+        // of the same payload. Never trust a trailer without reading its payload.
+        internal static string VerifiedId(byte[] digest, string expectedId)
+        {
+            string id = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+            if (expectedId != null && id != expectedId)
+                throw new InvalidDataException("Unexpected SplatXR payload. Check the selected file version.");
+            return id;
         }
 
         // A bounded scratch buffer keeps both the digest and the stream independent
@@ -360,7 +378,7 @@ namespace SplatXR
                 }
             }
 
-            public string Finish()
+            public string Finish(string expectedId = null)
             {
                 hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
                 var digest = hash.Hash;
@@ -371,7 +389,7 @@ namespace SplatXR
                     if (!scratch.AsSpan(0, HashSize).SequenceEqual(digest) || stream.Position != stream.Length)
                         throw new InvalidDataException("Quest scene integrity check failed. Copy or export it again.");
                 }
-                return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+                return VerifiedId(digest, expectedId);
             }
 
             public void Dispose() => hash.Dispose();

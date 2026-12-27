@@ -35,6 +35,19 @@ namespace SplatXR.Tests
             return output;
         }
 
+        [Test]
+        public void ExpectedHarmonicsRequireTheirOwnPayloadAndTrailer()
+        {
+            using var input = Good();
+            var bytes = input.ToArray();
+            string id = BitConverter.ToString(bytes, bytes.Length - 32).Replace("-", "").ToLowerInvariant();
+            Assert.AreEqual(Scene, Harmonics.Read(input, Scene, 3, expectedId: id).ContentId);
+            Assert.AreEqual(input.Length, input.Position);
+            Assert.Throws<InvalidDataException>(() => Harmonics.Read(new MemoryStream(bytes), Scene, 3, expectedId: Scene));
+            bytes[bytes.Length - 1] ^= 1;
+            Assert.Throws<InvalidDataException>(() => Harmonics.Read(new MemoryStream(bytes), Scene, 3, expectedId: id));
+        }
+
         [Test] public void HarmonicsRoundTripRetainsOddTailAndReflection()
         {
             using var stream = Good();

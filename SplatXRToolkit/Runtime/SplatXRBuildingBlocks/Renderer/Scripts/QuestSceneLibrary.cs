@@ -66,7 +66,25 @@ namespace SplatXR
         private readonly List<string> files = new List<string>();
         private BaseRendererSplatXR owner;
         private string resumeFile;
-        private bool suspended;
+        private PayloadIds pendingIds, currentIds, resumeIds;
+
+        private sealed class PayloadIds
+        {
+            public readonly string Scene, Views, Colors;
+
+            public PayloadIds(string scene, string views, string colors)
+            {
+                Scene = scene;
+                Views = views;
+                Colors = colors;
+            }
+
+            public bool Valid => QuestScenePackage.ValidId(Scene) &&
+                (Views == null || QuestScenePackage.ValidId(Views)) &&
+                (Colors == null || QuestScenePackage.ValidId(Colors));
+        }
+
+        private bool suspended, resumePending;
         private sealed class Loaded
         {
             public QuestScenePackage Scene;
@@ -110,10 +128,14 @@ namespace SplatXR
         {
             suspended = false;
             Refresh();
+            bool cancelled = resumePending && resumeFile == null;
             string name = resumeFile ?? initialFile;
+            var ids = resumeIds;
             resumeFile = null;
-            if (IsLoading) return;
-            if (!string.IsNullOrEmpty(name)) LoadScene(name);
+            resumeIds = null;
+            resumePending = false;
+            if (IsLoading || cancelled) return;
+            if (!string.IsNullOrEmpty(name)) RequestScene(name, ids);
             else if (loadFirstOnEnable && files.Count != 0) LoadScene(files[0]);
         }
 
@@ -126,9 +148,14 @@ namespace SplatXR
         internal void Suspend()
         {
             if (suspended) return;
-            resumeFile = CurrentFile ?? PendingFile;
+            string name = CurrentFile ?? PendingFile;
+            var ids = CurrentFile != null ? currentIds : pendingIds;
+            bool pending = CurrentFile == null && PendingFile != null;
             suspended = true;
             ClearScene();
+            resumeFile = name;
+            resumeIds = ids;
+            resumePending = pending;
         }
 
         private static bool ValidName(string file) =>
@@ -179,23 +206,47 @@ namespace SplatXR
             LoadScene(files[(at + direction + files.Count) % files.Count]);
         }
 
-        public void LoadScene(string fileName)
+        public void LoadScene(string fileName) => RequestScene(fileName, null);
+
+        /// <summary>
+        /// Load an app-supplied scene against expected payload IDs from a trusted build.
+        /// Each ID is lowercase SHA-256 of that file excluding its final 32 bytes.
+        /// A named detail file is required even in live mode. Named directional colors
+        /// are optional and follow the preload and display flags. Unlisted companions
+        /// are ignored. The IDs follow this request through suspension and resume.
+        /// Other calls to LoadScene, NextScene and PreviousScene remain independent.
+        /// </summary>
+        public void LoadVerifiedScene(string fileName, string sceneId, string detailId = null, string directionalId = null) =>
+            RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId));
+
+        private void RequestScene(string fileName, PayloadIds ids)
         {
             CancelLoad();
             if (owner == null || !isActiveAndEnabled || !owner.isActiveAndEnabled)
                 LastError = "Enable the library and renderer before loading.";
             else if (!ValidName(fileName))
                 LastError = "Choose a .sxrq file name without a path.";
+            else if (ids != null && !ids.Valid)
+                LastError = "Expected lowercase SHA-256 payload IDs from the scene build.";
             else
             {
                 LastError = null;
+                pendingIds = ids;
                 PendingFile = fileName;
             }
         }
 
         public void CancelLoad()
         {
+            // Cancel a queued first load even while disabled. Preserve an
+            // already visible scene when only the next switch was cancelled.
+            if (resumePending)
+            {
+                resumeFile = null;
+                resumeIds = null;
+            }
             PendingFile = null;
+            pendingIds = null;
             if (reader != null)
             {
                 // A completed Task<T> keeps T alive. Retain only the completion
@@ -231,13 +282,14 @@ namespace SplatXR
             Centers = null;
             sourceIds = null;
             CurrentFile = null;
+            currentIds = null;
             CurrentContentId = null;
             DetailViewWarning = null;
             DirectionalColorWarning = null;
         }
 
         private static Loaded Read(string folder, string name, int limit, bool loadViews,
-            int transitionBudget, bool loadColors, CancellationToken token)
+            int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             CheckFolder(folder);
@@ -245,19 +297,19 @@ namespace SplatXR
             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException("Select a regular .sxrq file.");
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var loaded = new Loaded { Scene = QuestScenePackage.Read(stream, token, limit) };
-            if (loadColors)
+            var loaded = new Loaded { Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene) };
+            if (loadColors && (ids == null || ids.Colors != null))
             {
                 string colors = Path.ChangeExtension(path, ".sxrh");
                 try
                 {
-                    if (File.Exists(colors))
+                    if (ids != null || File.Exists(colors))
                     {
                         if ((File.GetAttributes(colors) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                             throw new IOException("Directional colors require a regular .sxrh file.");
                         using var colorStream = new FileStream(colors, FileMode.Open, FileAccess.Read, FileShare.Read);
                         loaded.Colors = QuestSplatHarmonics.Read(colorStream, loaded.Scene.ContentId,
-                            loaded.Scene.OriginalCount, token);
+                            loaded.Scene.OriginalCount, token, ids?.Colors);
                     }
                 }
                 catch (Exception error) when (error is IOException || error is InvalidDataException ||
@@ -267,21 +319,21 @@ namespace SplatXR
                 }
                 token.ThrowIfCancellationRequested();
             }
-            if (!loadViews) return loaded;
+            if (ids == null ? !loadViews : ids.Views == null) return loaded;
 
             string companion = Path.ChangeExtension(path, ".sxrv");
-            if (!File.Exists(companion)) return loaded;
+            if (ids == null && !File.Exists(companion)) return loaded;
             try
             {
                 if ((File.GetAttributes(companion) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                     throw new IOException("Detail views require a regular .sxrv file.");
                 using var sidecar = new FileStream(companion, FileMode.Open, FileAccess.Read, FileShare.Read);
-                loaded.Views = QuestDetailViews.Read(sidecar, loaded.Scene.ContentId, loaded.Scene.OriginalCount, token);
+                loaded.Views = QuestDetailViews.Read(sidecar, loaded.Scene.ContentId, loaded.Scene.OriginalCount, token, ids?.Views);
                 if (transitionBudget > 0)
                     loaded.Views = loaded.Views.WithTransitionOrders(loaded.Scene.Centers, transitionBudget, token);
             }
-            catch (Exception error) when (error is IOException || error is InvalidDataException ||
-                error is UnauthorizedAccessException || error is NotSupportedException)
+            catch (Exception error) when (ids == null && (error is IOException || error is InvalidDataException ||
+                error is UnauthorizedAccessException || error is NotSupportedException))
             {
                 // A missing, stale or damaged optional file must not block a healthy scene.
                 loaded.Warning = error.Message;
@@ -325,7 +377,8 @@ namespace SplatXR
             bool loadViews = usePreparedDetailViews || preloadDetailViews;
             int transitionBudget = preSortDetailTransitions ? owner.questSplatBudget : 0;
             bool loadColors = useDirectionalColors || preloadDirectionalColors;
-            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, token), token);
+            var ids = pendingIds;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, ids, token), token);
         }
 
         private void Fail(string message)
@@ -381,6 +434,8 @@ namespace SplatXR
                     nextCenters = null;
                     nextIds = null;
                     CurrentFile = PendingFile;
+                    currentIds = pendingIds;
+                    pendingIds = null;
                     CurrentContentId = nextContentId;
                     DetailViewWarning = nextWarning;
                     DirectionalColorWarning = nextColorWarning ?? Current.DirectionalColorWarning;
