@@ -259,4 +259,26 @@ public sealed class ScanBeatTrackChecks
         Assert.IsTrue(track.Dispatch(1.25));
         Assert.AreEqual(1, signal.Beat);
     }
+
+    [Test]
+    public void CurveEndpointsDisarmMotionExactly()
+    {
+        foreach (double seconds in new[] { -.5, 0, .2, .35, 1, 3, 60, 1520, 7200, 36000 })
+        {
+            var curve = new ScanBeatTrack(new ScanBeatTrack.Cue(seconds));
+            foreach (double rate in new[] { .5, 1, 2 })
+            foreach (double lead in new[] { -.026, 0, .034 })
+            {
+                double peak = seconds - lead * rate;
+                Assert.AreEqual(0f, curve.PeakLevel(peak - .050, lead, rate));
+                Assert.Greater(curve.PeakLevel(peak - .049, lead, rate), 0f);
+                Assert.AreEqual(1f, curve.PeakLevel(peak, lead, rate));
+                Assert.Greater(curve.PeakLevel(peak + .074, lead, rate), 0f);
+                Assert.AreEqual(0f, curve.PeakLevel(peak + .075, lead, rate));
+            }
+        }
+        // A silent endpoint must not hide a second, overlapping cue.
+        var pair = new ScanBeatTrack(new ScanBeatTrack.Cue(1), new ScanBeatTrack.Cue(1.075, .5f));
+        Assert.AreEqual(.5f, pair.PeakLevel(1.075));
+    }
 }

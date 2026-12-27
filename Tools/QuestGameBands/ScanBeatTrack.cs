@@ -125,13 +125,18 @@ public sealed class ScanBeatTrack
     /// </summary>
     public float PeakLevel(double songSeconds, double leadSeconds = 0, double rate = 1)
     {
-        double at = songSeconds + leadSeconds * rate;
+        double advance = leadSeconds * rate;
+        double at = songSeconds + advance;
         if (!double.IsFinite(at) || !(rate > 0)) return 0f;
         float peak = 0f;
         for (int i = FirstAtOrAfter(at - .075); i < cues.Length; i++)
         {
-            double age = at - cues[i].Seconds + .050;
-            if (age <= 0) break;
+            // Compare in the caller's clock before subtracting near-equal
+            // values. A tiny nonzero tail would keep motion enabled.
+            double marker = cues[i].Seconds - advance;
+            if (songSeconds <= marker - .050) break;
+            if (songSeconds >= marker + .075) continue;
+            double age = (songSeconds - marker) + .050;
             peak = Math.Max(peak, ScanSignalSetup.HitLevel(age, cues[i].Strength));
         }
         return peak;
