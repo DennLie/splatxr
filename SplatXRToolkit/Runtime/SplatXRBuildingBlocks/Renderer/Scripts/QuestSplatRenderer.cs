@@ -49,6 +49,8 @@ namespace SplatXR
         // These describe the queued draw, not whether a splat at the target
         // was visible. A warmed-up pulse with zero gain is color-only or idle.
         public readonly bool GameColor;
+        /// <summary>A moving light was supplied to this draw. Its surface can still be outside the band.</summary>
+        public readonly bool GameWave;
         public readonly bool GameTwist;
         /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
         public readonly float GameMotionGain;
@@ -56,7 +58,8 @@ namespace SplatXR
         public readonly float GameMotionGain2;
 
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
-            bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f)
+            bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
+            bool gameWave = false)
         {
             Frame = frame;
             Passes = passes;
@@ -65,6 +68,7 @@ namespace SplatXR
             Budget = budget;
             ScanPass = scanPass;
             GameColor = gameColor;
+            GameWave = gameWave;
             GameMotionGain = gameMotionGain;
             GameMotionGain2 = gameMotionGain2;
             GameTwist = gameTwist && gameMotionGain != 0f;
@@ -100,6 +104,9 @@ namespace SplatXR
         private static readonly int TwistAxisId = Shader.PropertyToID("_SplatTwistAxis");
         private static readonly int LocalGainId = Shader.PropertyToID("_SplatLocalGain");
         private static readonly int GameTintId = Shader.PropertyToID("_SplatGameTint");
+        private static readonly int WaveTintId = Shader.PropertyToID("_SplatWaveTint");
+        private static readonly int WaveCenterId = Shader.PropertyToID("_SplatWaveCenter");
+        private static readonly int WaveShapeId = Shader.PropertyToID("_SplatWaveShape");
         private static readonly int GameSphereId = Shader.PropertyToID("_SplatGameSphere");
         private static readonly int SphereId = Shader.PropertyToID("_SplatShadowSphere");
         private static readonly int SphereRayId = Shader.PropertyToID("_SplatShadowRay");
@@ -182,7 +189,7 @@ namespace SplatXR
         private readonly QuestHarmonicBuffer harmonicBuffer;
         internal bool AllowDirectionalColors { get; set; }
         internal bool ExtendDirectionalColors { get; set; }
-        private bool hasDirectionalKeyword, hasDualKeyword, supportsHitColor;
+        private bool hasDirectionalKeyword, hasDualKeyword, supportsHitColor, supportsWave;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
@@ -306,6 +313,7 @@ namespace SplatXR
             baseShader = shader == Shader.Find("SplatXR/SplatShader");
             supportsBlend = baseShader && shader && material.HasProperty(ProxyFadeIds[QuestLodBlend.MaxGroups - 1]);
             hasDualKeyword = baseShader && shader && shader.keywordSpace.FindKeyword(GameDualKeyword).isValid;
+            supportsWave = shader && material.HasProperty(WaveTintId);
             supportsHitColor = baseShader && shader && material.HasProperty(HitTintId) && material.HasProperty(SecondTintId);
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
@@ -1484,7 +1492,8 @@ namespace SplatXR
                     if (deform && twist) material.EnableKeyword(GameTwistKeyword);
                     else material.DisableKeyword(GameTwistKeyword);
                 }
-                bool tinted = (Packed && gameColor.Active) ||
+                bool wave = Packed && supportsWave && gameColor.Wave.Active;
+                bool tinted = (Packed && gameColor.Tint.w > 0) || wave ||
                 (deform && !twist && supportsHitColor && (gamePulse.Tint.w > 0f || (dual && secondPulse.Tint.w > 0f)));
                 bool colorOnly = tinted && !deform;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);
@@ -1493,6 +1502,13 @@ namespace SplatXR
                 {
                     properties.SetVector(GameTintId, gameColor.Tint);
                     properties.SetVector(GameSphereId, gameColor.Sphere);
+                    // The same material block also serves accent-only frames.
+                    if (supportsWave) properties.SetVector(WaveTintId, wave ? gameColor.Wave.Tint : default);
+                    if (wave)
+                    {
+                        properties.SetVector(WaveCenterId, gameColor.Wave.Center);
+                        properties.SetVector(WaveShapeId, gameColor.Wave.Shape);
+                    }
                 }
                 properties.SetMatrix(MatrixId, model);
                 var renderParams = new RenderParams(material)
@@ -1519,7 +1535,7 @@ namespace SplatXR
                     UsingSphereShadow = shadow;
                     UsingLocalPulse = localPulse;
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
-                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f);
+                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave);
                 }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {

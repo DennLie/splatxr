@@ -303,6 +303,9 @@ float _SplatSecondGain;
 #endif
 float4 _SplatGameTint;    // Zero-luminance direction, mix
 float4 _SplatGameSphere;  // World point, inverse radius squared or zero
+float4 _SplatWaveTint;    // Linear color and gain. Zero gain skips wave math.
+float4 _SplatWaveCenter;  // Rest-space origin or plane point, radius
+float4 _SplatWaveShape;   // Plane normal or vertical falloff, signed inverse half-width
 #if defined(SPLATXR_LOCAL_PULSE) && !defined(SPLATXR_GAME_TWIST)
 #define SPLATXR_HIT_COLOR
 float4 _SplatHitTint;
@@ -321,9 +324,9 @@ float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, flo
 }
 #endif
 #if defined(SPLATXR_HIT_COLOR)
-float3 SplatGameColor(float3 rgb, float3 world, float4 accent)
+float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent)
 #else
-float3 SplatGameColor(float3 rgb, float3 world)
+float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
 #endif
 {
     float3 delta = world - _SplatGameSphere.xyz;
@@ -348,6 +351,30 @@ float3 SplatGameColor(float3 rgb, float3 world)
     float3 localChange = (y - linearRGB) * accent.w + saturate(min(y, 1.0 - y)) * accent.xyz;
     change = change * (1.0 - accent.w) + localChange * guard;
 #endif
+    UNITY_BRANCH if (_SplatWaveTint.w > 0.0)
+    {
+        // Evaluate the band's smooth support on the same unanimated record
+        // in both eyes. No screen coordinates, order index or shader clock.
+        float3 v = rest - _SplatWaveCenter.xyz;
+        float axial = dot(v, _SplatWaveShape.xyz);
+        float d = axial;
+        float vertical = 1.0;
+        UNITY_BRANCH if (_SplatWaveShape.w > 0.0)
+        {
+            if (_SplatWaveShape.y > 0.0) v.y = 0.0;
+            d = length(v) - _SplatWaveCenter.w;
+            vertical = saturate(1.0 - axial * axial);
+        }
+        float u = d * _SplatWaveShape.w;
+        float mask = saturate(1.0 - u * u) * vertical;
+        float strength = mask * mask * _SplatWaveTint.w * guard;
+        // Leave headroom for texture at the peak and retain the original
+        // contrast on dark surfaces. Do not change alpha or input records.
+        float3 base = linearRGB + change;
+        float3 light = _SplatWaveTint.xyz;
+        float3 lift = (1.0 - base) * light * (0.32 + 0.56 * saturate(y));
+        change += strength * (lift - 0.42 * base * (1.0 - light));
+    }
     #if defined(SPLATXR_BASE_PROJECTION)
     // Subtract the same approximate transfer function at rest. Points
     // outside the sphere retain the exact input even on the scan path.
@@ -799,7 +826,7 @@ v2f vert (appdata v)
     o.colorOpacity.rgb = gradeColor(color, effectData);
     #if defined(SPLATXR_GAME_COLOR_ACTIVE)
 #if defined(SPLATXR_HIT_COLOR)
-    float tintMix = _SplatGameTint.w + _SplatHitTint.w;
+    float tintMix = _SplatGameTint.w + _SplatHitTint.w + _SplatWaveTint.w;
 #if defined(SPLATXR_GAME_DUAL_PULSE)
     tintMix += _SplatSecondTint.w;
 #endif
@@ -816,11 +843,11 @@ v2f vert (appdata v)
 #else
         float4 accent = float4(a * _SplatHitTint.xyz, a);
 #endif
-        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, accent);
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent);
     }
 #else
-    UNITY_BRANCH if (_SplatGameTint.w > 0.0)
-        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz);
+    UNITY_BRANCH if (_SplatGameTint.w + _SplatWaveTint.w > 0.0)
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor);
 #endif
     #endif
     #if defined(SPLATXR_SPHERE_ACTIVE)

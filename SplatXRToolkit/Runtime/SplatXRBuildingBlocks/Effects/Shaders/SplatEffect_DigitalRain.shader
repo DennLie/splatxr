@@ -25,6 +25,8 @@ Shader "SplatXR/SplatEffectDigitalRain"
         _HeadGlow ("Head Glow", Range(0, 4)) = 1.5
         _FlickerSpeed ("Glyph Flicker Speed", Range(0, 30)) = 12
 
+        [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1

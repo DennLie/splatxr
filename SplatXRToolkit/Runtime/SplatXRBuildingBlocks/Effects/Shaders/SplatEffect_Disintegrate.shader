@@ -11,6 +11,8 @@ Shader "SplatXR/SplatEffectDisintegrate"
         [Toggle] _EffectActive ("Disintegration Active", Float) = 0.0
         _EffectTime ("Disintegration Time", Range(0, 1)) = 0.0
 
+        [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1

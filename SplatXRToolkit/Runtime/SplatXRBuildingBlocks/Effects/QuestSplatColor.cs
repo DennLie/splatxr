@@ -11,7 +11,18 @@ namespace SplatXR
     {
         internal readonly Vector4 Tint;
         internal readonly Vector4 Sphere;
-        public bool Active => Tint.w > 0;
+        public bool Active => Tint.w > 0 || Wave.Active;
+        public QuestLightWave Wave { get; }
+
+        /// <summary>Replace only this frame's moving light. Default removes the light and keeps the tint.</summary>
+        public QuestSplatColor WithWave(QuestLightWave wave) => new QuestSplatColor(this, wave);
+
+        private QuestSplatColor(QuestSplatColor color, QuestLightWave wave)
+        {
+            Tint = color.Tint;
+            Sphere = color.Sphere;
+            Wave = wave;
+        }
 
         /// <summary>Linear RGB selects hue, not brightness. White removes chroma.</summary>
         public static QuestSplatColor Global(Vector3 linearRgb, float amount) =>

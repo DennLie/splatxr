@@ -303,6 +303,80 @@ for this frame without changing the music or the beat envelope.
   On scene, song or receiver changes stop the sender, reset the response
   and clear the saved hit times.
 
+## Moving light from the game clock
+
+Add a light to the same packed draw with `SetWaveFrame`. The light is
+independent of the tint envelope and geometry. A fresh call replaces
+the previous light for this Unity frame. The next frame is unlit unless
+the game supplies another one. The shader needs no song clock of its own.
+
+For example, sample a beat on the main thread before the renderer updates.
+Use elapsed seconds since the event on the game's playback clock.
+The example uses a one-second wave and coordinates in local scan units
+after the material scale. For a world hit on an unanimated scan, use
+`response.transform.InverseTransformPoint(worldHit)` once when the event
+occurs. Use a uniform scene transform for a spherical result in world space.
+
+```csharp
+using SplatXR;
+using UnityEngine;
+
+public static class ScanBeatLight
+{
+    public static bool Send(SplatAudioResponse response, Vector3 localHit,
+        Vector3 levels, float beat, double age, float strength)
+    {
+        if (!response || !response.SetFrame(levels.x, levels.y, levels.z, beat))
+            return false;
+        QuestLightWave light = default;
+        if (age >= 0 && age < 1)
+        {
+            float t = (float)age;
+            float fade = Mathf.SmoothStep(0, 1, (1 - t) * 4);
+            light = QuestLightWave.Shell(localHit, 2 * t, .3f,
+                new Vector3(1f, .22f, .03f), strength * fade);
+        }
+        return response.SetWaveFrame(light);
+    }
+}
+```
+
+- `Shell` lights a spherical surface around the hit. `Ring` measures radius
+  in local XZ with an additional half-height above and below the origin.
+  `Band` lights a plane through a point with the supplied normal. Move the
+  point to sweep across the scan. Use a nonzero normal.
+- Distance is in local units, measured before game or material deformation.
+  Width is the **half-width**. The weight peaks on the front and fades
+  smoothly to zero one half-width away. Width and ring half-height must
+  be between 0.001 and 10000. Use a finite nonnegative radius, linear RGB
+  and strength in [0,1]. Zero strength, black or invalid input disables the
+  light. RGB and positive strength are clamped to one.
+- Use `SetWaveFrame(default)` to clear the light earlier in the same frame.
+  Call `ResetSignals()` on a seek, song change or change of target. Discard
+  stale event state held by the game as well. If the game owns band levels
+  but only sends single beat events, use `SetBandFrame` and `HitAt` in
+  place of the four-level setter.
+- A game without the component can set
+  `scan.QuestColor = tint.WithWave(light)` each frame. Clear this value
+  explicitly, as direct assignments persist. Avoid competing writers.
+- The six supported packed materials share the color path. A light adds
+  vertex work when enabled. Local geometry hits still need the packed
+  base material and an eligible selection. Check
+  `scan.QuestLastSubmission.InFrame(Time.frameCount)`, then `GameWave`
+  and the motion gains independently. A queued wave does not guarantee
+  that the light reaches a visible splat.
+
+For the silent test, copy [ScanLightDemo.cs](ScanLightDemo.cs) together
+with [ScanSignalDemo.cs](ScanSignalDemo.cs) and
+[ScanSignalSetup.cs](ScanSignalSetup.cs). In your own main-thread writer,
+after applying the ordinary demo, call
+`response.SetWaveFrame(ScanLightDemo.Sample(elapsed, localHit, size))`
+with the same elapsed seconds and a positive size multiplier. Do not
+also run the simulator on that scan. The first three seconds isolate the
+band colors. A shell expands in seconds 3–6, a horizontal ring follows in
+seconds 6–9, and a rising band accompanies paired hits in seconds 9–11.
+The last second is silent. The loop is a visual exercise, not a detector.
+
 ## Reading the game's own music source
 
 1. Use the toolkit from the same commit, with the packed Quest renderer

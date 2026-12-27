@@ -6,6 +6,76 @@ namespace SplatXR.Tests
     public class QuestSplatColorTests
     {
         [Test]
+        public void LightWaveKeepsTheOriginalPaletteAndSeparatesTheThreeSupports()
+        {
+            Vector3 p = new Vector3(1, -3, 5);
+            var ball = QuestLightWave.Shell(p, 0, .5f, Vector3.up, .7f);
+            var ring = QuestLightWave.Ring(p, 2, .5f, .25f, new Vector3(-1, .6f, 4), 2f);
+            var plane = QuestLightWave.Band(p, Vector3.left * 10, .5f, Vector3.right, 1);
+            Assert.IsTrue(ball.Active && ring.Active && plane.Active);
+            Assert.AreEqual(new Vector4(1, -3, 5, 0), ball.Center);
+            Assert.AreEqual(new Vector4(1, -3, 5, 2), ring.Center);
+            Assert.AreEqual(new Vector4(0, 0, 0, 2), ball.Shape);
+            Assert.AreEqual(new Vector4(0, 4, 0, 2), ring.Shape);
+            Assert.AreEqual(new Vector4(-1, 0, 0, -2), plane.Shape);
+            Assert.AreEqual(new Vector4(0, .6f, 1, 1), ring.Tint);
+            Assert.AreEqual(new Vector4(0, 1, 0, .7f), ball.Tint);
+
+            var tint = QuestSplatColor.Spot(p, 2, Vector3.forward, .45f);
+            var both = tint.WithWave(ball);
+            Assert.AreEqual(tint.Tint, both.Tint);
+            Assert.AreEqual(tint.Sphere, both.Sphere);
+            Assert.IsFalse(tint.Wave.Active);
+            Assert.AreEqual(ball, both.Wave);
+            Assert.AreEqual(tint, both.WithWave(default));
+            Assert.IsTrue(default(QuestSplatColor).WithWave(ring).Active);
+            Assert.IsFalse(default(QuestSplatColor).WithWave(ring).WithWave(default).Active);
+        }
+
+        [Test]
+        public void LightWaveRejectsInvalidOrEmptyInputWithoutReversingItsShape()
+        {
+            var p = Vector3.zero;
+            var c = Vector3.one;
+            Assert.IsTrue(QuestLightWave.Ring(p, 1, .001f, 10000f, c, 1).Active);
+            foreach (float bad in new[] { -.5f, 0, .0001f, 10001, float.NaN, float.NegativeInfinity, float.PositiveInfinity })
+            {
+                Assert.IsFalse(QuestLightWave.Shell(p, 1, bad, c, 1).Active);
+                Assert.IsFalse(QuestLightWave.Band(p, c, bad, c, 1).Active);
+                Assert.IsFalse(QuestLightWave.Ring(p, 1, bad, 1, c, 1).Active);
+                Assert.IsFalse(QuestLightWave.Ring(p, 1, 1, bad, c, 1).Active);
+            }
+            foreach (float bad in new[] { -1, float.NaN, float.NegativeInfinity, float.PositiveInfinity })
+            {
+                Assert.IsFalse(QuestLightWave.Shell(p, bad, .25f, c, 1).Active);
+                Assert.IsFalse(QuestLightWave.Ring(p, 1, .25f, 1, c, bad).Active);
+            }
+            foreach (Vector3 bad in new[] { Vector3.positiveInfinity, new Vector3(float.NaN, 1, 1), c * float.MaxValue })
+            {
+                Assert.IsFalse(QuestLightWave.Shell(bad, 1, 1, c, 1).Active);
+                Assert.IsFalse(QuestLightWave.Ring(p, 1, 1, 1, bad, 1).Active);
+                Assert.IsFalse(QuestLightWave.Band(p, bad, 1, c, 1).Active);
+            }
+            Assert.IsFalse(QuestLightWave.Band(p, p, 1, c, 1).Active);
+            Assert.IsFalse(QuestLightWave.Band(p, c, 1, c, 0).Active);
+            Assert.IsFalse(QuestLightWave.Band(p, c, 1, -c, 1).Active);
+        }
+
+        [Test]
+        public void LightWaveIsAvailableOnAllPackedMaterials()
+        {
+            foreach (string name in new[] { "SplatShader", "SplatEffectPulse", "SplatEffectDigitalRain",
+                "SplatEffectGrow", "SplatEffectDisintegrate", "SplatEffectRadialReveal" })
+            {
+                var shader = Shader.Find("SplatXR/" + name);
+                Assert.IsNotNull(shader);
+                int property = shader.FindPropertyIndex("_SplatWaveTint");
+                Assert.GreaterOrEqual(property, 0, name);
+                Assert.AreEqual(Vector4.zero, shader.GetPropertyDefaultVectorValue(property), name);
+            }
+        }
+
+        [Test]
         public void PulseAccentScalesWithStrengthAndHasNoEffectOnMotion()
         {
             var c = new Vector3(-1, .2f, 3f);

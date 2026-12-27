@@ -67,6 +67,8 @@ namespace SplatXR
         private bool hasPulseFrame;
         private int pulseFrame;
         private QuestLocalPulse firstHit, secondHit;
+        private QuestLightWave light;
+        private int lightFrame;
 
         // A game can rebind the same palette for several cameras in one frame.
         // Compare components exactly, including small changes close to grey.
@@ -212,6 +214,22 @@ namespace SplatXR
             return Drive(default, strength, ageSeconds);
         }
 
+        /// <summary>
+        /// Add a light to the current Unity frame. The game samples its own
+        /// clock and supplies an absolute wave position before drawing.
+        /// This layer is independent of SetFrame, Hit and SetPulseFrame.
+        /// Last write wins. Default clears the light immediately. True means
+        /// accepted, not necessarily drawn. See QuestSubmission.GameWave.
+        /// </summary>
+        public bool SetWaveFrame(QuestLightWave wave)
+        {
+            if (!AcceptInput()) return false;
+            light = wave;
+            lightFrame = Time.frameCount;
+            BindToPose();
+            return true;
+        }
+
         private bool AcceptInput()
         {
             if (!isActiveAndEnabled || !scan || paused) return false;
@@ -323,7 +341,9 @@ namespace SplatXR
                 return;
             }
             Vector3 point = Point;
-            scan.QuestColor = ColorAt(point);
+            if (light.Active && lightFrame != Time.frameCount) light = default;
+            var color = ColorAt(point);
+            scan.QuestColor = light.Active ? color.WithWave(light) : color;
             hasPulseFrame = PulseFrameActive;
             scan.QuestPulse = hasPulseFrame ? firstHit : PulseAt(point);
         }
@@ -333,6 +353,7 @@ namespace SplatXR
         {
             unchecked { ResetVersion++; }
             hasPulseFrame = false;
+            light = default;
             envelope = default;
             if (isActiveAndEnabled && scan) BindToPose();
         }
@@ -353,6 +374,7 @@ namespace SplatXR
         private void Clear()
         {
             hasPulseFrame = false;
+            light = default;
             envelope = default;
             if (!scan) return;
             scan.QuestColor = default;

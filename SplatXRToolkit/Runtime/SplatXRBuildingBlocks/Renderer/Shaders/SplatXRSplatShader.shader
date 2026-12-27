@@ -16,6 +16,8 @@ Shader "SplatXR/SplatShader"
         [HideInInspector] _SplatHitTint ("Local hit color", Vector) = (0,0,0,0)
         [HideInInspector] _SplatSecondTint ("Second hit color", Vector) = (0,0,0,0)
 
+        [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1

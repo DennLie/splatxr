@@ -9,6 +9,70 @@ namespace SplatXR.Tests
     public class QuestScanPassTests
     {
         [UnityTest]
+        public IEnumerator LightWaveRespectsDepthAndClearsAfterTheFrame() =>
+            Exercise(true, true, false, false, Check.Wave);
+
+        [UnityTest]
+        public IEnumerator LightWaveReachesEveryPackedEffectAfterMaterialChanges() =>
+            Exercise(true, false, false, false, Check.WaveMaterials);
+
+        [UnityTest]
+        public IEnumerator LightWaveLeavesUnpackedRenderersUnchanged() =>
+            Exercise(false, false, false, false, Check.Wave);
+
+        [UnityTest]
+        public IEnumerator AudioResponseTakesOneWaveFrameAlongsideBandsBeatAndHands()
+        {
+            var obj = new GameObject("Wave input test");
+            var scan = obj.AddComponent<BaseRendererSplatXR>();
+            scan.enabled = false;
+            var input = obj.AddComponent<SplatAudioResponse>();
+            var wave = QuestLightWave.Ring(Vector3.zero, .5f, .15f, .4f, Vector3.up, .8f);
+            var hand = new QuestLocalPulse(Vector3.right, .5f, .4f);
+            try
+            {
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                Assert.IsTrue(input.SetFrame(.8f, .5f, .25f, .6f));
+                Assert.IsTrue(input.SetPulseFrame(hand));
+                Assert.AreEqual(wave, scan.QuestColor.Wave);
+                Assert.IsTrue(scan.QuestColor.Tint.w > 0);
+                Assert.AreEqual(hand, scan.QuestPulse);
+                input.BindToPose();
+                Assert.AreEqual(wave, scan.QuestColor.Wave);
+                yield return null;
+                input.BindToPose();
+                Assert.IsFalse(scan.QuestColor.Wave.Active);
+                Assert.IsTrue(input.SetBandFrame(0, .5f, 0));
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                Assert.IsTrue(input.SetWaveFrame(default));
+                Assert.IsFalse(scan.QuestColor.Wave.Active);
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                input.ResetSignals();
+                Assert.IsFalse(scan.QuestColor.Active);
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                input.SendMessage("OnApplicationPause", true);
+                Assert.IsFalse(scan.QuestColor.Active);
+                Assert.IsFalse(input.SetWaveFrame(wave));
+                input.SendMessage("OnApplicationPause", false);
+                Assert.IsFalse(scan.QuestColor.Active);
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                input.enabled = false;
+                Assert.IsFalse(input.SetWaveFrame(wave));
+                input.enabled = true;
+                Assert.IsFalse(scan.QuestColor.Active);
+                Assert.IsTrue(input.SetWaveFrame(wave));
+                var target = new GameObject("Lost focus");
+                input.focus = target.transform;
+                Object.DestroyImmediate(target);
+                Assert.IsFalse(input.SetWaveFrame(wave));
+                input.focus = null;
+                input.BindToPose();
+                Assert.IsFalse(scan.QuestColor.Active);
+            }
+            finally { Object.Destroy(obj); }
+        }
+
+        [UnityTest]
         public IEnumerator ScanPassBlendsOnlyInsideTheScanAndReverts() => Exercise(true, false, false, false);
 
         [UnityTest]
@@ -227,7 +291,21 @@ namespace SplatXR.Tests
                             Capture(eye);
                             Assert.Greater(Pixel(376, 216).r, .90f);
                         }
+                        // Both portal cameras take the same wave from the packed scan.
+                        var ring = QuestLightWave.Ring(Point(376, 216), 0, .2f, .2f, Vector3.up, 1);
+                        renderer.Render(camera, source, scan.transform, 0, 0, false, default, default, default,
+                            0, 0, trimEdges: true, portalLeft: left, portalRight: right, queuePortal: true,
+                            gameColor: default(QuestSplatColor).WithWave(ring));
+                        Assert.IsTrue(renderer.LastSubmission.GameWave);
+                        Assert.AreEqual(2, renderer.LastSubmission.Passes);
+                        foreach (var eye in new[] { left, right })
+                        {
+                            Capture(eye);
+                            Assert.Greater(Pixel(376, 216).g, .3f);
+                            Assert.Less(Pixel(376, 216).r, .65f);
+                        }
                         RequireIsolated();
+                        Assert.IsFalse(renderer.LastSubmission.GameWave);
                         Assert.AreEqual(0, Attached(left));
                         Assert.AreEqual(0, Attached(right));
                     }
@@ -282,6 +360,21 @@ namespace SplatXR.Tests
                     Assert.IsTrue(renderer.LastSubmission.GameColor);
                     Assert.AreEqual(twist, renderer.LastSubmission.GameTwist);
                     Assert.Greater(renderer.LastSubmission.GameMotionGain, 0f);
+
+                    // Even under motion a narrow wave follows the undeformed scan.
+                    var wave = QuestLightWave.Shell(Point(0, 0), 0, .003f, Vector3.up, 1);
+                    var lit = tint.WithWave(wave);
+                    Submit(704, lit, pulse);
+                    Assert.IsTrue(renderer.LastSubmission.GameWave);
+                    Assert.AreEqual(twist, renderer.LastSubmission.GameTwist);
+                    Assert.AreEqual(new Vector2Int(704, 704), renderer.FocusedScanSize);
+                    Capture();
+                    var peak = Pixel(4, 4);
+                    Assert.Greater(peak.g, sample.g + .003f);
+                    Assert.AreEqual(peak.b, sample.b, .12f);
+                    Submit(0, lit, pulse);
+                    Capture();
+                    Assert.AreEqual(peak.g, Pixel(4, 4).g, .005f);
 
                     var armed = twist ? QuestLocalPulse.Twist(hit, .4f, 0f) : new QuestLocalPulse(hit, .4f, 0f);
                     Submit(592, tint, armed);
@@ -507,7 +600,7 @@ namespace SplatXR.Tests
             yield return null;
         }
 
-        enum Check { Blend, Mask, Target, Authoring, Portals, Fallback, Color }
+        enum Check { Blend, Mask, Target, Authoring, Portals, Fallback, Color, Wave, WaveMaterials }
         static IEnumerator Exercise(bool packed, bool paged, bool clear, bool opaque, Check check = Check.Blend)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
@@ -653,6 +746,76 @@ namespace SplatXR.Tests
                         Assert.AreEqual(Mathf.GammaToLinearSpace(.5f), result.r, .007f);
                         Assert.AreEqual(Mathf.GammaToLinearSpace(.5f), result.b, .007f);
                         Assert.AreEqual(1f, result.a, .005f);
+                    }
+
+                    if (check == Check.Wave || check == Check.WaveMaterials)
+                    {
+                        Vector3 p = Vector3.zero;
+                        var shell = QuestLightWave.Shell(p, 2, .125f, Vector3.up, 1);
+                        var wave = default(QuestSplatColor).WithWave(shell);
+                        int order = renderer.LastSubmission.Order;
+                        if (check == Check.WaveMaterials)
+                        {
+                            foreach (string name in new[] { "SplatEffectPulse", "SplatEffectGrow", "SplatEffectDisintegrate",
+                                "SplatEffectDigitalRain", "SplatEffectRadialReveal", "SplatShader" })
+                            {
+                                yield return null;
+                                source.shader = renderer.SplatShader = Shader.Find("SplatXR/" + name);
+                                Submit(null, wave);
+                                var green = Pixel();
+                                Assert.IsTrue(renderer.LastSubmission.GameWave, name);
+                                Assert.Greater(green.g, .12f, name);
+                                Assert.AreEqual(baseline.a, green.a, .001f, name);
+                                yield return null;
+                                Submit(null);
+                                Assert.IsFalse(renderer.LastSubmission.GameWave);
+                                Assert.Less(Pixel().g, .005f, name);
+                            }
+                            yield break;
+                        }
+                        yield return null;
+                        Submit(composite, wave);
+                        var front = Pixel();
+                        Assert.AreEqual(packed, renderer.LastSubmission.GameColor);
+                        Assert.AreEqual(packed, renderer.LastSubmission.GameWave);
+                        Assert.AreEqual(packed, renderer.LastSubmission.ScanPass);
+                        Assert.AreEqual(result.a, front.a, .001f);
+                        if (!packed)
+                        {
+                            Assert.AreEqual(result, front);
+                            yield break;
+                        }
+                        // The front red splat lights up. The back blue one must stay intact.
+                        Assert.Greater(front.g, .06f);
+                        Assert.Less(front.r, result.r - .02f);
+                        Assert.AreEqual(result.b, front.b, .001f);
+                        yield return null;
+                        Submit(composite, wave.WithWave(QuestLightWave.Ring(p, 2, .125f, .3f, Vector3.up, 1)));
+                        Assert.AreEqual(front, Pixel());
+                        yield return null;
+                        Submit(composite, wave.WithWave(QuestLightWave.Ring(Vector3.up, 2, .125f, .3f, Vector3.up, 1)));
+                        Assert.AreEqual(result, Pixel(), "vertical limit");
+                        yield return null;
+                        Submit(composite, wave.WithWave(QuestLightWave.Band(Vector3.forward * 3, Vector3.back, .25f, Vector3.up, 1)));
+                        var back = Pixel();
+                        Assert.Greater(back.g, .05f);
+                        Assert.Less(back.b, result.b - .02f);
+                        Assert.AreEqual(result.r, back.r, .001f);
+                        yield return null;
+                        var tint = QuestSplatColor.Global(Vector3.one, .75f);
+                        Submit(composite, tint.WithWave(shell));
+                        var combined = Pixel();
+                        yield return null;
+                        Submit(composite, tint);
+                        Assert.IsFalse(renderer.LastSubmission.GameWave);
+                        Assert.IsTrue(renderer.LastSubmission.GameColor);
+                        Assert.Greater(combined.g, Pixel().g + .025f);
+                        yield return null;
+                        Submit(composite);
+                        Assert.AreEqual(result, Pixel());
+                        Assert.AreEqual(order, renderer.LastSubmission.Order);
+                        Assert.IsFalse(renderer.LastSubmission.GameColor);
+                        yield break;
                     }
 
                     if (check == Check.Color)

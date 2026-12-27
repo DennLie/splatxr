@@ -173,6 +173,12 @@ This workflow renders base color. It skips higher spherical harmonics and preser
 - The file uses about 52 MB per million originals. It loads fully into memory. During a switch the current scene and incoming scene can coexist, including CPU arrays and GPU buffers. Check peak memory on the device. Lowering the visible budget only reduces selection and draw costs. The file format allows at most 12,582,912 packed records including proxies across three 128 MiB pages. The actual device and available memory may impose smaller limits.
 - Start at **300,000** submitted splats, compare 200,000 and 400,000, and check estimated pixels, both eyes and frame times over several different scenes. The active count includes LoD proxies. `TryGetSourceIndex` maps an original's spatial slot to its zero-based input row. A merged proxy represents more than one source row.
 
+#### Game-controlled light and movement
+
+Add [SplatAudioResponse](SplatXRToolkit/Runtime/SplatXRBuildingBlocks/Effects/SplatAudioResponse.cs) to a packed scan. A game can supply normalized bass, mid, high and beat envelopes with `SetFrame`. For independently timed hits, use `SetBandFrame` and `HitAt`. The [game input examples](Tools/QuestGameBands/README.md) include a silent signal source. They need no microphone.
+
+An optional [light wave](SplatXRToolkit/Runtime/SplatXRBuildingBlocks/Effects/QuestLightWave.cs) adds a bright shell, a height-limited horizontal ring or a moving band to the same draw. Send one `SetWaveFrame` before rendering. It can coexist with the music tint and local hits. The light is sampled in the undeformed scan after material scale. It changes no positions, opacity, depth order or visibility bounds. It also works on the five supported packed effect materials. Check `QuestLastSubmission.GameWave` on a fresh submission to see whether it was queued. A queued light may miss the visible surface.
+
 #### Optional adaptive LoD budget
 
 Enable **Quest Adaptive Budget** on a renderer with LoD and a positive splat or pixel limit. The current XR display rate sets the time available for one frame. The setting does not request a refresh-rate change or change render resolution. It starts at the configured limits and scales both positive limits together. A limit set to zero stays unlimited.

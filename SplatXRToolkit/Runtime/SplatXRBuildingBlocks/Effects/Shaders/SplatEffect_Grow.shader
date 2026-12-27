@@ -14,6 +14,8 @@ Shader "SplatXR/SplatEffectGrow"
         _GlowIntensity ("Glow Intensity", Range(0,5)) = 2.0
         _GlowColor ("Glow Color", Color) = (0.5, 1.0, 1.0, 1.0)
 
+        [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1

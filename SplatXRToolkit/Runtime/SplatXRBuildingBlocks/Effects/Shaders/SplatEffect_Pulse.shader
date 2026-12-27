@@ -12,6 +12,8 @@ Shader "SplatXR/SplatEffectPulse"
         _EffectTime ("Pulse Time", Float) = 0.0
         _InflationIntensity ("Inflation Intensity", Range(0,2)) = 0.5
 
+        [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
         _Brightness ("Brightness", Range(0,3)) = 1
