@@ -39,7 +39,18 @@ namespace SplatXR
         // Unity compares a destroyed transform equal to null. A destroyed
         // target must not move its last hit to the renderer's origin.
         // Unassigned inspector slots can use a zero-ID editor placeholder.
-        private bool LostTarget => !ReferenceEquals(focus, null) && !focus && focus.GetInstanceID() != 0;
+        private bool LostTarget
+        {
+            get
+            {
+                if (ReferenceEquals(focus, null) || focus) return false;
+#if UNITY_6000_4_OR_NEWER
+                return focus.GetEntityId() != EntityId.None;
+#else
+                return focus.GetInstanceID() != 0;
+#endif
+            }
+        }
 
         internal struct Envelope
         {
