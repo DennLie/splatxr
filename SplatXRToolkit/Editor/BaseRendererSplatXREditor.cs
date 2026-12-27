@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questMatchViewFilter", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questDenseProxies", "questTurnMode",
+            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questBlendLod", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalCommands", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -405,6 +405,8 @@ namespace SplatXR
                 new GUIContent("Peripheral Priority", "1 preserves the usual distribution. Lower values favor the center of either eye and can reduce detail at the edges."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questStabilizeLod"),
                 new GUIContent("Stabilize Live LoD", "Reduce changes between nearby camera poses. Compare moving and stationary views."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("questBlendLod"),
+                new GUIContent("Blend Central LoD", "Blend complete 4 to 16 and 16 to 64 upgrades in live prepared scans. Requires stabilization, precise sort, dense proxies, edge trim, a positive splat budget and Skip Pixel Estimate with zero pixel budget."));
             var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");
             EditorGUILayout.PropertyField(detail, new GUIContent("Prioritize Local Detail",
                 "Use baked color variation, density and opacity to choose which cells to refine first."));

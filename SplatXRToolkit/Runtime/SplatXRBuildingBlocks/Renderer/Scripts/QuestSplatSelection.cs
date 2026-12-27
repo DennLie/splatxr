@@ -58,6 +58,10 @@ namespace SplatXR
         public bool OverBudget => planner?.OverBudget ?? false;
 
         private readonly QuestLodCell[] cells;
+        private readonly byte[] proxyOpacity;
+
+        internal bool CanBlend => proxyOpacity != null && cells != null && centers.Length < (1 << 24);
+        internal QuestLodBlend CreateBlend() => new QuestLodBlend(cells, originalCount, centers, proxyOpacity);
         private int nextBlock;
         private Vector3 low, high;
 
@@ -68,7 +72,7 @@ namespace SplatXR
 
         // Prepared scenes already store the GPU records in spatial order.
         internal QuestSplatSelection(Vector3[] centers, float[] radii, int originalCount, QuestLodCell[] cells,
-            Vector4[] weights, float[] detail, bool deferBounds)
+            Vector4[] weights, float[] detail, bool deferBounds, byte[] proxyOpacity = null)
         {
             this.centers = centers ?? throw new ArgumentNullException(nameof(centers));
             this.radii = radii ?? throw new ArgumentNullException(nameof(radii));
@@ -77,6 +81,7 @@ namespace SplatXR
 
             this.originalCount = originalCount;
             this.cells = cells;
+            this.proxyOpacity = proxyOpacity;
             Order = candidates = Array.Empty<int>();
             keys = Array.Empty<ushort>();
             if (cells != null)
@@ -190,6 +195,16 @@ namespace SplatXR
             return completed;
         }
 
+        // Only after joining a live selection. A prepared-view request can
+        // overtake a completed blend before even its first upload. Restore
+        // the clean order and matching metadata for normal live fallback.
+        internal int DropOutgoing(QuestLodBlend.Worker completed, int count)
+        {
+            int clean = QuestLodBlend.Compact(Order, count, completed.Positions, completed.Extras);
+            ProxyCount -= completed.Extras;
+            return clean;
+        }
+
         // Power-of-two growth keeps small pose changes from allocating every frame.
         // No copy is needed. The completed prefix is uploaded before the next Select.
         private void EnsureCapacity(int required)
@@ -206,7 +221,8 @@ namespace SplatXR
 
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
-            QuestLodView lodView = default, bool preciseDistance = false, float radiusScale = 1f)
+            QuestLodView lodView = default, bool preciseDistance = false, float radiusScale = 1f,
+            QuestLodBlend.Worker blend = null)
         {
             if (nextBlock != blocks.Length)
                 throw new InvalidOperationException("Splat bounds are not ready.");
@@ -248,7 +264,10 @@ namespace SplatXR
                     planner.Consider(i, centerBounds[i], localToWorld, masks.Left >= 0, masks.Right >= 0);
                 }
                 planner.Refine();
-                EnsureCapacity(planner.PlannedCount);
+                int required = planner.PlannedCount;
+                if (blend != null && lodView.SplatBudget > required)
+                    required = Math.Min(originalCount, Math.Min(lodView.SplatBudget, required + QuestLodBlend.MaxExtra));
+                EnsureCapacity(required);
             }
             // Fold camera translation into the transform once per view. This also
             // avoids constructing two Vector3s per candidate in the inner loop.
@@ -283,6 +302,10 @@ namespace SplatXR
 
                 int end = start + size;
                 int before = count;
+                // The whole proxy range and its parent must fit in one
+                // eye. Do not mix partially clipped or cropped groups.
+                if (blend != null && proxy && !crop && !clip)
+                    blend.Observe(b, start, size, before);
                 if (diagonal && !clip && !crop)
                 {
                     if (preciseDistance)
@@ -331,6 +354,7 @@ namespace SplatXR
                 if (proxy) ProxyCount += count - before;
             }
 
+            int extra = blend?.Finish(count, Order.Length, localToWorld, buckets) ?? 0;
             if (count == 0) return 0;
             // Descending prefix offsets, then scatter in input order for deterministic ties.
             int offset = 0;
@@ -339,6 +363,12 @@ namespace SplatXR
                 int size = buckets[k];
                 buckets[k] = offset;
                 offset += size;
+            }
+            if (extra != 0)
+            {
+                blend.Scatter(candidates, keys, buckets, Order, count);
+                ProxyCount += extra;
+                return count + extra;
             }
             for (int i = 0; i < count; ++i)
                 Order[buckets[keys[i]]++] = candidates[i];

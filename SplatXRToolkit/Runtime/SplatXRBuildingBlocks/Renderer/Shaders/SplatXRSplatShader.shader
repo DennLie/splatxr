@@ -7,6 +7,11 @@ Shader "SplatXR/SplatShader"
     {
 
         _ScaleFactor ("Scale Factor", Float) = 1.0
+        [HideInInspector] _SplatProxyFade0 ("LoD transition 0", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatProxyFade1 ("LoD transition 1", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatProxyFade2 ("LoD transition 2", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatProxyFade3 ("LoD transition 3", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatProxyFade4 ("LoD transition 4", Vector) = (0,0,0,0)
 
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)

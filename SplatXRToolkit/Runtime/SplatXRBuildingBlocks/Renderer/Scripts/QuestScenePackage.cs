@@ -293,13 +293,18 @@ namespace SplatXR
             var contentId = io.Finish();
             CheckWeights(weights);
             var centers = new Vector3[total];
+            // Two bits per proxy for optional live transitions. Reuse the
+            // validation pass rather than retaining all packed records.
+            var proxyOpacity = new byte[(total - n + 3) / 4];
             for (int i = 0; i < total; ++i)
             {
                 if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
                 CheckRecord(records[i], radii[i], i);
                 centers[i] = records[i].Center;
+                if (i >= n)
+                    QuestLodBlend.SetClass(proxyOpacity, i - n, QuestLodBlend.AlphaClass(records[i].BlueOpacity));
             }
-            var selection = new QuestSplatSelection(centers, radii, n, cells, weights, detail, true);
+            var selection = new QuestSplatSelection(centers, radii, n, cells, weights, detail, true, proxyOpacity);
             while (!selection.BuildBounds(32)) token.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             return new QuestScenePackage(records, ids, centers, selection, contentId);

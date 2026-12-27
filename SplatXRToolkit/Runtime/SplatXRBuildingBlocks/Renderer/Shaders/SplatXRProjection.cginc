@@ -226,6 +226,24 @@ uint _SplatBatchSize;
 #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_PACKED)
 float _SplatCorrectShape;
 float _SplatEncodedScan;
+#if defined(SPLATXR_DENSE_PROXIES) && defined(SPLATXR_TRIM)
+#define SPLATXR_BLEND_LOD
+float4 _SplatProxyFade0;
+float4 _SplatProxyFade1;
+float4 _SplatProxyFade2;
+float4 _SplatProxyFade3;
+float4 _SplatProxyFade4;
+float ProxyFade(uint id, float4 values)
+{
+    // The sign of the range length selects conservative coverage
+    // compensation. No index or contribution length is truncated.
+    uint4 group = (uint4)abs(values);
+    // Each new group contains four times as many proxies. Zero disables a slot.
+    float w = (float)group.w * 0.25;
+    return (id - group.x < (group.z >> 2u)) ? (values.z < 0.0 ? w - 1.0 : 1.0 - w) :
+           (id - group.y < group.z) ? w : 1.0;
+}
+#endif
 #endif
 #endif
 
@@ -744,6 +762,22 @@ v2f vert (appdata v)
     UNITY_BRANCH if (splatIndex < _SplatOriginalCount)
         color = SplatRayColor(splatIndex, worldCenter.xyz);
     #endif
+#if defined(SPLATXR_BLEND_LOD)
+    UNITY_BRANCH if (_SplatProxyFade0.z != 0.0 && splatIndex >= _SplatOriginalCount)
+    {
+        float fade = ProxyFade(splatIndex, _SplatProxyFade0) *
+                     ProxyFade(splatIndex, _SplatProxyFade1) *
+                     ProxyFade(splatIndex, _SplatProxyFade2) *
+                     ProxyFade(splatIndex, _SplatProxyFade3) *
+                     ProxyFade(splatIndex, _SplatProxyFade4);
+        // Each proxy occurs in at most one group. Negative weights
+        // select parents in groups with gaps. Retain some of their
+        // coverage during the transition to limit transparency dips.
+        float oldWeight = saturate(-fade);
+        fade = abs(fade) + 0.5 * saturate(o.colorOpacity.a) * oldWeight * (1.0 - oldWeight);
+        o.colorOpacity.a *= fade;
+    }
+#endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
     #if defined(SPLATXR_GAME_COLOR_ACTIVE)
     UNITY_BRANCH if (_SplatGameTint.w > 0.0)

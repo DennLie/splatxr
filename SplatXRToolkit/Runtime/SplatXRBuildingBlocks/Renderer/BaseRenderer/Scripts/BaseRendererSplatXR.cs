@@ -79,6 +79,8 @@ namespace SplatXR
         public bool questPrioritizeLocalDetail;
         [Tooltip("Keep similar live LoD choices across head turns and taper priority near the edge. This may delay refinement of new detail.")]
         public bool questStabilizeLod;
+        [Tooltip("Blend complete central proxy upgrades for three frames. For live prepared scans with stabilized LoD, precise sort, dense proxies, trimmed edges, a positive splat limit and Skip Pixel Estimate. Keep Pixel Budget at zero.")]
+        public bool questBlendLod;
         [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
         public bool questDenseProxies;
 
@@ -143,6 +145,8 @@ namespace SplatXR
         public float QuestOrderAgeMs => ActiveRenderer?.OrderAgeMs ?? 0;
         public bool QuestLodActive => QuestRendererActive && ActiveRenderer.LodActive;
         public int QuestProxyCount => ActiveRenderer?.ProxyCount ?? 0;
+        public int QuestBlendingGroups => ActiveRenderer?.BlendingGroups ?? 0;
+        public int QuestAdditionalProxies => ActiveRenderer?.AdditionalProxies ?? 0;
         // A prepared view reports the baker's stereo reference estimate. It is
         // independent of the current render scale, gaze and screen resolution.
         public bool QuestUsesPreparedDetail => ActiveRenderer?.UsingDetailView ?? false;
@@ -498,7 +502,7 @@ namespace SplatXR
                 questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
-                questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default);
+                questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod);
         }
 
         private void Update()
