@@ -30,6 +30,12 @@ namespace SplatXR
         public Vector3 Bands => envelope.Bands;
         public float Beat => envelope.Beat;
 
+        /// <summary>
+        /// Changes on reset, including reactivation and app pause or resume.
+        /// Compare for equality on the main thread to discard queued old input.
+        /// </summary>
+        public uint ResetVersion { get; private set; }
+
         private BaseRendererSplatXR scan;
         private Envelope envelope;
         private Vector3 linearColor;
@@ -134,7 +140,15 @@ namespace SplatXR
         /// ordinary unscaled release resumes from this frame.
         /// </summary>
         public bool SetFrame(float bass, float mid, float high, float beat) =>
-            Drive(new Vector3(bass, mid, high), beat, 0, replace: true);
+            Drive(new Vector3(bass, mid, high), beat, 0, update: UpdateKind.Frame);
+
+        /// <summary>
+        /// Replace only the band levels, including lower levels and silence.
+        /// The beat keeps its independent unscaled release and Hit events.
+        /// Call once per frame when the game owns the three band envelopes.
+        /// </summary>
+        public bool SetBandFrame(float bass, float mid, float high) =>
+            Drive(new Vector3(bass, mid, high), 0, 0, update: UpdateKind.BandFrame);
 
         /// <summary>One main-thread event, or a UnityEvent with a normalized strength.</summary>
         public void Hit(float strength) => Drive(default, strength, 0);
@@ -152,7 +166,10 @@ namespace SplatXR
             return Drive(default, strength, ageSeconds);
         }
 
-        private bool Drive(Vector3 levels, float hit, double age, double bandAge = 0, bool replace = false)
+        private enum UpdateKind { Peak, Frame, BandFrame }
+
+        private bool Drive(Vector3 levels, float hit, double age, double bandAge = 0,
+            UpdateKind update = UpdateKind.Peak)
         {
             if (!isActiveAndEnabled || !scan || paused) return false;
             if (LostTarget)
@@ -160,8 +177,14 @@ namespace SplatXR
                 Clear();
                 return false;
             }
-            if (replace) envelope.Replace(Time.unscaledTimeAsDouble, levels, hit);
-            else envelope.Step(Time.unscaledTimeAsDouble, bandHalfLife, beatHalfLife, levels, hit, age, bandAge);
+            double now = Time.unscaledTimeAsDouble;
+            if (update == UpdateKind.BandFrame)
+            {
+                envelope.Step(now, bandHalfLife, beatHalfLife);
+                envelope.Replace(now, levels, envelope.Beat);
+            }
+            else if (update == UpdateKind.Frame) envelope.Replace(now, levels, hit);
+            else envelope.Step(now, bandHalfLife, beatHalfLife, levels, hit, age, bandAge);
             Apply();
             return true;
         }
@@ -210,6 +233,7 @@ namespace SplatXR
         /// <summary>Clear a previous track, seek or pause. Keep the movement envelope ready.</summary>
         public void ResetSignals()
         {
+            unchecked { ResetVersion++; }
             envelope = default;
             if (isActiveAndEnabled && scan) Apply();
         }

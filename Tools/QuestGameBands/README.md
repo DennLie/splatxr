@@ -1,0 +1,96 @@
+# Game music input for packed Quest scans
+
+Use this sample when the game already plays its music through a Unity
+`AudioSource`. The two scripts read the game's own mix, measure low, middle
+and high energy, and drive the existing SplatXR color and pulse shaders.
+Gameplay hits remain independent of the music. No microphone, audio asset,
+native plug-in or change to the playback buffer is required.
+
+## When the game already has band levels
+
+Skip the two scripts. Add `SplatAudioResponse` to a packed scan with
+`BaseRendererSplatXR`. Assign the hit marker as `focus`. On the Unity main
+thread, before drawing, submit normalized values from 0 to 1.
+
+```csharp
+response.SetBandFrame(low, mid, high);
+if (hitThisFrame) response.Hit(strength);
+```
+
+This replaces the three bands even when they fall, leaving the beat free
+to decay. Use `HitAt(strength, elapsedSeconds)` for a late marker from the
+game clock. Pass nonnegative real seconds since the event and submit each
+event once. Keep future events in the game. Use `SetFrame` if the game
+controls all four envelopes, including the beat. That call overwrites
+individual hits. Use one band writer per response.
+
+## Reading the game's own music source
+
+1. Use the toolkit from the same commit, with the packed Quest renderer
+   and `SplatAudioResponse` on the scan. Set `focus` to a moving target or
+   leave it empty to use the scan origin. Choose the four palette colors
+   and the two release times in the inspector.
+2. Copy [SplatBandMeter.cs](SplatBandMeter.cs) and
+   [SplatMusicInput.cs](SplatMusicInput.cs) into the same game assembly
+   under Assets. Reference `SplatXRToolkit.Runtime` if using a custom
+   assembly definition. Keep Unity's Audio module enabled.
+3. Put `SplatMusicInput` on a dedicated GameObject with a single
+   `AudioSource`. Keep the listener and sound effects on separate objects.
+   Assign the response in the inspector. Use a regular music clip and leave
+   Play On Awake off for explicit startup. This filter reads the samples at
+   its position in Unity's filter chain. Source and mixer volume, spatial
+   processing and the headset volume can differ from the measured signal.
+4. After setting the clip and unmuting, call `input.ResetTrack()` before
+   `source.Play()` for a new song. This clears the beat and the bands on
+   success. For a restart, seek or resume that should preserve gameplay
+   hits, use `input.PreparePlayback()` immediately before playing instead.
+   Both return false if the input cannot be armed. Playback is owned by
+   the game and can continue independently. Keep calling `response.Hit`
+   or `HitAt` from your game.
+5. On a scan change clear old game markers, call `response.ResetSignals()`
+   and prepare the input again for the new target. For a same-frame
+   stop/restart or seek on the same clip, call the chosen preparation
+   method explicitly. The automatic checks run once per Update. Avoid
+   preparing every frame because each preparation creates a fresh queue.
+
+For a first local effect try `colorRadius = 0.8` in world units,
+`pulseRadius = 0.6` in scan-local units, `colorMix = 0.35` and
+`motion = 0.4`. Bass and gameplay hits drive the larger of the two pulse
+strengths. Negative motion contracts the shape. For a scene-wide color
+effect set both radii to zero. A concurrent shape animation takes priority
+over this extra displacement. Physics uses the resting mesh. A live target
+can move every frame. Replacing it discards pending band input. To cancel
+a gameplay hit as well, call `ResetSignals` explicitly. A destroyed target
+clears the effect.
+
+## Timing, calibration and diagnostics
+
+The analyzer uses second-order Butterworth splits at 180 and 2400 Hz.
+It averages channel powers, so stereo channels with opposite signs still
+register. Windows are 20 ms for bass and 10 ms for the other bands, stepped
+every 5 ms. The windows overlap and the bands have gradual crossovers.
+The default RMS levels for full response are 0.20, 0.12 and 0.06.
+Lower them to increase sensitivity. Start with a noise floor of 0.001.
+Keep each full-scale value above the floor.
+
+The mixer queues measurements for the main thread. The score for each
+window starts at its midpoint, estimated from the callback's availability
+time. The reader keeps the largest decayed level in each band and rejects
+new packets older than 250 ms. Unity can batch callbacks. Device buffering
+and the display add delay. Use the game's timed events for precise hits.
+The adapter measures energy, with no beat detection or automatic lip sync.
+
+This sample assumes one audio producer and one main-thread reader. It
+supports 1 to 8 channels and 8 to 192 kHz output. The queue holds 64
+messages. An overloaded writer drops new measurements without waiting.
+Inspect `DroppedPackets` and `RejectedBlocks` on the main thread while
+playing. Both counters belong to the current meter and restart when it is
+replaced. Muting the source, losing focus, a detected pause or a device
+change discards prior band input. Explicitly rearm after changing targets
+or sources to capture the first intended callback. A frame gap can hide a
+brief pause from Update.
+
+See the [toolkit setup](../../SplatXRToolkit/README.md) and Unity's
+[OnAudioFilterRead documentation](https://docs.unity.com/en-us/engine/6000.6/script-reference/unityengine/monobehaviour/onaudiofilterread)
+for the audio thread rules. The optional [single pulse example](../QuestAudioPulse/README.md)
+is independent. Do not have both scripts drive the same scan's pulse.

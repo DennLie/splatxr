@@ -222,6 +222,18 @@ bands and beat together, including lower levels and silence. Without a
 new frame, release resumes in unscaled Unity time. Pause or seek with
 `ResetSignals` and discard queued samples from the previous segment.
 
+If the game computes the band envelopes and sends hits separately, call
+`SetBandFrame(low, mid, high)` before rendering. It replaces only the three
+bands, so a falling bass can reach zero immediately without erasing a hit.
+A beat submitted on the same frame can come before or after this call.
+Check `ResetVersion` for changes on the main thread to discard pending
+packets after a reset, reactivation or app pause. When retargeting a
+queued spatial effect also compare the target reference.
+
+The optional [game audio sample](../Tools/QuestGameBands/README.md) meters
+a dedicated Unity AudioSource in the game and sends these band frames.
+The renderer itself has no dependency on Unity's Audio module.
+
 ### Direct control
 
 If you own the envelopes in your game, leave the bridge disabled and

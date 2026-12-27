@@ -1921,6 +1921,71 @@ namespace SplatXR.Tests
             Assert.AreEqual(2, gpu.LastSubmission.Splats, "Arming expands the conservative frustum");
         }
 
+
+        [UnityTest]
+        public IEnumerator AudioResponseTakesAnExactBandFrameWithoutOverwritingHits()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            input.pulseRadius = .5f;
+            input.motion = .5f;
+            input.beatHalfLife = 1f;
+            input.SetBands(1, .9f, .8f);
+            input.Hit(.75f);
+            uint initial = input.ResetVersion;
+            Assert.IsTrue(input.SetBandFrame(.25f, .1f, 0));
+            Assert.AreEqual(new Vector3(.25f, .1f, 0), input.Bands);
+            Assert.AreEqual(.75f, input.Beat);
+            Assert.AreEqual(.075f, renderer.QuestPulse.Gain, .00001f);
+            Assert.IsTrue(input.SetBandFrame(float.NaN, 2, .0001f));
+            Assert.AreEqual(new Vector3(0, 1, .0001f), input.Bands);
+            Assert.AreEqual(.75f, input.Beat);
+            Assert.AreEqual(initial, input.ResetVersion);
+            double previous = Time.unscaledTimeAsDouble;
+            yield return null;
+            float expected = .75f * Mathf.Pow(.5f, (float)(Time.unscaledTimeAsDouble - previous));
+            Assert.IsTrue(input.SetBandFrame(0, 0, 0));
+            Assert.AreEqual(Vector3.zero, input.Bands);
+            Assert.AreEqual(expected, input.Beat, .00001f);
+            input.Hit(.875f);
+            Assert.IsTrue(input.SetBandFrame(.125f, 0, 0));
+            Assert.AreEqual(.875f, input.Beat);
+            input.ResetSignals();
+            Assert.AreNotEqual(initial, input.ResetVersion);
+            Assert.AreEqual(0, input.Beat);
+            Assert.AreEqual(Vector3.zero, input.Bands);
+        }
+
+        [UnityTest]
+        public IEnumerator AudioResponseIdentifiesPacketsFromAnAbandonedSession()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            uint prior = input.ResetVersion;
+            input.enabled = false;
+            Assert.IsFalse(input.SetBandFrame(.75f, 0, 0));
+            input.enabled = true;
+            Assert.AreNotEqual(prior, input.ResetVersion);
+            prior = input.ResetVersion;
+            input.SendMessage("OnApplicationPause", true);
+            Assert.AreNotEqual(prior, input.ResetVersion);
+            Assert.IsFalse(input.SetBandFrame(.75f, 0, 0));
+            prior = input.ResetVersion;
+            input.SendMessage("OnApplicationPause", false);
+            Assert.AreNotEqual(prior, input.ResetVersion);
+            Assert.AreEqual(Vector3.zero, input.Bands);
+            var hit = new GameObject("old hit");
+            input.focus = hit.transform;
+            Object.Destroy(hit);
+            yield return null;
+            Assert.IsFalse(input.SetBandFrame(.75f, 0, 0));
+            Assert.AreEqual(Vector3.zero, input.Bands);
+        }
+
         [UnityTest]
         public IEnumerator AudioResponseAgesDelayedBandsBeforeMergingPeaks()
         {
