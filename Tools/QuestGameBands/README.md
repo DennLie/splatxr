@@ -24,6 +24,31 @@ event once. Keep future events in the game. Use `SetFrame` if the game
 controls all four envelopes, including the beat. That call overwrites
 individual hits. Use one band writer per response.
 
+## Separating color and movement
+
+A sustained bass line can mask a hit if both use the same pulse. To keep
+music in the palette and give movement exclusively to gameplay hits, copy
+[ScanSignalSetup.cs](ScanSignalSetup.cs) into the game assembly. Call
+`ScanSignalSetup.MusicColorsAndHitMotion(response)` once per response.
+Use `Hit` or `HitAt` with either of the band inputs described here. The
+color mask and motion source can also be chosen in the inspector. Use
+`None` for no color or set `motion` to zero for no displacement.
+
+For a game that owns the song timeline and all four levels, a second
+option is to send this each frame, including during silence.
+
+```csharp
+ScanSignalSetup.SongFrame(response, low, mid, high,
+    songSeconds, lastHitSeconds, hitStrength);
+```
+
+Use a single clock in seconds. Pass zero strength until the first hit.
+Use the last cue that has started, clear that cue on a seek and submit
+a zero frame on stop. This curve rises for 50 ms and falls for 75 ms.
+A new cue replaces the last one. For overlapping hits the game can
+combine `HitLevel` values before calling `SetFrame`. Keep `SongFrame`
+separate from the automatic music reader, `Hit` and `SetBandFrame`.
+
 ## Reading the game's own music source
 
 1. Use the toolkit from the same commit, with the packed Quest renderer
@@ -55,8 +80,7 @@ individual hits. Use one band writer per response.
 
 For a first local effect try `colorRadius = 0.8` in world units,
 `pulseRadius = 0.6` in scan-local units, `colorMix = 0.35` and
-`motion = 0.4`. Bass and gameplay hits drive the larger of the two pulse
-strengths. Negative motion contracts the shape. For a scene-wide color
+`motion = 0.4`. By default the larger of bass and hit drives the pulse. Negative motion contracts the shape. For a scene-wide color
 effect set both radii to zero. A concurrent shape animation takes priority
 over this extra displacement. Physics uses the resting mesh. A live target
 can move every frame. Replacing it discards pending band input. To cancel

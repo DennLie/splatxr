@@ -2029,6 +2029,112 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator AudioResponseRoutesBeatIndependentlyFromSustainedBass()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            Assert.AreEqual(SplatAudioResponse.MotionSignal.BassOrBeat, input.motionFrom);
+            Assert.AreEqual(SplatAudioResponse.ColorSignals.All, input.colorFrom);
+            input.motion = 1f;
+            input.pulseRadius = .5f;
+            input.colorMix = .8f;
+            Assert.IsTrue(input.SetFrame(1, .2f, .5f, .25f));
+            Assert.AreEqual(.2f, renderer.QuestPulse.Gain, 1e-6f);
+            input.motionFrom = SplatAudioResponse.MotionSignal.Beat;
+            input.colorFrom = SplatAudioResponse.ColorSignals.Mid | SplatAudioResponse.ColorSignals.High;
+            Assert.IsTrue(input.SetFrame(1, .2f, .5f, 0));
+            Assert.AreEqual(0, renderer.QuestPulse.Gain, "Sustained bass must not swallow a hit");
+            Assert.IsTrue(renderer.QuestPulse.Armed);
+            var quiet = renderer.QuestColor.Tint;
+            Assert.AreEqual(.4f, quiet.w, 1e-6f);
+            input.Hit(.75f);
+            Assert.AreEqual(.15f, renderer.QuestPulse.Gain, 1e-6f);
+            Assert.AreEqual(quiet, renderer.QuestColor.Tint, "A motion-only hit must not change the palette");
+            Assert.AreEqual(new Vector3(1, .2f, .5f), input.Bands);
+            Assert.IsTrue(input.SetBandFrame(1, 0, 0));
+            Assert.IsFalse(renderer.QuestColor.Active, "Excluded inputs must not keep the tint active");
+            Assert.AreEqual(.15f, renderer.QuestPulse.Gain, 1e-6f);
+            Assert.AreEqual(.75f, input.Beat);
+            input.ResetSignals();
+            Assert.IsFalse(renderer.QuestColor.Active);
+            Assert.AreEqual(0, renderer.QuestPulse.Gain);
+        }
+
+        [UnityTest]
+        public IEnumerator AudioResponseCanUseEveryBandForMotionAndColor()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            input.pulseRadius = .5f;
+            input.motion = -1;
+            input.colorMix = 1;
+            var signals = new[] { SplatAudioResponse.MotionSignal.Bass, SplatAudioResponse.MotionSignal.Mid,
+                SplatAudioResponse.MotionSignal.High, SplatAudioResponse.MotionSignal.Beat };
+            var palette = new[] { input.bassColor, input.midColor, input.highColor, input.beatColor };
+            var levels = new Vector4(.25f, .375f, .625f, .875f);
+            for (int i = 0; i < signals.Length; i++)
+            {
+                input.motionFrom = signals[i];
+                input.colorFrom = (SplatAudioResponse.ColorSignals)(1 << i);
+                Assert.IsTrue(input.SetFrame(levels.x, levels.y, levels.z, levels.w));
+                Assert.AreEqual(-.2f * levels[i], renderer.QuestPulse.Gain, 1e-6f);
+                Assert.AreEqual(renderer.QuestPulse.Gain, input.CurrentPulse.Gain);
+                Color c = palette[i].linear;
+                Vector4 expected = QuestSplatColor.Global(new Vector3(c.r, c.g, c.b), levels[i]).Tint;
+                Assert.Less((expected - renderer.QuestColor.Tint).sqrMagnitude, 1e-9f);
+            }
+            input.motionFrom = (SplatAudioResponse.MotionSignal)99;
+            input.colorFrom = SplatAudioResponse.ColorSignals.None;
+            input.BindToPose();
+            Assert.IsFalse(renderer.QuestColor.Active);
+            Assert.AreEqual(0, renderer.QuestPulse.Gain);
+            Assert.AreEqual(.875f, input.Beat);
+            Assert.AreEqual(.25f, input.Bands.x);
+            input.colorFrom = SplatAudioResponse.ColorSignals.Beat;
+            input.motionFrom = SplatAudioResponse.MotionSignal.Bass;
+            input.BindToPose();
+            Assert.AreEqual(.875f, renderer.QuestColor.Tint.w, 1e-6f);
+            Assert.AreEqual(-.05f, renderer.QuestPulse.Gain, 1e-6f);
+            input.enabled = false;
+            Assert.IsFalse(renderer.QuestColor.Active);
+            Assert.IsFalse(renderer.QuestPulse.Armed);
+        }
+
+        [UnityTest]
+        public IEnumerator AudioResponseRebindsOnlySelectedColorsAfterPaletteChanges()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && Sample().r > .9f);
+            var input = scene.AddComponent<SplatAudioResponse>();
+            input.colorMix = .75f;
+            input.colorFrom = SplatAudioResponse.ColorSignals.Mid;
+            input.bassColor = new Color(float.NaN, 0, 0);
+            input.midColor = new Color(.5f, .5f, .5f);
+            Assert.IsTrue(input.SetFrame(1, .5f, 0, 1));
+            Vector4 neutral = renderer.QuestColor.Tint;
+            Assert.AreEqual(new Vector4(0, 0, 0, .375f), neutral);
+            input.midColor = new Color(.500005f, .5f, .5f);
+            input.BindToPose();
+            Vector4 changed = renderer.QuestColor.Tint;
+            Assert.Greater(changed.x, .0001f, "Do not use the approximate color operator");
+            Assert.AreEqual(neutral.w, changed.w);
+            input.BindToPose();
+            Assert.AreEqual(changed, renderer.QuestColor.Tint);
+            input.midColor = Color.clear;
+            input.BindToPose();
+            Assert.AreEqual(neutral, renderer.QuestColor.Tint);
+            input.colorFrom = SplatAudioResponse.ColorSignals.None;
+            input.Hit(1);
+            Assert.IsFalse(renderer.QuestColor.Active);
+            Assert.Greater(renderer.QuestPulse.Gain, 0);
+        }
+
+        [UnityTest]
         public IEnumerator AudioResponseAcceptsACompleteGameFrameWithoutOlderPeaks()
         {
             library.initialFile = red;

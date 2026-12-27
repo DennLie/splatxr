@@ -172,7 +172,8 @@ nor records sound.
    call `Hit` once per accent. Run the sender before the renderer's
    `Update`. The bridge runs at execution order -50. It takes the peak
    of simultaneous events, then releases according to the half-lives
-   in seconds. Low frequencies and accents drive movement.
+   in seconds. By default, the stronger of bass and beat drives motion
+   and all four levels contribute to color.
 4. Call `ResetSignals()` before seeking, changing scenes or switching
    targets. Stop sending values and reset on an in-game pause. Application
    pause clears the levels and ignores incoming hits until resume.
@@ -205,6 +206,25 @@ public sealed class ScanGameInput : MonoBehaviour
     public void ResetTrack() => response.ResetSignals();
 }
 ```
+
+**Separate the palette from movement.** Set `motionFrom` and `colorFrom`
+in the Inspector or on the main thread. For a rhythm game, let the three
+bands control the palette while hits alone drive motion. A hit can then
+move a spot even during sustained bass without changing the hue.
+
+```csharp
+response.motionFrom = SplatAudioResponse.MotionSignal.Beat;
+response.colorFrom = SplatAudioResponse.ColorSignals.Bass
+                   | SplatAudioResponse.ColorSignals.Mid
+                   | SplatAudioResponse.ColorSignals.High;
+```
+
+`motionFrom` also accepts `Bass`, `Mid`, `High` and the default
+`BassOrBeat`. The peak and weighted hue use only the selected color
+signals. `ColorSignals.None` disables the tint. A zero `motion` or
+`pulseRadius` disarms movement. Switching a signal keeps the current
+envelopes, so the new choice can take effect immediately. Call
+`ResetSignals()` first to start from silence.
 
 For scheduled hits and delayed spectra, use real elapsed seconds on
 one clock. Keep future markers in the game and submit each event once

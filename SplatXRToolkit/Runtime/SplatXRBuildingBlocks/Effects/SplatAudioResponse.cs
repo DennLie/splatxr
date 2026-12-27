@@ -10,6 +10,22 @@ namespace SplatXR
     [DefaultExecutionOrder(-50), DisallowMultipleComponent, RequireComponent(typeof(BaseRendererSplatXR))]
     public sealed class SplatAudioResponse : MonoBehaviour
     {
+        /// <summary>Choose which game signal drives the signed displacement.</summary>
+        public enum MotionSignal { BassOrBeat = 0, Beat = 1, Bass = 2, Mid = 3, High = 4 }
+
+        /// <summary>Select levels to mix in linear light. Other levels remain available to motion.</summary>
+        [System.Flags]
+        public enum ColorSignals
+        {
+            None = 0, Bass = 1, Mid = 2, High = 4, Beat = 8,
+            All = Bass | Mid | High | Beat
+        }
+
+        [Tooltip("Only these levels contribute to tint hue and intensity.")]
+        public ColorSignals colorFrom = ColorSignals.All;
+        [Tooltip("Choose Beat to keep hits distinct even when the bass stays loud.")]
+        public MotionSignal motionFrom = MotionSignal.BassOrBeat;
+
         [Tooltip("World-space hit point. If unset, use the renderer's origin.")]
         public Transform focus;
         [Min(0), Tooltip("World units. Zero colors the entire scan.")]
@@ -38,9 +54,27 @@ namespace SplatXR
 
         private BaseRendererSplatXR scan;
         private Envelope envelope;
-        private Vector3 linearColor;
-        private float mix;
         private bool paused;
+
+        // A game can rebind the same palette for several cameras in one frame.
+        // Compare components exactly, including small changes close to grey.
+        private struct Swatch
+        {
+            private Color source;
+            private Color linear;
+
+            internal Color Read(Color value)
+            {
+                if (!source.Equals(value))
+                {
+                    source = value;
+                    linear = value.linear;
+                }
+                return linear;
+            }
+        }
+
+        private Swatch bassSwatch, midSwatch, highSwatch, beatSwatch;
 
         // Unity compares a destroyed transform equal to null. A destroyed
         // target must not move its last hit to the renderer's origin.
@@ -185,23 +219,41 @@ namespace SplatXR
             }
             else if (update == UpdateKind.Frame) envelope.Replace(now, levels, hit);
             else envelope.Step(now, bandHalfLife, beatHalfLife, levels, hit, age, bandAge);
-            Apply();
+            BindToPose();
             return true;
         }
 
-        private void Apply()
+        private QuestSplatColor ColorAt(Vector3 point)
         {
-            float peak = Mathf.Max(Beat, Mathf.Max(Bands.x, Mathf.Max(Bands.y, Bands.z)));
-            if (peak > 0 && colorMix > 0)
-            {
-                Color palette = (bassColor.linear * Bands.x + midColor.linear * Bands.y +
-                    highColor.linear * Bands.z + beatColor.linear * Beat) / (Bands.x + Bands.y + Bands.z + Beat);
-                linearColor = new Vector3(palette.r, palette.g, palette.b);
-                mix = peak * colorMix;
-            }
-            else mix = 0;
-            BindToPose();
+            if (!(colorMix > 0) || colorFrom == ColorSignals.None) return default;
+            float bass = (colorFrom & ColorSignals.Bass) != 0 ? Bands.x : 0f;
+            float mid = (colorFrom & ColorSignals.Mid) != 0 ? Bands.y : 0f;
+            float high = (colorFrom & ColorSignals.High) != 0 ? Bands.z : 0f;
+            float hit = (colorFrom & ColorSignals.Beat) != 0 ? Beat : 0f;
+            float peak = Mathf.Max(hit, Mathf.Max(bass, Mathf.Max(mid, high)));
+            if (!(peak > 0)) return default;
+
+            Color palette = default;
+            if (bass > 0) palette += bassSwatch.Read(bassColor) * bass;
+            if (mid > 0) palette += midSwatch.Read(midColor) * mid;
+            if (high > 0) palette += highSwatch.Read(highColor) * high;
+            if (hit > 0) palette += beatSwatch.Read(beatColor) * hit;
+            palette /= bass + mid + high + hit;
+            var linear = new Vector3(palette.r, palette.g, palette.b);
+            return colorRadius == 0f
+                ? QuestSplatColor.Global(linear, peak * colorMix)
+                : QuestSplatColor.Spot(point, colorRadius, linear, peak * colorMix);
         }
+
+        private float MotionLevel => motionFrom switch
+        {
+            MotionSignal.BassOrBeat => Mathf.Max(Beat, Bands.x),
+            MotionSignal.Beat => Beat,
+            MotionSignal.Bass => Bands.x,
+            MotionSignal.Mid => Bands.y,
+            MotionSignal.High => Bands.z,
+            _ => 0f
+        };
 
         private Vector3 Point => focus ? focus.position : transform.position;
 
@@ -211,8 +263,7 @@ namespace SplatXR
 
         private QuestLocalPulse PulseAt(Vector3 point) =>
             motion != 0 && pulseRadius > 0
-                ? new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius,
-                    motion * Mathf.Max(Beat, Bands.x))
+                ? new QuestLocalPulse(transform.InverseTransformPoint(point), pulseRadius, motion * MotionLevel)
                 : default;
 
         // Rebinding never advances the envelopes or consumes a marker.
@@ -224,9 +275,7 @@ namespace SplatXR
                 return;
             }
             Vector3 point = Point;
-            scan.QuestColor = colorRadius == 0f
-                ? QuestSplatColor.Global(linearColor, mix)
-                : QuestSplatColor.Spot(point, colorRadius, linearColor, mix);
+            scan.QuestColor = ColorAt(point);
             scan.QuestPulse = PulseAt(point);
         }
 
@@ -235,7 +284,7 @@ namespace SplatXR
         {
             unchecked { ResetVersion++; }
             envelope = default;
-            if (isActiveAndEnabled && scan) Apply();
+            if (isActiveAndEnabled && scan) BindToPose();
         }
 
         void OnApplicationPause(bool value)
@@ -254,7 +303,6 @@ namespace SplatXR
         private void Clear()
         {
             envelope = default;
-            mix = 0;
             if (!scan) return;
             scan.QuestColor = default;
             scan.QuestPulse = default;
