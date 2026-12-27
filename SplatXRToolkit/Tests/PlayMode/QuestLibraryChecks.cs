@@ -1540,6 +1540,130 @@ namespace SplatXR.Tests
             finally { RenderTexture.active = old; }
         }
 
+        [UnityTest]
+        public IEnumerator GamePulsePairKeepsTheArmedRegionUntilTheFocusMovesInside()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            camera.orthographic = true;
+            camera.orthographicSize = 1;
+            camera.aspect = 1;
+            var audio = scene.AddComponent<SplatAudioResponse>();
+            var anchor = new GameObject("Pulse region");
+            anchor.transform.SetParent(scene.transform, false);
+            anchor.transform.localPosition = new Vector3(.4f, 0, 2);
+            audio.focus = anchor.transform;
+            audio.pulseRadius = .84f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestPulseReady && renderer.QuestSubmittedCount == 2);
+            yield return null;
+            var gpu = library.Current;
+            var pending = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var first = new QuestLocalPulse(new Vector3(.20f, 0, 2), .21f, .4f);
+            var second = new QuestLocalPulse(new Vector3(.50f, 0, 2), .17f, -.4f);
+            void Submit() => renderer.DrawQuest(gpu, camera, material, null, null);
+            Submit();
+            if (pending.GetValue(gpu) != null) FinishSelection(gpu);
+            Submit();
+            int expanded = gpu.LastSubmission.Order;
+            for (int i = 0; i < 3; ++i)
+            {
+                Assert.IsTrue(audio.SetPulseFrame(first, i == 1 ? default : second));
+                Submit();
+                Assert.IsTrue(renderer.QuestPulseReady);
+                Assert.AreEqual(first.Gain, gpu.LastSubmission.GameMotionGain);
+                Assert.AreEqual(i == 1 ? 0f : second.Gain, gpu.LastSubmission.GameMotionGain2);
+                Assert.IsNull(pending.GetValue(gpu), "A nested hit should not rebuild the stationary order");
+                audio.ResetSignals();
+                Submit();
+                Assert.AreEqual(expanded, gpu.LastSubmission.Order);
+                Assert.IsNull(pending.GetValue(gpu));
+            }
+            // A relocated, fully covered focus can release the expanded order.
+            anchor.transform.localPosition = new Vector3(0, 0, 2);
+            Assert.IsTrue(audio.SetPulseFrame(first, second));
+            Submit();
+            FinishSelection(gpu);
+            Submit();
+            Assert.AreNotEqual(expanded, gpu.LastSubmission.Order);
+            Assert.IsTrue(renderer.QuestPulseReady);
+            Assert.AreEqual(second.Gain, gpu.LastSubmission.GameMotionGain2);
+        }
+
+        [Test]
+        public void GamePulsePairRegionRequiresBothCompleteRadialSupports()
+        {
+            var region = new QuestLocalPulse(Vector3.left, 1, 0);
+            Assert.IsTrue(region.Contains(region));
+            Assert.IsTrue(region.Contains(new QuestLocalPulse(Vector3.left * .5f, .5f, -.4f)));
+            Assert.IsFalse(region.Contains(new QuestLocalPulse(Vector3.left * .499f, .5f, .4f)));
+            Assert.IsFalse(region.Contains(new QuestLocalPulse(Vector3.left, 1.01f, .2f)));
+            Assert.IsFalse(region.Contains(QuestLocalPulse.Twist(Vector3.left, .2f, .5f)));
+            Assert.IsFalse(region.Contains(default));
+            Assert.IsFalse(default(QuestLocalPulse).Contains(region));
+        }
+
+        [UnityTest]
+        public IEnumerator GamePulsePairUsesOnlyTheKnownLiveGuardDuringALateralStep()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            camera.orthographic = true;
+            camera.orthographicSize = 1;
+            camera.aspect = 1;
+            var audio = scene.AddComponent<SplatAudioResponse>();
+            var anchor = new GameObject("Pulse region");
+            anchor.transform.SetParent(scene.transform, false);
+            anchor.transform.localPosition = new Vector3(.4f, 0, 2);
+            audio.focus = anchor.transform;
+            audio.pulseRadius = .84f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestPulseReady && renderer.QuestSubmittedCount == 2);
+            yield return null;
+            var gpu = library.Current;
+            var pending = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            void Submit() => renderer.DrawQuest(gpu, camera, material, null, null);
+            Submit();
+            if (pending.GetValue(gpu) != null) FinishSelection(gpu);
+            Submit();
+            int order = gpu.LastSubmission.Order;
+            // Keep the focus crossing the right edge. These hits fit the new
+            // view, but only the first fits inside the published 15% guard.
+            camera.transform.position += Vector3.right * .2f;
+            var near = new QuestLocalPulse(new Vector3(.98f, 0, 2), .16f, .4f);
+            var far = new QuestLocalPulse(new Vector3(1.03f, 0, 2), .16f, -.4f);
+            renderer.questSortInterval = 10f;
+            Assert.IsTrue(audio.SetPulseFrame(near));
+            Submit();
+            Assert.AreEqual(order, gpu.LastSubmission.Order);
+            Assert.AreEqual(near.Gain, gpu.LastSubmission.GameMotionGain);
+            Assert.IsTrue(renderer.QuestPulseReady);
+            Assert.IsTrue(audio.SetPulseFrame(far));
+            Submit();
+            Assert.AreEqual(order, gpu.LastSubmission.Order);
+            Assert.AreEqual(0, gpu.LastSubmission.GameMotionGain);
+            Assert.IsFalse(renderer.QuestPulseReady);
+            Assert.IsTrue(audio.SetPulseFrame(far, near));
+            Submit();
+            Assert.AreEqual(near.Gain, gpu.LastSubmission.GameMotionGain);
+            Assert.AreEqual(0, gpu.LastSubmission.GameMotionGain2);
+            Assert.IsFalse(renderer.QuestPulseReady);
+            renderer.questSortInterval = 0f;
+            Submit();
+            FinishSelection(gpu);
+            Submit();
+            Assert.AreNotEqual(order, gpu.LastSubmission.Order);
+            Assert.IsTrue(renderer.QuestPulseReady);
+            Assert.AreEqual(far.Gain, gpu.LastSubmission.GameMotionGain);
+            Assert.AreEqual(near.Gain, gpu.LastSubmission.GameMotionGain2);
+        }
+
         [Test]
         public void GamePulsePairChecksStretchAndTravelWithoutClippingTheFirstHit()
         {

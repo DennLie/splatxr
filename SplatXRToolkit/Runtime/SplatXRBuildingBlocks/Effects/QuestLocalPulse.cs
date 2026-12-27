@@ -134,6 +134,16 @@ namespace SplatXR
                 x / Mathf.Sqrt(a.Sphere.w) + y / Mathf.Sqrt(b.Sphere.w) <= .100001f;
         }
 
+        // Compare both supports in scan-local space, before the same
+        // material scale and model transform are applied to each one.
+        internal bool Contains(in QuestLocalPulse hit)
+        {
+            if (!Armed || !hit.Armed || IsTwist || hit.IsTwist) return false;
+            float room = 1f / Mathf.Sqrt(Sphere.w) - 1f / Mathf.Sqrt(hit.Sphere.w);
+            Vector3 offset = (Vector3)Sphere - (Vector3)hit.Sphere;
+            return room >= 0f && offset.sqrMagnitude <= room * room;
+        }
+
         public QuestLocalPulse(Vector3 localCenter, float radius, float strength)
             : this(localCenter, radius, strength, false) { }
 

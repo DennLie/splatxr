@@ -1,14 +1,76 @@
 # Game music input for packed Quest scans
 
-Use this sample when the game already plays its music through a Unity
-`AudioSource`. The two scripts read the game's own mix, measure low, middle
-and high energy, and drive the existing SplatXR color and pulse shaders.
-Gameplay hits remain independent of the music. No microphone, audio asset,
-native plug-in or change to the playback buffer is required.
+Use normalized values from the game, simulate them before the integration
+is ready, or measure the game's own Unity `AudioSource`. The examples drive
+the existing SplatXR color and displacement shaders. Use just one input
+writer per scan. None of the examples needs a microphone, an audio asset,
+a native plug-in or a change to the playback buffer.
+
+## Silent test before connecting the game
+
+Copy [ScanSignalSetup.cs](ScanSignalSetup.cs),
+[ScanSignalDemo.cs](ScanSignalDemo.cs) and
+[ScanSignalSimulator.cs](ScanSignalSimulator.cs) into the same runtime
+assembly with a reference to `SplatXRToolkit.Runtime`. Keep the optional
+checks outside the runtime assembly. Add `ScanSignalSimulator` to an object
+that already has the packed `BaseRendererSplatXR`. It requires
+`SplatAudioResponse` on that same object. Assign a visible transform on
+the scan to the response's `focus`. The central hit follows this point.
+Leave `colorRadius` at zero for full-scan color.
+
+For the preview's test at a uniform scale, use `pulseRadius = .96`,
+`colorMix = .70`, `motion = .82` and turn off `twist`. Radius and the
+offsets of the paired example hits are in local scan units. This example
+places the hits at (0.29, 0, 0) and (−0.17, 0.14, 0) relative to the focus,
+with radii of 0.65 and 0.50. Adjust the placement for your scene. A focus
+that points into empty space cannot move visible splats.
+
+Press Play. The default `Sequence` repeats every 12 seconds.
+
+| Time | Input | Expected response |
+| --- | --- | --- |
+| 0–3 s | Bass, mid, high for one second each | One color at a time, no motion |
+| 3–6 s | A beat every 0.5 s | Motion at the focus over a slower color change |
+| 6–9 s | Alternating hits | One region expands, the other contracts |
+| 9–11 s | Paired hits 40 ms apart | Both movements overlap |
+| 11–12 s | Silence | No tint or movement |
+
+Choose an individual band or motion program for isolation. The standalone
+motion programs send no tint. `Silence` leaves the response armed. The
+clock uses unscaled time and samples only the current value after a stall.
+It never plays sound. Switching the source, losing focus or pausing clears
+the test input. `Restart()` starts the sequence again. `SampleAt(seconds)`
+evaluates a test frame immediately. Automatic playback continues on the
+next update.
+
+When your game is ready, select `Game` or switch once from code. Send
+all four normalized levels every update on Unity's main thread before
+drawing, including zero on release.
+
+```csharp
+// At handover
+simulator.Source = ScanSignalDemo.Program.Game;
+
+// Each update
+bool accepted = simulator.SubmitGameFrame(low, mid, high, beat);
+```
+
+With a single volume envelope, choose a color channel, for example
+`SubmitGameFrame(level, 0, 0, beat)`. `accepted` indicates receipt.
+Check the renderer's `QuestPulseReady` after submission to assess motion.
+Selecting `Game` prevents simulated values from overwriting the submitted
+frame. Disabling the component clears its input and restores the previous
+color and motion routes. For direct use without the simulator, use the
+same four inputs with `SplatAudioResponse.SetFrame` below.
+
+The [simulator checks](Checks/ScanSignalDemoChecks.cs) use Unity Play Mode
+with the three scripts above. They cover release boundaries, silence,
+source changes and sample counts at 72 and 90 Hz. These are input tests,
+independent of headset rendering speed.
 
 ## When the game already has band levels
 
-Skip the two scripts. Add `SplatAudioResponse` to a packed scan with
+For direct input, skip all optional sample components. Add `SplatAudioResponse` to a packed scan with
 `BaseRendererSplatXR`. Assign the hit marker as `focus`. On the Unity main
 thread, before drawing, submit normalized values from 0 to 1.
 

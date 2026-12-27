@@ -197,6 +197,14 @@ namespace SplatXR
 
         private bool SupportsHit(QuestLocalPulse hit, float scale, bool interior, in View view)
         {
+            if (interior && publishedView.Motion.Kind == Effect.LocalPulse &&
+                publishedView.CanFinishTransition(view))
+            {
+                // Both views use expanded live culling. For a small step we
+                // can use the published guard, but never assume that the
+                // new eye's interior is also present in the previous order.
+                return publishedView.CoversLiveGuard(hit, scale, pulsePlanes);
+            }
             if (interior)
                 return (publishedView.Motion.Kind == Effect.Static || publishedView.Motion.Kind == Effect.LocalPulse) &&
                     publishedView.CoversPulse(hit, scale, true, pulsePlanes);
@@ -761,6 +769,16 @@ namespace SplatXR
                 (pulse.Inside(Left, Matrix, scale, keep, scratch) ||
                  (Stereo && pulse.Inside(Right, Matrix, scale, keep, scratch)));
 
+            public bool CoversLiveGuard(QuestLocalPulse hit, float scale, Plane[] scratch)
+            {
+                if (Crop || Detail != null) return false;
+                // The ordinary limits are guaranteed even for a predicted
+                // turn. Do not rely on its additional, directional margin.
+                Vector4 limits = default(QuestTurn).Limits(default, false);
+                return hit.Inside(QuestTurn.Expand(Left, limits), Matrix, scale, false, scratch) ||
+                    (Stereo && hit.Inside(QuestTurn.Expand(Right, limits), Matrix, scale, false, scratch));
+            }
+
             public float TwistWeight(QuestLocalPulse pulse, float scale, Plane[] scratch)
             {
                 if (Crop || Detail != null) return 0f;
@@ -880,7 +898,7 @@ namespace SplatXR
             bool stabilizeLod = false, int filterReferenceHeight = 0, bool correctSplatShape = false,
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
             QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0,
-            QuestLocalPulse secondPulse = default, bool blendLod = false)
+            QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default)
         {
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
@@ -974,7 +992,16 @@ namespace SplatXR
             bool interior = insideFirst && (!dual || insideSecond);
             // A second target can ask for expansion without revoking
             // the padded live coverage of the first one (in either slot).
-            keepInteriorPulse = insideFirst || insideSecond;
+            if (canReuse && hasView && lastView.Motion.Kind == Effect.LocalPulse &&
+                pulseRegion.Contains(gamePulse) && (!dual || pulseRegion.Contains(secondPulse)))
+            {
+                // A short hit can fit on screen even when the resting focus
+                // crosses an edge. Don't drop and rebuild its expanded order
+                // on every beat. Release it once the focus itself fits.
+                keepInteriorPulse = view.CoversPulse(pulseRegion, materialScale, keepInteriorPulse, pulsePlanes);
+                interior &= keepInteriorPulse;
+            }
+            else keepInteriorPulse = insideFirst || insideSecond;
             var drawMotion = localPulse ? new Motion(Effect.LocalPulse) : motion;
             float drawPadding = localPulse ? view.Padding + drawMotion.PulsePadding(model) : view.Padding;
             // Twist stays on live static selection. At the edge the effect

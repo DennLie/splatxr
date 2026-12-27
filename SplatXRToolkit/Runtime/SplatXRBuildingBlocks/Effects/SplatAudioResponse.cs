@@ -295,6 +295,11 @@ namespace SplatXR
         internal QuestLocalPulse CurrentSecondPulse =>
             PulseFrameActive && !paused && !LostTarget ? secondHit : default;
 
+        // Preserve the usual selection footprint while a one-frame hand
+        // override is active. The renderer still tests each real hit separately.
+        internal QuestLocalPulse CurrentPulseRegion =>
+            PulseFrameActive && !twist && !paused && !LostTarget ? PulseAt(Point) : default;
+
         private Vector3 Point => focus ? focus.position : transform.position;
 
         // A game can move the target or disarm motion before Update.

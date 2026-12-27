@@ -502,7 +502,8 @@ namespace SplatXR
                 questAdaptiveBudget && target.LodActive ? QuestDisplayTiming.LastFrame() : default,
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
-                questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod);
+                questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod,
+                SignalSource ? SignalSource.CurrentPulseRegion : default);
         }
 
         private void Update()
