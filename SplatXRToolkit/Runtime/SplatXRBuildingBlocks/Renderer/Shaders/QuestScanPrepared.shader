@@ -2,6 +2,7 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
 {
     SubShader
     {
+        Tags { "SplatXRProjectionLayout" = "2" }
         Pass
         {
             // Isolated, transparent scan only. Each eye was already depth-clipped.
@@ -50,10 +51,9 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
                 #endif
                 uint row = i * 4u;
                 uint4 meta = _SplatProjected[row + 3u];
-                float4 flags = UnpackPair(meta.zw);
-                float support = eye == 0 ? flags.x : flags.y;
-                float trim = abs(support);
-                UNITY_BRANCH if (trim == 0.0) return o;
+                uint state = meta.w >> (24u + 2u * eye);
+                UNITY_BRANCH if ((state & 1u) == 0u) return o;
+                float trim = asfloat(meta.z);
 
                 float4 centers = asfloat(_SplatProjected[row]);
                 float2 origin = eye == 0 ? centers.xy : centers.zw;
@@ -62,11 +62,12 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
                 float2 projected = axes.xy * corner.x + axes.zw * corner.y;
                 o.vpositionScaled = sqrt(8.0) * corner;
                 o.colorOpacity = UnpackPair(meta.xy);
-                o.coverage = flags.z;
+                // Reverse the lossless coverage bias in QuestScanProjection.compute.
+                o.coverage = asfloat((meta.w & 0x00ffffffu) + 0x3f800000u);
 
-                // Negative support means center and axes are already in scan pixels.
+                // Without bit 1, center and axes are already in scan pixels.
                 float2 warped = origin + projected;
-                UNITY_BRANCH if (support > 0.0)
+                UNITY_BRANCH if ((state & 2u) != 0u)
                 {
                     float2 drop = (_SplatScanRaster.xy - _SplatScanRaster.zw) / (_SplatScanRaster.xy - 352.0);
                     float2 outside = max(abs(origin) - 160.0, 0.0);

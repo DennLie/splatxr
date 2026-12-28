@@ -1,16 +1,16 @@
 // Optional isolated scan path. The probe and the final scan share an XR view.
 // Each kernel uses the same packed records, fade ranges and field functions
 // as its vertex fallback in SplatXRProjection.cginc.
-#pragma kernel SplatXRProjectBase
-#pragma kernel SplatXRProjectFlow SPLATXR_FIELD_FLOW
-#pragma kernel SplatXRProjectCells SPLATXR_FIELD_CELLS
-#pragma kernel SplatXRProjectOrbit SPLATXR_FIELD_ORBIT
-#pragma kernel SplatXRProjectBurst SPLATXR_FIELD_BURST
-#pragma kernel SplatXRProjectBasePaged SPLATXR_PAGED
-#pragma kernel SplatXRProjectFlowPaged SPLATXR_FIELD_FLOW SPLATXR_PAGED
-#pragma kernel SplatXRProjectCellsPaged SPLATXR_FIELD_CELLS SPLATXR_PAGED
-#pragma kernel SplatXRProjectOrbitPaged SPLATXR_FIELD_ORBIT SPLATXR_PAGED
-#pragma kernel SplatXRProjectBurstPaged SPLATXR_FIELD_BURST SPLATXR_PAGED
+#pragma kernel SplatXRProjectV2Base
+#pragma kernel SplatXRProjectV2Flow SPLATXR_FIELD_FLOW
+#pragma kernel SplatXRProjectV2Cells SPLATXR_FIELD_CELLS
+#pragma kernel SplatXRProjectV2Orbit SPLATXR_FIELD_ORBIT
+#pragma kernel SplatXRProjectV2Burst SPLATXR_FIELD_BURST
+#pragma kernel SplatXRProjectV2BasePaged SPLATXR_PAGED
+#pragma kernel SplatXRProjectV2FlowPaged SPLATXR_FIELD_FLOW SPLATXR_PAGED
+#pragma kernel SplatXRProjectV2CellsPaged SPLATXR_FIELD_CELLS SPLATXR_PAGED
+#pragma kernel SplatXRProjectV2OrbitPaged SPLATXR_FIELD_ORBIT SPLATXR_PAGED
+#pragma kernel SplatXRProjectV2BurstPaged SPLATXR_FIELD_BURST SPLATXR_PAGED
 
 #define SPLATXR_BASE_PROJECTION
 #define SPLATXR_BUFFERED
@@ -31,7 +31,7 @@ struct Footprint
 {
     float2 center;
     float4 axes;
-    float support;
+    uint state; // bit 0 visible, bit 1 still needs the nonlinear fit
 };
 
 uint2 PackPair(float4 values)
@@ -40,12 +40,16 @@ uint2 PackPair(float4 values)
     return word.xz | (word.yw << 16);
 }
 
-void SavePair(uint row, Footprint left, Footprint right, float4 rgba, float coverage)
+void SavePair(uint row, Footprint left, Footprint right, float4 rgba, float coverage, float trim)
 {
     _SplatProjected[row] = asuint(float4(left.center, right.center));
     _SplatProjected[row + 1u] = asuint(left.axes);
     _SplatProjected[row + 2u] = asuint(right.axes);
-    _SplatProjected[row + 3u] = uint4(PackPair(rgba), PackPair(float4(left.support, right.support, coverage, 0.0)));
+    // The cutoff depends on alpha and proxy density alone. Both eyes use
+    // the same float. Coverage in [1,3] spans at most 0xC00000 float codes
+    // above 1.0, leaving the high byte for two independent clipping states.
+    uint bits = (asuint(coverage) - 0x3f800000u) | (left.state << 24u) | (right.state << 26u);
+    _SplatProjected[row + 3u] = uint4(PackPair(rgba), asuint(trim), bits);
 }
 
 float4 EyeColumn(uint column, uint eye)
@@ -107,8 +111,9 @@ void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, f
     float2 sqRadius = (ax * ax + ay * ay) * (trim * trim);
     float2 outer = max(0.0, ab - 164.0);
     float inner = 12.0 + 2.0 * (160.0 - side);
-    // Expand the uncertain region past the half precision support rounding.
+    // Include a guard around the transition between the two raster regions.
     const float guard = 1.003;
+    uint state = 3u;
     float2 upper = guard * guard * sqRadius;
     if (any(upper < outer * outer) ||
         (side <= 160.0 && (ab.x >= ab.y ? upper.x : upper.y) <= inner * inner))
@@ -126,11 +131,11 @@ void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, f
         if (any(ceil(lo - 0.5) > floor(hi - 0.5))) return;
         ax *= slope;
         ay *= slope;
-        trim = -trim;
+        state = 1u;
     }
     result.center = origin;
     result.axes = float4(ax, ay);
-    result.support = trim;
+    result.state = state;
 }
 
 void ProjectScan(uint i)
@@ -144,7 +149,7 @@ void ProjectScan(uint i)
     Footprint empty = (Footprint)0;
     UNITY_BRANCH if (alpha < 1.0 / 255.0)
     {
-        SavePair(row, empty, empty, 0.0, 0.0);
+        SavePair(row, empty, empty, 0.0, 1.0, 0.0);
         return;
     }
     float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
@@ -167,9 +172,9 @@ void ProjectScan(uint i)
     ProjectEye(left, 0, world, factor, trim);
     ProjectEye(right, _SplatProjectionEyes - 1u, world, factor, trim);
 #endif
-    UNITY_BRANCH if (left.support == 0.0 && right.support == 0.0)
+    UNITY_BRANCH if ((left.state | right.state) == 0u)
     {
-        SavePair(row, empty, empty, 0.0, 0.0);
+        SavePair(row, empty, empty, 0.0, 1.0, 0.0);
         return;
     }
     // Preserve the full ellipse through each old/new LoD crossfade.
@@ -190,35 +195,35 @@ void ProjectScan(uint i)
         color = SplatInkResult(color, rgb, FieldColor(rgb, y, guard, field.ink));
     }
 #endif
-    SavePair(row, left, right, float4(color, alpha), coverage);
+    SavePair(row, left, right, float4(color, alpha), coverage, trim);
 }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectBase(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2Base(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectFlow(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2Flow(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectCells(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2Cells(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectOrbit(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2Orbit(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectBurst(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2Burst(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectBasePaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2BasePaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectFlowPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2FlowPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectCellsPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2CellsPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectOrbitPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2OrbitPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
 
 [numthreads(64, 1, 1)]
-void SplatXRProjectBurstPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+void SplatXRProjectV2BurstPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }

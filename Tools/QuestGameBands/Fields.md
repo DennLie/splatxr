@@ -175,8 +175,14 @@ columns to a 9 × 1 floating point array with a slice per eye. A compute
 pass projects the list using the two sets of matrices, even when the eye
 directions differ. It reads no pixels back to the CPU. Per-eye clipping,
 the Gaussian falloff, the sorted order and the full-size composite remain
-part of drawing. Color and support values in the intermediate buffer use
-half precision. Check quality and frame times on the target device.
+part of drawing. Both eyes use the same full-precision trim value. Clipping
+and the warp at the edge of the focus region are per eye. Proxy coverage
+is stored losslessly. The intermediate RGBA values use half precision.
+Check quality and frame times on the target device.
+
+Update the projection compute and display shader assets together. The
+renderer checks the kernel names and the display shader's layout tag
+before using the buffer. With older assets it keeps the vertex path.
 
 The path requires Vulkan or D3D11, a linear built-in forward renderer,
 a packed scan with dense proxies and edge trimming, and an isolated
