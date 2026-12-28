@@ -138,13 +138,26 @@ namespace SplatXR
         /// prepared fragments. This sparse effect control does not test occlusion or physics.
         /// </summary>
         public bool TryFindFieldAnchor(Ray aim, float minRange, float maxRange, float halfAngleDegrees,
-            out Vector3 anchor, out int sourceIndex)
+            out Vector3 anchor, out int sourceIndex) =>
+            TryFindFieldAnchor(aim, minRange, maxRange, halfAngleDegrees, null, out anchor, out sourceIndex);
+
+        /// <summary>
+        /// Optionally filter candidate points before choosing the closest direction.
+        /// The predicate receives scan-local positions. It is called synchronously, only
+        /// for potential improvements. Cache it across frames and do not modify the scene
+        /// while it runs. A null predicate accepts the full cone.
+        /// </summary>
+        public bool TryFindFieldAnchor(Ray aim, float minRange, float maxRange, float halfAngleDegrees,
+            Predicate<Vector3> eligible, out Vector3 anchor, out int sourceIndex)
         {
             anchor = default;
             sourceIndex = -1;
             if (IsLoading || Current?.Fragments == null) return false;
-            int slot = Current.Fragments.FindAnchor(Centers, aim, minRange, maxRange, halfAngleDegrees);
-            if (!TryGetSourceIndex(slot, out sourceIndex)) return false;
+            var fragments = Current.Fragments;
+            int slot = fragments.FindAnchor(Centers, aim, minRange, maxRange, halfAngleDegrees, eligible);
+            // Game code may have cancelled the active selection inside the filter.
+            if (IsLoading || Current?.Fragments != fragments || !TryGetSourceIndex(slot, out sourceIndex))
+                return false;
             anchor = Centers[slot];
             return true;
         }

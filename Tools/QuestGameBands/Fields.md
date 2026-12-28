@@ -128,6 +128,13 @@ a prepared grid or when no candidate qualifies. Do not retain the old
 source index across a change of scene. The controller does not need to
 remain tracked once a placement has been confirmed.
 
+To reject targets close to the headset or outside the view, pass a cached
+`Predicate<Vector3>` before the two `out` arguments. The filter receives
+scan-local centers and runs synchronously on potential improvements only.
+A rejected point leaves other candidates in the cone eligible. This matters
+when the controller is held close to the body. Keep the filter free of scene
+changes and use the same test again on release.
+
 All query values are in the loaded scan before material scale. Do not
 mirror X a second time. For a positive uniform material scale other than
 one, divide the local ray origin and local ranges by that scale. Multiply

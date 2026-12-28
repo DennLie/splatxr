@@ -160,6 +160,25 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void IneligibleCandidateCannotHideAValidMusicAnchorBehindIt()
+        {
+            // The hand is retracted. Both points clear the controller, but the
+            // closest point is inside the near fade of the headset.
+            var aim = new Ray(new Vector3(.25f, -.2f, .15f), Vector3.forward);
+            var positions = new[] { new Vector3(.25f, -.2f, 1.1f), new Vector3(.35f, -.2f, 2.1f) };
+            QuestFieldFragments.Collect(positions, 2, Vector3.zero, out var targets);
+            CollectionAssert.AreEquivalent(new[] { 0, 1 }, targets);
+            Assert.AreEqual(0, QuestFieldFragments.Find(targets, positions, aim, .9f, 18, 7));
+            bool Visible(Vector3 p) => p.sqrMagnitude >= 1.25f * 1.25f;
+            foreach (var order in new[] { new[] { 0, 1 }, new[] { 1, 0 } })
+            {
+                Assert.AreEqual(1, QuestFieldFragments.Find(order, positions, aim, .9f, 18, 7, Visible));
+                Assert.AreEqual(-1, QuestFieldFragments.Find(order, positions, aim, .9f, 18, 2, Visible));
+                Assert.AreEqual(-1, QuestFieldFragments.Find(order, positions, aim, .9f, 18, 7, _ => false));
+            }
+        }
+
+        [Test]
         public void InvalidFieldAimNeverPublishesAnAnchor()
         {
             var centers = new[] { Vector3.forward };

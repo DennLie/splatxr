@@ -2118,7 +2118,22 @@ namespace SplatXR.Tests
                 .8f, 8, 3, out hit, out source));
             Assert.AreEqual(Vector3.zero, hit);
             Assert.AreEqual(-1, source);
-            library.ClearFieldFragments();
+            var straight = new Ray(Vector3.zero, Vector3.forward);
+            Assert.IsTrue(library.TryFindFieldAnchor(straight, .8f, 8, 20, p => p.x < -.5f,
+                out hit, out source));
+            Assert.AreEqual(1, source);
+            Assert.AreEqual(new Vector3(-.6f, 0, 2), hit);
+            Assert.IsFalse(library.TryFindFieldAnchor(straight, .8f, 8, 20, p => p.z > 3,
+                out hit, out source));
+            Assert.AreEqual(Vector3.zero, hit);
+            Assert.AreEqual(-1, source);
+            Assert.IsFalse(library.TryFindFieldAnchor(straight, .8f, 8, 20, p =>
+            {
+                library.ClearFieldFragments();
+                return true;
+            }, out hit, out source), "retired fragments cannot publish a result");
+            Assert.AreEqual(Vector3.zero, hit);
+            Assert.AreEqual(-1, source);
             Assert.IsFalse(Aim(out _, out _));
             Assert.AreEqual(2, library.PrepareFieldFragments(shader, Vector3.zero));
             library.LoadScene(green);

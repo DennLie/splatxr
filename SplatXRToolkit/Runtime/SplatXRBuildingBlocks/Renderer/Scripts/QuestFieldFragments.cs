@@ -85,13 +85,14 @@ namespace SplatXR
             return result;
         }
 
-        internal int FindAnchor(Vector3[] centers, Ray aim, float minRange, float maxRange, float halfAngleDegrees) =>
-            Find(anchors, centers, aim, minRange, maxRange, halfAngleDegrees);
+        internal int FindAnchor(Vector3[] centers, Ray aim, float minRange, float maxRange, float halfAngleDegrees,
+            Predicate<Vector3> eligible) =>
+            Find(anchors, centers, aim, minRange, maxRange, halfAngleDegrees, eligible);
 
         // Query the finer grid of original points, excluding proxies and empty bins.
         // The ray can originate anywhere, including after walking away from entry.
         internal static int Find(int[] slots, Vector3[] centers, Ray aim, float minRange, float maxRange,
-            float halfAngleDegrees)
+            float halfAngleDegrees, Predicate<Vector3> eligible = null)
         {
             if (slots == null || centers == null || !(minRange >= 0 && maxRange >= minRange) ||
                 !float.IsFinite(maxRange * maxRange) || !(halfAngleDegrees >= 0 && halfAngleDegrees < 90) ||
@@ -112,6 +113,7 @@ namespace SplatXR
                 float error = Vector3.Cross(offset, direction).sqrMagnitude / squared;
                 if (error < bestError || (error == bestError && squared < bestDistance))
                 {
+                    if (eligible != null && !eligible(centers[slot])) continue;
                     best = slot;
                     bestError = error;
                     bestDistance = squared;
