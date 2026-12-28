@@ -15,7 +15,8 @@ namespace SplatXR
     // uses display-encoded RGB for alpha blending, like the source viewer.
     internal sealed class QuestScanPass : IDisposable
     {
-        private const CameraEvent Stage = CameraEvent.BeforeForwardAlpha;
+        private const CameraEvent Stage = QuestCameraBuffers.Stage;
+        private int attachedCount;
         private const string CompositeName = "Hidden/SplatXR/QuestScanComposite";
         private static readonly int LayerId = Shader.PropertyToID("_SplatXRScanLayer");
         private static readonly int EncodedId = Shader.PropertyToID("_SplatEncodedScan");
@@ -28,7 +29,12 @@ namespace SplatXR
 
         private Camera attached;
         private QuestFieldFragments queuedPieces;
+        // A portal can replace the lens after Update. Retain the inputs for
+        // this frame only, so the vertex fallback can be queued in PreCull.
+        private (int layer, Mesh mesh, Material material, MaterialPropertyBlock properties,
+            int instances, int side, MaterialPropertyBlock flight, bool warmup) fallback;
         internal bool PreparedFlight { get; private set; }
+        internal bool PreparedProjection { get; private set; }
         private CommandBuffer commands;
         private Material composite;
         private int frame;
@@ -96,7 +102,8 @@ namespace SplatXR
 
         public bool Queue(Camera camera, Shader shader, int layer, Mesh mesh, Material material,
             MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0, QuestFieldFragments pieces = null,
-            MaterialPropertyBlock warmup = null)
+            MaterialPropertyBlock flight = null, bool warmup = false, QuestScanProjection projection = null,
+            GraphicsBuffer order = null, int fieldFamily = -1)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -111,7 +118,7 @@ namespace SplatXR
                 else composite.shader = shader;
             }
 
-            commands ??= new CommandBuffer { name = "SplatXR scan colors" };
+            commands ??= QuestCameraBuffers.Create("SplatXR scan colors");
             commands.Clear();
             int slice = camera.stereoEnabled ? RenderTargetIdentifier.AllDepthSlices : 0;
             var target = new RenderTargetIdentifier(BuiltinRenderTextureType.CameraTarget, 0, CubemapFace.Unknown, slice);
@@ -141,10 +148,11 @@ namespace SplatXR
             }
             // The flight has no dependency on the eye matrices or the scan
             // color target. Finish it once before either eye starts drawing.
-            var flight = warmup ?? properties;
             bool prepared = pieces != null && pieces.PrepareFlight(commands, flight);
             // Never route an idle request through the visible vertex fallback.
-            if (warmup != null && !prepared) pieces = null;
+            if (warmup && !prepared) pieces = null;
+            bool projected = isolated && projection != null && projection.Record(commands, camera, desc,
+                material, properties, order, fieldFamily);
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
@@ -152,7 +160,8 @@ namespace SplatXR
             properties.SetFloat(EncodedId, 1f);
             try
             {
-                commands.DrawMeshInstancedProcedural(mesh, 0, material, 0, instances, properties);
+                commands.DrawMeshInstancedProcedural(mesh, 0, projected ? projection.Draw : material,
+                    0, instances, properties);
             }
             finally { properties.SetFloat(EncodedId, 0f); }
             commands.SetRenderTarget(target);
@@ -161,16 +170,20 @@ namespace SplatXR
             // A late camera target change must discard both draws.
             pieces?.Queue(commands, flight, prepared);
             commands.ReleaseTemporaryRT(LayerId);
-            if (attached != camera || camera.commandBufferCount == 0)
+            if (attached != camera || !QuestCameraBuffers.Contains(camera, commands, ref attachedCount))
             {
                 Detach();
                 camera.AddCommandBuffer(Stage, commands);
                 attached = camera;
+                attachedCount = camera.commandBufferCount;
                 Camera.onPreCull += Expire;
             }
             focusedSize = isolated ? new Vector2Int(layerDesc.width, layerDesc.height) : default;
             QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
             PreparedFlight = prepared;
+            PreparedProjection = projected;
+            fallback = projected ? (layer, mesh, material, properties, instances, isolatedScanSide,
+                flight, warmup) : default;
             frame = Time.frameCount;
             layerMask = 1 << layer;
             destination = camera.targetTexture;
@@ -188,16 +201,27 @@ namespace SplatXR
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
+            else if (camera == attached && PreparedProjection && !QuestScanProjection.Compatible(camera))
+            {
+                var draw = fallback;
+                if (!draw.material || !draw.mesh || !composite ||
+                    !Queue(camera, composite.shader, draw.layer, draw.mesh, draw.material, draw.properties,
+                        draw.instances, draw.side, queuedPieces, draw.flight, draw.warmup))
+                    Detach();
+            }
         }
 
         public void Detach()
         {
             if (ReferenceEquals(attached, null)) return;
             Camera.onPreCull -= Expire;
-            if (attached && attached.commandBufferCount > 0) attached.RemoveCommandBuffer(Stage, commands);
+            if (attached && QuestCameraBuffers.Contains(attached, commands, ref attachedCount))
+                attached.RemoveCommandBuffer(Stage, commands);
             QuestFieldFragments.TrackDraw(ref queuedPieces, null);
             attached = null;
             PreparedFlight = false;
+            PreparedProjection = false;
+            fallback = default;
             destination = null;
             focusedSize = default;
         }

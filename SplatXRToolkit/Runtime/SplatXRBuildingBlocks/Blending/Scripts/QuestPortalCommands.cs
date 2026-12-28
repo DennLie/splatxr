@@ -4,11 +4,42 @@ using UnityEngine.Rendering;
 
 namespace SplatXR
 {
+    // Other game effects can keep a camera's buffer count positive after
+    // Unity clears this stage. Inspect the array only when that count changes.
+    internal static class QuestCameraBuffers
+    {
+        internal const CameraEvent Stage = CameraEvent.BeforeForwardAlpha;
+
+        private static int sequence;
+
+        internal static CommandBuffer Create(string label) =>
+            new CommandBuffer { name = label + " #" + unchecked(++sequence) };
+
+        internal static bool Contains(Camera camera, CommandBuffer commands, ref int known)
+        {
+            int count = camera.commandBufferCount;
+            if (count > 0 && count == known) return true;
+            known = 0;
+            if (count == 0) return false;
+            // Unity can return fresh managed wrappers around the native
+            // commands. Compare the name assigned to this submission.
+            string label = commands.name;
+            foreach (var item in camera.GetCommandBuffers(Stage))
+                if (item.name == label)
+                {
+                    known = count;
+                    return true;
+                }
+            return false;
+        }
+    }
+
     // One draw per camera with the same sorted list and material properties.
     // The cameras own separate targets. Neither can see the other eye's draw.
     internal sealed class QuestPortalCommands : IDisposable
     {
-        private const CameraEvent Stage = CameraEvent.BeforeForwardAlpha;
+        private const CameraEvent Stage = QuestCameraBuffers.Stage;
+        private int leftCount, rightCount;
         private Camera left, right;
         private RenderTexture leftTarget, rightTarget;
         private CommandBuffer commands;
@@ -31,10 +62,12 @@ namespace SplatXR
         public bool Queued(Camera first, Camera second) =>
             frame == Time.frameCount && left == first && right == second &&
             Valid(left, leftTarget, mask) && Valid(right, rightTarget, mask) &&
-            first.commandBufferCount > 0 && second.commandBufferCount > 0 && Ordered(first, second);
+            Ordered(first, second) && QuestCameraBuffers.Contains(first, commands, ref leftCount) &&
+            QuestCameraBuffers.Contains(second, commands, ref rightCount);
 
         public bool Queue(Camera first, Camera second, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances, QuestFieldFragments pieces = null)
+            MaterialPropertyBlock properties, int instances, QuestFieldFragments pieces = null,
+            MaterialPropertyBlock flight = null)
         {
             int layerMask = 1 << layer;
             if (!first || !second || first == second ||
@@ -47,18 +80,21 @@ namespace SplatXR
 
             try
             {
-                commands ??= new CommandBuffer { name = "SplatXR portal splats" };
+                commands ??= QuestCameraBuffers.Create("SplatXR portal splats");
                 commands.Clear();
                 commands.DrawMeshInstancedProcedural(mesh, 0, material, 0, instances, properties);
-                pieces?.Queue(commands, properties);
+                pieces?.Queue(commands, flight);
                 if (left != first || right != second ||
-                    first.commandBufferCount == 0 || second.commandBufferCount == 0)
+                    !QuestCameraBuffers.Contains(first, commands, ref leftCount) ||
+                    !QuestCameraBuffers.Contains(second, commands, ref rightCount))
                 {
                     Detach();
                     first.AddCommandBuffer(Stage, commands);
                     left = first;
+                    leftCount = left.commandBufferCount;
                     second.AddCommandBuffer(Stage, commands);
                     right = second;
+                    rightCount = right.commandBufferCount;
                     Camera.onPreCull += Expire;
                 }
                 QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
@@ -87,8 +123,10 @@ namespace SplatXR
         {
             if (ReferenceEquals(left, null) && ReferenceEquals(right, null)) return;
             Camera.onPreCull -= Expire;
-            if (left && left.commandBufferCount > 0) left.RemoveCommandBuffer(Stage, commands);
-            if (right && right.commandBufferCount > 0) right.RemoveCommandBuffer(Stage, commands);
+            if (left && QuestCameraBuffers.Contains(left, commands, ref leftCount))
+                left.RemoveCommandBuffer(Stage, commands);
+            if (right && QuestCameraBuffers.Contains(right, commands, ref rightCount))
+                right.RemoveCommandBuffer(Stage, commands);
             QuestFieldFragments.TrackDraw(ref queuedPieces, null);
             left = right = null;
             leftTarget = rightTarget = null;

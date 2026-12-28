@@ -142,6 +142,57 @@ for the queued scan. `PreparedFlight` and `FragmentCount` still refer to
 active animation. A queued warmup does not guarantee that the camera
 presented that frame or that a driver will keep all state resident.
 
+## Optional projection of both eyes
+
+An isolated scan can evaluate each entry once and store both screen
+ellipses before drawing its quads. This works independently of the flight
+mesh. Keep explicit references to **QuestScanEyes.shader**,
+**QuestScanProjection.compute** and **QuestScanPrepared.shader** in the
+player. For example, on a component with these three serialized fields,
+call the method once after a successful load has finished.
+
+```csharp
+[SerializeField] Shader eyeShader, projectedShader;
+[SerializeField] ComputeShader projectionShader;
+
+bool PreparePair(QuestSceneLibrary library)
+{
+    // Allow up to 400,000 entries and 80 simultaneous transition entries.
+    return library.PrepareScanProjection(eyeShader, projectionShader, projectedShader, 400080);
+}
+```
+
+A successful call enables the path for the current scan. Size the buffer
+for the physical list, including any pairs used to fade between detail
+levels. It takes 64 bytes per entry (24.42 MiB in the example), independent
+of the source scan size. Replacing the scan releases its resources. Setting
+`library.UseScanProjection = false` keeps the allocation and switches
+back on the next submission. Setting it to true reuses the allocation.
+A second preparation for the same scan returns false.
+
+For each eligible submission the camera records its projection and view
+columns to a 9 × 1 floating point array with a slice per eye. A compute
+pass projects the list using the two sets of matrices, even when the eye
+directions differ. It reads no pixels back to the CPU. Per-eye clipping,
+the Gaussian falloff, the sorted order and the full-size composite remain
+part of drawing. Color and support values in the intermediate buffer use
+half precision. Check quality and frame times on the target device.
+
+The path requires Vulkan or D3D11, a linear built-in forward renderer,
+a packed scan with dense proxies and edge trimming, and an isolated
+focused scan without shared camera depth. Keep the existing scan
+composite assigned and set `questIsolatedScanSide` below both target
+dimensions, for example 704 for 1042 × 1092. Use isolation only when the
+scan can safely ignore all opaque scene depth. Portals, a cropped list,
+temporary coverage, custom color controls, directional colors, local
+hits, sphere shadows, thin-splat filtering and corrected shape rendering
+continue to use the other paths. All 24 ordinary fields can use the
+prepared projection. A compatible view and list are checked again on
+each submission. Exceeding capacity keeps the whole list on the vertex
+path. `QuestSubmission.PreparedProjection` reports what was queued.
+A subsequent camera change can cancel that submission or switch to
+vertex drawing before culling.
+
 ## Place a field with a controller
 
 The same preparation builds a finer grid for pointing. It holds at most
@@ -200,17 +251,19 @@ Changing the palette preserves the choice. This option is inert in
 silence and in the 11 programs that move only the splats.
 
 The range and opacity tests still apply to the point. In particular,
-an accent fades out within 1.58 metres of the order eye and disappears
+an accent fades out within 1.58 metres of the current view position and disappears
 at 0.95 metres. A point close to the controller can be closer still to
 the viewer. Show a distance cue if direct feedback is essential.
 
 ## Spatial limits and selection
 
-The vertex shader maps centers back to their original distance from the
+The field maps centers back to their original distance from the
 published sort eye. The displacement before radial reprojection is bounded
 by 9 percent of that distance and 0.45 world units. Motion fades near the
-viewer and at the edge of the selected view. The extra mesh has independent
-flight bounds. Neither path drives the camera.
+viewer and at the edge of the current shared view. This edge fade follows
+the head even while the next selection is pending. The unsorted flight
+mesh also uses the current head position and has independent flight bounds.
+Neither path drives the camera.
 
 The shared order remains an approximation for each individual eye. Smooth
 waves and the vortex transform local axes. Piecewise motion and spatial

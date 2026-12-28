@@ -57,6 +57,8 @@ namespace SplatXR
         public readonly int FragmentCount;
         /// <summary>A shared GPU calculation for the flying pieces was queued before the scan.</summary>
         public readonly bool PreparedFlight;
+        /// <summary>The isolated scan queued one shared projection of its splats for this camera.</summary>
+        public readonly bool PreparedProjection;
         /// <summary>One dormant flight was queued during loading. It contributes no visible pieces.</summary>
         public readonly bool FlightWarmup;
         public readonly bool GameTwist;
@@ -68,7 +70,7 @@ namespace SplatXR
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
             bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
             bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0,
-            bool preparedFlight = false)
+            bool preparedFlight = false, bool preparedProjection = false)
         {
             Frame = frame;
             Passes = passes;
@@ -80,6 +82,7 @@ namespace SplatXR
             GameWave = gameWave;
             GameField = gameField;
             FragmentCount = fragmentCount;
+            PreparedProjection = scanPass && preparedProjection;
             PreparedFlight = preparedFlight && scanPass && fragmentCount > 0;
             FlightWarmup = preparedFlight && scanPass && fragmentCount == 0 && gameField == QuestFieldPattern.Off;
             GameMotionGain = gameMotionGain;
@@ -154,6 +157,7 @@ namespace SplatXR
         private static readonly ProfilerMarker UploadMarker = new ProfilerMarker("SplatXR.Quest.UploadOrder");
         private static readonly ProfilerMarker DrawMarker = new ProfilerMarker("SplatXR.Quest.Submit");
         private readonly MaterialPropertyBlock properties = new MaterialPropertyBlock();
+        private MaterialPropertyBlock flightProperties;
         private readonly Plane[] left = new Plane[6], right = new Plane[6];
         private readonly GraphicsBuffer[] orders = new GraphicsBuffer[2];
         private QuestSplatSelection selection;
@@ -269,6 +273,14 @@ namespace SplatXR
         }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
+        internal QuestScanProjection Projection { get; private set; }
+
+        internal bool PrepareScanProjection(Shader eyes, ComputeShader project, Shader display, int maxEntries)
+        {
+            if (!Ready || !Packed || Projection != null) return false;
+            Projection = QuestScanProjection.Create(eyes, project, display, pages, maxEntries);
+            return Projection != null;
+        }
         internal Vector2Int FocusedScanSize => scanPass?.FocusedSize ?? default;
         private QuestPortalCommands portalCommands;
 
@@ -928,9 +940,7 @@ namespace SplatXR
             return PulseHistory.Save;
         }
 
-        // Field variants have two optional radial hits. Always overwrite their uniforms,
-        // including the frame following a two-handed hit, to avoid replaying stale values.
-        private void BindField(in QuestSplatField field, Vector4 eye, float scale, bool first, bool second, in View view)
+        private static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field, Vector4 eye)
         {
             properties.SetVector(FieldOriginId, field.Origin);
             properties.SetVector(FieldSignalId, field.Signal);
@@ -939,19 +949,20 @@ namespace SplatXR
             properties.SetVector(FieldMidId, field.Mid);
             properties.SetVector(FieldWarmId, field.Warm);
             properties.SetVector(FieldEyeId, eye);
-            // Fade geometric motion before the edge of the published selection.
-            // Use one view for both eyes. Positions already include material scale.
-            // The same prepared order can cover many head rotations. Follow
-            // the validated current frusta, retaining the original sort eye.
-            bool prepared = displayedDetail != null && displayedDetail == view.Detail;
-            Matrix4x4 clip = prepared ? view.Left : publishedView.Left;
-            if (prepared ? view.Stereo : publishedView.Stereo)
-            {
-                Matrix4x4 right = prepared ? view.Right : publishedView.Right;
-                for (int i = 0; i < 16; ++i) clip[i] = (clip[i] + right[i]) * .5f;
-            }
-            properties.SetMatrix(FieldClipId, clip * (prepared ? view.Matrix : publishedView.Matrix) *
-                Matrix4x4.Scale(Vector3.one / scale));
+        }
+
+        // Field variants have two optional radial hits. Always overwrite their uniforms,
+        // including the frame following a two-handed hit, to avoid replaying stale values.
+        private void BindField(in QuestSplatField field, Vector4 eye, float scale, bool first, bool second, in View view)
+        {
+            SetFieldFrame(properties, field, eye);
+            // Use one current frustum for both eyes. A pending visibility
+            // update must not freeze the edge fade and then change the motion
+            // when the same IDs arrive. Keep radial distance at the sort eye.
+            Matrix4x4 clip = view.Left;
+            if (view.Stereo)
+                for (int i = 0; i < 16; ++i) clip[i] = (clip[i] + view.Right[i]) * .5f;
+            properties.SetMatrix(FieldClipId, clip * view.Matrix * Matrix4x4.Scale(Vector3.one / scale));
             if (!first)
             {
                 properties.SetVector(LocalPulseId, Vector4.zero);
@@ -1617,7 +1628,15 @@ namespace SplatXR
                     QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
                 if (pieces != null)
                 {
-                    pieces.Bind(properties, materialScale, gameColor.Field.Pattern, opacity, gameColor.Field.HasEmitter);
+                    // Neither flight path uses the sorted IDs. Retain the sort
+                    // eye for scan distances but move the mesh with the current
+                    // head pose, independently of when a new order is ready.
+                    if (!gameColor.Field.TryOrderEye(view.Matrix, view.Eye, materialScale, out var flightEye))
+                        flightEye = fieldEye;
+                    flightProperties ??= new MaterialPropertyBlock();
+                    SetFieldFrame(flightProperties, gameColor.Field, flightEye);
+                    flightProperties.SetMatrix(MatrixId, model);
+                    pieces.Bind(flightProperties, materialScale, gameColor.Field.Pattern, opacity, gameColor.Field.HasEmitter);
                     var bounds = renderParams.worldBounds;
                     bounds.Expand(4f);
                     renderParams.worldBounds = bounds;
@@ -1635,7 +1654,7 @@ namespace SplatXR
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                         AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave,
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0,
-                        scanPass && this.scanPass.PreparedFlight);
+                        scanPass && this.scanPass.PreparedFlight, scanPass && this.scanPass.PreparedProjection);
                 }
                 // Consume on the next submission, even if a live field or a fallback
                 // path supersedes the request. Never change the scan's own uniforms.
@@ -1645,8 +1664,15 @@ namespace SplatXR
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
+                    // Only the plain and field-only variants have equivalent compute kernels.
+                    // Keep the original material for hits, world lighting and every mixed path.
+                    var projection = trimEdges && denseProxies && !filterThinSplats && !correctSplatShape &&
+                        !view.Crop && !TemporaryCoverage && !directional && !shadow && !deform && !dual &&
+                        !wave && !colorOnly && gameColor.Tint.w <= 0f ? Projection : null;
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
-                        instances, isolatedScanSide, warmup == null ? pieces : Fragments, warmup))
+                        instances, isolatedScanSide, warmup == null ? pieces : Fragments,
+                        warmup ?? flightProperties, warmup != null,
+                        projection, orders[front], field ? gameColor.Field.Family : -1))
                     {
                         Record(1, true);
                         return;
@@ -1656,18 +1682,19 @@ namespace SplatXR
                 if (pair && queuePortal)
                 {
                     portalCommands ??= new QuestPortalCommands();
-                    if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances, pieces))
+                    if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties,
+                        instances, pieces, flightProperties))
                         Record(2, false);
                     return;
                 }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                pieces?.Draw(renderParams);
+                pieces?.Draw(renderParams, flightProperties);
                 Record(1, false);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
-                    pieces?.Draw(renderParams);
+                    pieces?.Draw(renderParams, flightProperties);
                     Record(2, false);
                 }
             }
@@ -1909,6 +1936,8 @@ namespace SplatXR
             // without blocking the main thread or writing to a replacement renderer.
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
+            Projection?.Dispose();
+            Projection = null;
             portalCommands?.Dispose();
             Fragments?.Dispose();
             Fragments = null;

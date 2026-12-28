@@ -18,6 +18,27 @@ struct SplatData
     uint4 blueOpacityL;
 };
 
+// Keep the legacy variance floor, but avoid subtracting the long variance
+// from a nearly equal eigenvalue. For a thin horizontal splat, rounding
+// that subtraction can otherwise rotate the footprint by a quarter turn.
+float2 PackedMajorAxis(float a, float b, float d, float halfTrace,
+                       out float major, out float minor)
+{
+    float delta = 0.5 * (a - d);
+    float gap2 = delta * delta + b * b;
+    float gap = sqrt(gap2);
+    float spread = max(sqrt(0.1), gap);
+    major = halfTrace + spread;
+    minor = halfTrace - spread;
+
+    // The footprint floor changes lengths only. Using it to derive an axis
+    // could rotate a subpixel splat as its width crossed the threshold.
+    // Choose the longer column of the actual covariance minus lambda_min I.
+    float2 axis = delta >= 0.0 ? float2(gap + delta, b) : float2(b, gap - delta);
+    float length2 = dot(axis, axis);
+    return length2 > 1e-20 ? axis * rsqrt(max(length2, 1e-20)) : float2(0.0, 1.0);
+}
+
 float3x3 unpackCholesky(uint3 pairs)
 {
     // Diagonal sign bits hold the shared exponent bin (see QuestSplatPacking).
@@ -781,6 +802,10 @@ v2f vert (appdata v)
     else
 #endif
     {
+#if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+        eigenVector1 = PackedMajorAxis(a, b, d, traceOver2, eigenValue1, eigenValue2);
+        if (eigenValue2 <= 0.0) return o;
+#else
         float D = a * d - b * b;
         float term2 = sqrt(max(0.1, traceOver2 * traceOver2 - D));
         eigenValue1 = traceOver2 + term2;
@@ -793,6 +818,7 @@ v2f vert (appdata v)
         // vector. Use the same horizontal axis as the exactly diagonal case.
         float length2 = dot(axis, axis);
         eigenVector1 = length2 > 1e-20 ? axis * rsqrt(max(length2, 1e-20)) : float2(1.0, 0.0);
+#endif
     }
     float2 eigenVector2 = float2(eigenVector1.y, -eigenVector1.x);
 

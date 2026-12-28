@@ -343,10 +343,11 @@ namespace SplatXR
             commands.DrawMesh(mesh, Matrix4x4.identity, prepared ? preparedMaterial : MaterialFor(properties),
                 Submesh(properties), 0, properties);
 
-        internal void Draw(RenderParams parameters)
+        internal void Draw(RenderParams parameters, MaterialPropertyBlock flight)
         {
-            parameters.material = MaterialFor(parameters.matProps);
-            Graphics.RenderMesh(parameters, mesh, Submesh(parameters.matProps), Matrix4x4.identity);
+            parameters.matProps = flight;
+            parameters.material = MaterialFor(flight);
+            Graphics.RenderMesh(parameters, mesh, Submesh(flight), Matrix4x4.identity);
         }
 
         // A library may replace the mesh after LateUpdate but before either

@@ -109,6 +109,30 @@ namespace SplatXR
         internal int? OriginalCount => sourceIds?.Length;
 
         /// <summary>
+        /// Opt into shared projection for this loaded scene's isolated, focused scan.
+        /// Call once after sceneChanged with QuestScanEyes, QuestScanProjection and
+        /// QuestScanPrepared. Allocates 64 bytes per entry. Allow room for LoD fades.
+        /// Oversized orders and unsupported settings keep the vertex path.
+        /// The scene owns the buffer. The caller retains the three assets.
+        /// </summary>
+        public bool PrepareScanProjection(Shader eyes, ComputeShader projection, Shader projected, int maxEntries) =>
+            !IsLoading && Current != null && Current.PrepareScanProjection(eyes, projection, projected, maxEntries);
+
+        /// <summary>
+        /// Request shared projection on the next compatible draw. The current recording
+        /// and allocation stay intact. See QuestSubmission.PreparedProjection for use.
+        /// </summary>
+        public bool UseScanProjection
+        {
+            get => Current?.Projection?.Enabled == true;
+            set
+            {
+                var ready = Current?.Projection;
+                if (ready != null) ready.Enabled = value;
+            }
+        }
+
+        /// <summary>
         /// Optionally build one reusable mesh of flying pieces for the current scan.
         /// Call once after sceneChanged, on the main thread. The entry point is in
         /// original scan units before the material scale. Zero means unavailable.

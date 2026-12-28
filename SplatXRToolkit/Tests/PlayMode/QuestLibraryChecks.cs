@@ -2238,6 +2238,629 @@ namespace SplatXR.Tests
         }
 
 #if UNITY_EDITOR
+        private static bool ProjectionBackend => SystemInfo.supportsComputeShaders &&
+            (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
+             SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D11);
+
+        private static ComputeShader LoadProjectionShader()
+        {
+            string path = UnityEditor.AssetDatabase.GUIDToAssetPath("df7104a321fe4977b634b76f242af262");
+            Assert.IsNotEmpty(path, "Missing the optional SplatXR projection compute asset.");
+            var compute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+            Assert.IsNotNull(compute);
+            return compute;
+        }
+
+        [Test]
+        public void ProjectionKernelsAndLateCameraColumnsPreserveSignedValues()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            var compute = LoadProjectionShader();
+            foreach (var group in new[] { "Base", "Flow", "Cells", "Orbit", "Burst" })
+            foreach (var layout in new[] { "", "Paged" })
+            {
+                string name = "SplatXRProject" + group + layout;
+                Assert.IsTrue(compute.HasKernel(name), name);
+                int kernel = compute.FindKernel(name);
+                Assert.IsTrue(compute.IsSupported(kernel), name);
+                compute.GetKernelThreadGroupSizes(kernel, out uint x, out uint y, out uint z);
+                Assert.AreEqual(64, x);
+                Assert.AreEqual(1, y);
+                Assert.AreEqual(1, z);
+            }
+            var eyeShader = Shader.Find("Hidden/SplatXR/QuestScanEyes");
+            var outputShader = Shader.Find("Hidden/SplatXR/QuestScanPrepared");
+            Assert.IsTrue(eyeShader && eyeShader.isSupported);
+            Assert.IsTrue(outputShader && outputShader.isSupported);
+            var capture = new Material(eyeShader);
+            var eyes = new RenderTexture(9, 1, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
+            {
+                dimension = TextureDimension.Tex2DArray, volumeDepth = 2,
+                filterMode = FilterMode.Point, useMipMap = false, autoGenerateMips = false
+            };
+            var read = new Texture2D(9, 1, TextureFormat.RGBAFloat, false, true);
+            using var commands = new CommandBuffer();
+            var prior = RenderTexture.active;
+            const CameraEvent stage = CameraEvent.BeforeForwardAlpha;
+            camera.enabled = false;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            try
+            {
+                Assert.IsTrue(eyes.Create());
+                commands.SetRenderTarget(new RenderTargetIdentifier(eyes, 0, CubemapFace.Unknown, 0));
+                commands.ClearRenderTarget(false, true, Color.magenta);
+                commands.DrawProcedural(Matrix4x4.identity, capture, 0, MeshTopology.Triangles, 54, 1);
+                commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+                camera.AddCommandBuffer(stage, commands);
+                // The same recording must read the pose at draw time, after it was queued.
+                for (int i = 0; i < 2; i++)
+                {
+                    camera.transform.SetPositionAndRotation(new Vector3(3.5f - 7 * i, -1.6f, .8f),
+                        Quaternion.Euler(13, 27 - 54 * i, -18));
+                    var projection = Matrix4x4.Perspective(63 + 11 * i, 1.21f, .09f, 85);
+                    projection.m02 = .13f * (1 - 2 * i);
+                    projection.m12 = -.07f;
+                    camera.projectionMatrix = projection;
+                    camera.Render();
+                    var device = GL.GetGPUProjectionMatrix(projection, true);
+                    Graphics.SetRenderTarget(eyes, 0, CubemapFace.Unknown, 0);
+                    read.ReadPixels(new Rect(0, 0, 9, 1), 0, 0, false);
+                    RenderTexture.active = prior;
+                    for (int column = 0; column < 9; column++)
+                    {
+                        Vector4 expected = column < 4 ? device.GetColumn(column) :
+                            column < 8 ? camera.worldToCameraMatrix.GetColumn(column - 4) :
+                            projection.GetColumn(1);
+                        Vector4 observed = read.GetPixel(column, 0);
+                        Assert.Less((observed - expected).magnitude, 1e-4f,
+                            $"Pose {i} column {column}, expected {expected:F5}, got {observed:F5}");
+                    }
+                }
+            }
+            finally
+            {
+                camera.RemoveCommandBuffer(stage, commands);
+                RenderTexture.active = prior;
+                eyes.Release();
+                Object.Destroy(eyes);
+                Object.Destroy(read);
+                Object.Destroy(capture);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator PreparedScanMatchesAllFieldsAndReturnsToVertexDrawing()
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            var compute = LoadProjectionShader();
+            var eyes = Shader.Find("Hidden/SplatXR/QuestScanEyes");
+            var output = Shader.Find("Hidden/SplatXR/QuestScanPrepared");
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsFalse(library.PrepareScanProjection(eyes, compute, output, 2));
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            var gpu = library.Current;
+            Assert.IsFalse(library.UseScanProjection);
+            if (!ProjectionBackend)
+            {
+                Assert.IsFalse(library.PrepareScanProjection(eyes, compute, output, 2));
+                yield break;
+            }
+            Assert.IsFalse(library.PrepareScanProjection(output, compute, eyes, 2));
+            Assert.IsFalse(library.PrepareScanProjection(eyes, LoadFlightShader(), output, 2));
+            Assert.IsFalse(library.PrepareScanProjection(eyes, compute, output, 0));
+            Assert.IsFalse(library.PrepareScanProjection(eyes, compute, output, int.MaxValue));
+            Assert.IsTrue(library.PrepareScanProjection(eyes, compute, output, 2));
+            Assert.IsTrue(library.UseScanProjection);
+            Assert.IsFalse(library.PrepareScanProjection(eyes, compute, output, 1));
+            const int w = 601, h = 572;
+            var wide = new RenderTexture(w, h, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            void Submit(int pattern, bool wantPairs, int side = 482, bool trim = true, bool dense = true,
+                bool filterThin = false, bool correct = false, float backdrop = 0f)
+            {
+                var field = pattern == 0 ? default : QuestSplatField.Sample((QuestFieldPattern)pattern,
+                    Vector3.forward * 2, 1.36, new Vector3(.9f, .8f, .7f), .95f);
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    trimEdges: trim, denseProxies: dense, scanComposite: pass, isolatedScanSide: side,
+                    filterThinSplats: filterThin, correctSplatShape: correct, backdropStart: backdrop,
+                    gameColor: default(QuestSplatColor).WithField(field));
+                var draw = gpu.LastSubmission;
+                Assert.AreEqual(wantPairs, draw.PreparedProjection, "pattern " + pattern);
+                Assert.AreEqual((QuestFieldPattern)pattern, draw.GameField);
+                if (wantPairs)
+                {
+                    Assert.IsTrue(draw.ScanPass);
+                    Assert.AreEqual(new Vector2Int(481, 482), gpu.FocusedScanSize);
+                    Assert.AreEqual(2, draw.Splats);
+                }
+            }
+            Color32[] Capture()
+            {
+                camera.Render();
+                RenderTexture.active = wide;
+                checker.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                RenderTexture.active = prior;
+                return checker.GetPixels32();
+            }
+            try
+            {
+                camera.targetTexture = wide;
+                Assert.IsTrue(wide.Create());
+                for (int pattern = 0; pattern <= 24; pattern++)
+                {
+                    camera.transform.SetPositionAndRotation(new Vector3(.012f * (pattern % 3), 0, -.05f),
+                        Quaternion.Euler(1.7f, -4.5f * (pattern % 2), 1.1f));
+                    // A worker can publish an order with a new sort eye between
+                    // draws. Compare the same record IDs and field reference pose.
+                    library.UseScanProjection = false;
+                    Submit(pattern, false);
+                    int order = gpu.LastSubmission.Order;
+                    Color32[] direct = Capture();
+                    library.UseScanProjection = true;
+                    Submit(pattern, true);
+                    if (order != gpu.LastSubmission.Order)
+                    {
+                        order = gpu.LastSubmission.Order;
+                        library.UseScanProjection = false;
+                        Submit(pattern, false);
+                        Assert.AreEqual(order, gpu.LastSubmission.Order);
+                        direct = Capture();
+                        library.UseScanProjection = true;
+                        Submit(pattern, true);
+                    }
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    Color32[] prepared = Capture();
+                    long error = 0;
+                    int visible = 0, severe = 0;
+                    for (int i = 0; i < direct.Length; i++)
+                    {
+                        Color32 a = direct[i], b = prepared[i];
+                        if (a.a > 32 || b.a > 32) ++visible;
+                        int e = Mathf.Abs(a.r - b.r) + Mathf.Abs(a.g - b.g) +
+                            Mathf.Abs(a.b - b.b) + Mathf.Abs(a.a - b.a);
+                        error += e;
+                        if (e >= 16) ++severe;
+                    }
+                    Assert.Greater(visible, 500, "Empty reference " + pattern);
+                    Assert.Less(error / (4.0 * direct.Length), .03, "RGBA " + pattern);
+                    Assert.Less(severe, 60, "Edges " + pattern);
+                }
+                Submit(7, false, side: 0);
+                Submit(7, false, trim: false);
+                Submit(7, false, dense: false);
+                Submit(7, false, filterThin: true);
+                Submit(7, false, correct: true);
+                var normalLens = camera.projectionMatrix;
+                var custom = normalLens;
+                custom.m02 = .03f;
+                custom.m12 = -.02f;
+                camera.projectionMatrix = custom;
+                Submit(7, true);
+                // A portal can replace the lens after the renderer has queued.
+                // The scan must stay visible and use the exact vertex path.
+                var queued = (QuestScanPass)typeof(QuestSplatRenderer).GetField("scanPass",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(gpu);
+                camera.projectionMatrix = camera.CalculateObliqueMatrix(new Vector4(.3f, .4f, -1, -1.6f));
+                Assert.IsTrue(queued.PreparedProjection);
+                Color32[] late = Capture();
+                Assert.IsFalse(queued.PreparedProjection);
+                Assert.IsTrue(System.Array.Exists(late, p => p.a > 32));
+                Submit(7, false);
+                Color32[] immediate = Capture();
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(late, immediate));
+                custom.m31 = .01f;
+                camera.projectionMatrix = custom;
+                Submit(7, false);
+                camera.projectionMatrix = normalLens;
+                Submit(7, false, backdrop: 20f);
+                Submit(7, true);
+                // Disabling is a request for the next submission. It cannot
+                // release buffers still used by a recorded draw.
+                library.UseScanProjection = false;
+                Assert.IsTrue(System.Array.Exists(Capture(), p => p.a > 100));
+                Submit(7, false);
+                library.UseScanProjection = true;
+                Submit(7, true);
+                camera.targetTexture = target;
+                camera.Render();
+                Assert.AreEqual(0, camera.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
+                Assert.AreEqual(Vector2Int.zero, gpu.FocusedScanSize);
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                wide.Release();
+                Object.Destroy(wide);
+                Object.Destroy(checker);
+            }
+            Assert.IsTrue(library.UseScanProjection);
+            camera.enabled = true;
+            library.LoadScene(green);
+            yield return WaitFor(() => !library.IsLoading && library.Current != null && library.Current != gpu);
+            Assert.IsFalse(library.UseScanProjection);
+            Assert.IsFalse(renderer.QuestLastSubmission.PreparedProjection);
+        }
+
+        [Test]
+        public void PagedProjectionUsesBothCantedPosesAndHonorsThePartialWorkgroup()
+        {
+            // Validate the compute stage independently of the eye capture.
+            // Separate view rotations, lens offsets and focal lengths prevent a
+            // mono or parallel-axis shortcut from passing the stereo check.
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            var compute = Object.Instantiate(LoadProjectionShader());
+            var columns = new Texture2DArray(9, 1, 2, TextureFormat.RGBAFloat, false, true);
+            const int width = 1042, height = 1092;
+            var sigma = new Vector3(1f / 16, 1f / 32, 1f / 64);
+            var positions = new[] { new Vector3(0, 0, 2f), new Vector3(.08f, .12f, 3f),
+                new Vector3(-.15f, .06f, 2.4f) };
+            var ids = new[] { 2, 0, 1 };
+            var model = Matrix4x4.TRS(new Vector3(.03f, .04f, .02f), Quaternion.Euler(1, 2, -8), Vector3.one);
+            var view = new Matrix4x4[2];
+            var device = new Matrix4x4[2];
+            var lens = new Matrix4x4[2];
+            var pages = new GraphicsBuffer[3];
+            using var order = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, 4);
+            using var buffer = new ComputeBuffer(16, 16, ComputeBufferType.Structured);
+            var result = new Vector4[16];
+            var canary = new Vector4(23, 36, -4, 17);
+            try
+            {
+                int kernel = compute.FindKernel("SplatXRProjectBasePaged");
+                for (int eye = 0; eye < 2; eye++)
+                {
+                    float sign = eye == 0 ? -1 : 1;
+                    view[eye] = Matrix4x4.Scale(new Vector3(1, 1, -1)) *
+                        Matrix4x4.TRS(new Vector3(.033f * sign, .003f * sign, .002f * sign),
+                            Quaternion.Euler(-2 * sign, 4 * sign, sign), Vector3.one).inverse;
+                    lens[eye] = Matrix4x4.Perspective(82 + 6 * eye, (float)width / height, .09f, 33);
+                    lens[eye].m02 = sign * .04f;
+                    lens[eye].m12 = sign * .02f;
+                    device[eye] = GL.GetGPUProjectionMatrix(lens[eye], true);
+                    var row = new Color[9];
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        row[j] = device[eye].GetColumn(j);
+                        row[j+4] = view[eye].GetColumn(j);
+                    }
+                    row[8] = lens[eye].GetColumn(1);
+                    columns.SetPixels(row, eye);
+                }
+                columns.Apply(false, false);
+                for (int k = 0; k < pages.Length; ++k)
+                {
+                    // Positions here are already in the renderer's coordinates.
+                    // The Vector3 import overload would reflect X a second time.
+                    Vector3 p = positions[k];
+                    var item = new QuestSplatData(new Vector4(p.x, p.y, p.z, 1f),
+                        new Vector3(.25f * (k + 1), .5f, .125f),
+                        new Vector3(sigma.x * sigma.x, 0, 0), new Vector3(sigma.y * sigma.y, 0, sigma.z * sigma.z));
+                    pages[k] = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, QuestPackedSplatData.Stride);
+                    pages[k].SetData(new[] { new QuestPackedSplatData(item) });
+                    compute.SetBuffer(kernel, k == 0 ? "_SplatData" : "_SplatPage" + k, pages[k]);
+                }
+                order.SetData(ids);
+                for (int i = 0; i < result.Length; ++i) result[i] = canary;
+                buffer.SetData(result);
+                compute.SetBuffer(kernel, "_SplatOrder", order);
+                compute.SetBuffer(kernel, "_SplatProjected", buffer);
+                compute.SetTexture(kernel, "_SplatEyeColumns", columns);
+                compute.SetInt("_SplatOrderCount", 3);
+                compute.SetInt("_SplatOriginalCount", 2);
+                compute.SetInt("_SplatPageSize", 1);
+                compute.SetInt("_SplatProjectionEyes", 2);
+                compute.SetMatrix("_SplatLocalToWorld", model);
+                compute.SetFloat("_SplatFilterReferenceHeight", 1704);
+                compute.SetFloat("_ScaleFactor", 1);
+                compute.SetFloat("_Transparency", 1);
+                compute.SetVector("_SplatScanRaster", new Vector4(width, height, 704, 704));
+                for (int g = 0; g < 5; g++)
+                    compute.SetVector("_SplatProxyFade" + g, g == 0 ? new Vector4(4, 2, 4, 2) : Vector4.zero);
+                compute.Dispatch(kernel, 1, 1, 1);
+                buffer.GetData(result);
+                for (int j = 12; j < 16; ++j) Assert.AreEqual(canary, result[j]);
+                float Decode(float bits, int shift) =>
+                    Mathf.HalfToFloat((ushort)((uint)System.BitConverter.SingleToInt32Bits(bits) >> shift));
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    int id = ids[i];
+                    var flags = result[4 * i + 3];
+                    Assert.AreEqual(.25f * (id + 1), Decode(flags.x, 0));
+                    Assert.AreEqual(id == 2 ? .5f : 1f, Decode(flags.y, 16));
+                    Assert.AreEqual(id == 2 ? 3f : 1f, Decode(flags.w, 0));
+                    for (int eye = 0; eye < 2; ++eye)
+                    {
+                        Assert.AreNotEqual(0, Decode(flags.z, 16 * eye));
+                        var mv = view[eye] * model;
+                        Vector3 point = mv.MultiplyPoint3x4(positions[id]);
+                        Vector4 clip = device[eye] * new Vector4(point.x, point.y, point.z, 1);
+                        Vector2 expected = new Vector2(width * clip.x, height * clip.y) / (2 * clip.w);
+                        Assert.Less(Mathf.Max(Mathf.Abs(expected.x), Mathf.Abs(expected.y)), 160);
+                        Assert.AreEqual(expected.x, result[i*4][eye*2], .001f);
+                        Assert.AreEqual(expected.y, result[i*4][eye*2+1], .001f);
+                        // Recover covariance from the two stored axes. Compare
+                        // it to J C J^T including the full model-view rotation.
+                        float f = 852 * lens[eye].m11;
+                        Vector3 Row(int j) => Vector3.Scale(sigma,
+                            ((Vector3)mv.GetRow(j) - (Vector3)mv.GetRow(2) * (point[j] / point.z)) * (f / point.z));
+                        var x = Row(0);
+                        var y = Row(1);
+                        float sx = device[eye].m00 * width * point.z / (2 * f * clip.w);
+                        float sy = device[eye].m11 * height * point.z / (2 * f * clip.w);
+                        Vector4 a = result[4*i + 1 + eye];
+                        Assert.AreEqual((x.sqrMagnitude + .3f) * sx * sx, (a.x*a.x + a.z*a.z) / 8, .01f);
+                        Assert.AreEqual((y.sqrMagnitude + .3f) * sy * sy, (a.y*a.y + a.w*a.w) / 8, .01f);
+                        Assert.AreEqual(Vector3.Dot(x, y) * sx * sy, (a.x*a.y + a.z*a.w) / 8, .01f);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var page in pages) page?.Dispose();
+                Object.Destroy(columns);
+                Object.Destroy(compute);
+            }
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        public void PackedAxisStaysHorizontalAcrossExactSizesAndTheVarianceFloor(bool project, bool subpixel)
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            if (project && !ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var gpu = new QuestSplatRenderer(material, 1, true, null);
+            Assert.IsTrue(gpu.Prepare(default, new[] { Vector3.forward * 2 }, new[] { Vector3.right },
+                new[] { 1f }, new[] { new Vector3(1f / 256, 0, 0) },
+                new[] { new Vector3(1f / 1048576, 0, 1f / 4096) }, 0));
+            if (project)
+                Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                    LoadProjectionShader(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 1));
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var image = new RenderTexture(1024, 1024, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(80, 80, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            void Submit() => gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                0, 0, trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 704);
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            try
+            {
+                camera.targetTexture = image;
+                Assert.IsTrue(image.Create());
+                var lens = Matrix4x4.Perspective(90, 1, .1f, 20);
+                lens.m00 = lens.m11 = 1;
+                camera.projectionMatrix = lens;
+                Vector3 Scale(float x) => subpixel ? new Vector3(.05f * x, .4f * x, 1)
+                    : new Vector3(x / 16, .5f, 1);
+                // Below a pixel, vary the scale across the minimum breadth.
+                // At exactly 28 px, cancellation in lambdaMax - a can turn a perfectly
+                // horizontal eigenvector vertical. Check actual support on both axes.
+                float[] sizes = subpixel ? new[] { 1f, 1.0039f, .9995f }
+                    : new[] { 27.999f, 28f, 28.001f, 27.25f, 29.5f, 31.5f, 32f };
+                scene.transform.localScale = Scale(sizes[0]);
+                Submit();
+                FinishSelection(gpu);
+                int priorAlpha = -1;
+                foreach (float x in sizes)
+                {
+                    scene.transform.localScale = Scale(x);
+                    Submit();
+                    Assert.AreEqual(project, gpu.LastSubmission.PreparedProjection);
+                    Assert.IsTrue(gpu.LastSubmission.ScanPass);
+                    camera.Render();
+                    RenderTexture.active = image;
+                    checker.ReadPixels(new Rect(472, 472, 80, 80), 0, 0, false);
+                    RenderTexture.active = prior;
+                    var data = checker.GetPixels32();
+                    if (subpixel)
+                    {
+                        int along = data[40 * 80 + 41].a;
+                        int across = data[41 * 80 + 40].a;
+                        Assert.Greater(along, across + 25, $"Scale {x}, alpha {along}/{across}");
+                        if (priorAlpha >= 0) Assert.Less(Mathf.Abs(priorAlpha - along), 4);
+                        priorAlpha = along;
+                        continue;
+                    }
+                    int horizontal = 0, vertical = 0;
+                    for (int i = 0; i < data.Length; ++i)
+                    {
+                        if (Mathf.Abs(i % 80 - 39.5f) > 16) horizontal += data[i].a;
+                        if (Mathf.Abs(i / 80 - 39.5f) > 16) vertical += data[i].a;
+                    }
+                    Assert.Greater(horizontal, 1000, "Horizontal support at sigma " + x);
+                    Assert.Zero(vertical, "Vertical support at sigma " + x);
+                }
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                image.Release();
+                Object.Destroy(image);
+                Object.Destroy(checker);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PublishingAnOrderAfterYawKeepsEdgeMotionContinuous(bool project)
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            if (project && !ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var gpu = new QuestSplatRenderer(material, 1, true, null);
+            var position = new Vector3(1.03217f, 0, 2);
+            var source = new Vector3(-position.x, position.y, position.z);
+            Assert.IsTrue(gpu.Prepare(default, new[] { source }, new[] { Vector3.right },
+                new[] { 1f }, new[] { new Vector3(.000225f, 0, 0) },
+                new[] { new Vector3(.000225f, 0, .000225f) }, 0));
+            if (project)
+                Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                    LoadProjectionShader(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 1));
+            const int w = 601, h = 572;
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var image = new RenderTexture(w, h, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            var field = QuestSplatField.Sample(QuestFieldPattern.Crystal, position,
+                1.36, new Vector3(.9f, .8f, .7f), .95f);
+            void Submit() => gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                0, 0, trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 482,
+                gameColor: default(QuestSplatColor).WithField(field));
+            Vector2 Center()
+            {
+                Assert.AreEqual(project, gpu.LastSubmission.PreparedProjection);
+                Assert.AreEqual(QuestFieldPattern.Crystal, gpu.LastSubmission.GameField);
+                Assert.AreEqual(1, gpu.LastSubmission.Splats);
+                camera.Render();
+                RenderTexture.active = image;
+                checker.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                RenderTexture.active = prior;
+                var data = checker.GetPixels32();
+                int alpha = 0;
+                long x = 0, y = 0;
+                for (int i = 0; i < data.Length; ++i)
+                {
+                    alpha += data[i].a;
+                    x += data[i].a * (i % w);
+                    y += data[i].a * (i / w);
+                }
+                Assert.Greater(alpha, 200);
+                return new Vector2((float)x / alpha, (float)y / alpha);
+            }
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            try
+            {
+                camera.targetTexture = image;
+                Assert.IsTrue(image.Create());
+                camera.fieldOfView = 60;
+                camera.transform.position = new Vector3(0, 0, -.05f);
+                Submit();
+                FinishSelection(gpu);
+                Submit();
+                int order = gpu.LastSubmission.Order;
+                // Both draws have the same head pose, one ID and a frozen beat.
+                // Only the asynchronous visibility result changes between them.
+                foreach (float yaw in new[] { -2.5f, -1f, 0f })
+                {
+                    camera.transform.rotation = Quaternion.Euler(0, yaw, 0);
+                    Submit();
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    Vector2 held = Center();
+                    FinishSelection(gpu);
+                    Submit();
+                    Assert.AreNotEqual(order, gpu.LastSubmission.Order);
+                    order = gpu.LastSubmission.Order;
+                    Vector2 fresh = Center();
+                    Assert.Less(Vector2.Distance(held, fresh), .15f, $"Yaw {yaw}, {held} -> {fresh}");
+                }
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                image.Release();
+                Object.Destroy(image);
+                Object.Destroy(checker);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PublishingAnOrderAfterWalkingKeepsFreeFlightsContinuous(bool shared)
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            using var gpu = new QuestSplatRenderer(material, 1, true, null);
+            // Put the sorted splat far to the left. Only the free-flight mesh can
+            // contribute to the right half, regardless of the previous sort eye.
+            Assert.IsTrue(gpu.Prepare(default, new[] { new Vector3(.86f, 0, 2) }, new[] { Vector3.right },
+                new[] { 1f }, new[] { new Vector3(.000225f, 0, 0) },
+                new[] { new Vector3(.000225f, 0, .000225f) }, 0));
+            var grid = LaunchGrid();
+            gpu.Fragments = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name), grid,
+                grid.Length, Vector3.zero, shared ? LoadFlightShader() : null);
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var image = new RenderTexture(512, 512, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(256, 512, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            void Submit(QuestFieldPattern mode)
+            {
+                var field = QuestSplatField.Sample(mode, new Vector3(.3f, .1f, 4), 1.36, Vector3.one, 1);
+                if (mode == QuestFieldPattern.Fireworks) field = field.WithEmitter();
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field));
+            }
+            Color32[] Capture()
+            {
+                Assert.AreEqual(shared, gpu.LastSubmission.PreparedFlight);
+                Assert.Greater(gpu.LastSubmission.FragmentCount, 64);
+                Assert.AreEqual(1, gpu.LastSubmission.Splats);
+                camera.Render();
+                RenderTexture.active = image;
+                checker.ReadPixels(new Rect(256, 0, 256, 512), 0, 0, false);
+                RenderTexture.active = prior;
+                return checker.GetPixels32();
+            }
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            try
+            {
+                camera.targetTexture = image;
+                Assert.IsTrue(image.Create());
+                camera.fieldOfView = 60;
+                Submit(QuestFieldPattern.Fireworks);
+                FinishSelection(gpu);
+                Submit(QuestFieldPattern.Fireworks);
+                int order = gpu.LastSubmission.Order;
+                int count = 0;
+                foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+                {
+                    if (!QuestFieldFragments.Supports(mode)) continue;
+                    camera.transform.position = (++count % 2 == 0) ? Vector3.zero : new Vector3(.024f, 0, .04f);
+                    Submit(mode);
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    Color32[] held = Capture();
+                    FinishSelection(gpu);
+                    Submit(mode);
+                    Assert.AreNotEqual(order, gpu.LastSubmission.Order);
+                    order = gpu.LastSubmission.Order;
+                    Color32[] current = Capture();
+                    Assert.IsTrue(System.Array.Exists(held, p => p.a > 4), "No flight for " + mode);
+                    Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(held, current), "Flight moved for " + mode);
+                }
+                Assert.AreEqual(13, count);
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                image.Release();
+                Object.Destroy(image);
+                Object.Destroy(checker);
+            }
+        }
+
         private static ComputeShader LoadFlightShader()
         {
             string path = UnityEditor.AssetDatabase.GUIDToAssetPath("8cb729ad838e423dbfb42002c85e8f72");
@@ -2515,6 +3138,21 @@ namespace SplatXR.Tests
             Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
             Assert.IsFalse(gpu.LastSubmission.PreparedFlight);
             Assert.Greater(Sample().a, 0, "restore a cleared camera");
+            using var other = new CommandBuffer { name = "Unrelated game effect" };
+            camera.AddCommandBuffer(CameraEvent.AfterEverything, other);
+            try
+            {
+                Submit(QuestFieldPattern.VoxelWave);
+                const CameraEvent stage = CameraEvent.BeforeForwardAlpha;
+                Assert.AreEqual(1, camera.GetCommandBuffers(stage).Length);
+                camera.RemoveCommandBuffers(stage);
+                Assert.AreEqual(1, camera.commandBufferCount);
+                Submit(QuestFieldPattern.VoxelWave);
+                Assert.AreEqual(1, camera.GetCommandBuffers(stage).Length, "Recover only the missing scan");
+                Assert.Greater(Sample().a, 0);
+                Assert.AreEqual(1, camera.GetCommandBuffers(CameraEvent.AfterEverything).Length);
+            }
+            finally { camera.RemoveCommandBuffer(CameraEvent.AfterEverything, other); }
         }
 #endif
 
@@ -4024,6 +4662,24 @@ namespace SplatXR.Tests
                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                     if (field.GetValue(gpu) != null) FinishSelection(gpu);
                     Submit(default, crop);
+                    if (state == "left")
+                    {
+                        using var other = new CommandBuffer { name = "Other portal work" };
+                        eyes[0].AddCommandBuffer(CameraEvent.AfterEverything, other);
+                        try
+                        {
+                            Submit(default, crop);
+                            Assert.IsTrue(gpu.PortalQueued(eyes[0], eyes[1]));
+                            const CameraEvent stage = CameraEvent.BeforeForwardAlpha;
+                            eyes[0].RemoveCommandBuffers(stage);
+                            Assert.IsFalse(gpu.PortalQueued(eyes[0], eyes[1]), "One portal eye was removed");
+                            Submit(default, crop);
+                            Assert.IsTrue(gpu.PortalQueued(eyes[0], eyes[1]));
+                            foreach (var eye in eyes) Assert.AreEqual(1, eye.GetCommandBuffers(stage).Length);
+                            Assert.AreEqual(1, eyes[0].GetCommandBuffers(CameraEvent.AfterEverything).Length);
+                        }
+                        finally { eyes[0].RemoveCommandBuffer(CameraEvent.AfterEverything, other); }
+                    }
                     var x0 = PulseCentroid(line, out _, eyes[0]);
                     var x1 = PulseCentroid(line, out _, eyes[1]);
                     Submit(pulse, crop);

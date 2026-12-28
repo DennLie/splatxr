@@ -456,13 +456,18 @@ SplatField EvaluateField(float3 p)
 // Apply the transpose Jacobian of the spherical reprojection. The local
 // gain and masks are constant within an individual Gaussian. Rigid cells
 // move as units. Rescale their covariance at flight apex.
-float3 FieldRow(float3 row, SplatField f)
+float3 FieldJacobian(float3 row, SplatField f)
 {
-    if (f.ratio == 0.0) return row;
     float z = dot(row, f.movedUnit);
     float3 g = (row - f.movedUnit * z) * f.ratio;
     float3 adjusted = g + g.x * f.dx + g.y * f.dy + g.z * f.dz;
     return (adjusted + f.sourceUnit * z) * (1.0 - f.shrink);
+}
+
+float3 FieldRow(float3 row, SplatField f)
+{
+    if (f.ratio == 0.0) return row;
+    return FieldJacobian(row, f);
 }
 
 // Paint in linear light. Emissive rims retain a residual of the actual

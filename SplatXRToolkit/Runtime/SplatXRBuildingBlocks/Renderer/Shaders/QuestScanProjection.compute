@@ -1,0 +1,219 @@
+// Optional isolated scan path. The probe and the final scan share an XR view.
+// Each kernel uses the same packed records, fade ranges and field functions
+// as its vertex fallback in SplatXRProjection.cginc.
+#pragma kernel SplatXRProjectBase
+#pragma kernel SplatXRProjectFlow SPLATXR_FIELD_FLOW
+#pragma kernel SplatXRProjectCells SPLATXR_FIELD_CELLS
+#pragma kernel SplatXRProjectOrbit SPLATXR_FIELD_ORBIT
+#pragma kernel SplatXRProjectBurst SPLATXR_FIELD_BURST
+#pragma kernel SplatXRProjectBasePaged SPLATXR_PAGED
+#pragma kernel SplatXRProjectFlowPaged SPLATXR_FIELD_FLOW SPLATXR_PAGED
+#pragma kernel SplatXRProjectCellsPaged SPLATXR_FIELD_CELLS SPLATXR_PAGED
+#pragma kernel SplatXRProjectOrbitPaged SPLATXR_FIELD_ORBIT SPLATXR_PAGED
+#pragma kernel SplatXRProjectBurstPaged SPLATXR_FIELD_BURST SPLATXR_PAGED
+
+#define SPLATXR_BASE_PROJECTION
+#define SPLATXR_BUFFERED
+#define SPLATXR_PACKED
+#define SPLATXR_TRIM
+#define SPLATXR_DENSE_PROXIES
+#define SPLATXR_SCAN_FOCUS
+#include "SplatXRProjection.cginc"
+
+Texture2DArray<float4> _SplatEyeColumns;
+RWStructuredBuffer<uint4> _SplatProjected;
+uint _SplatProjectionEyes;
+
+struct Footprint
+{
+    float2 center;
+    float4 axes;
+    float support;
+};
+
+uint2 PackPair(float4 values)
+{
+    uint4 word = f32tof16(values);
+    return word.xz | (word.yw << 16);
+}
+
+void SavePair(uint row, Footprint left, Footprint right, float4 rgba, float coverage)
+{
+    _SplatProjected[row] = asuint(float4(left.center, right.center));
+    _SplatProjected[row + 1u] = asuint(left.axes);
+    _SplatProjected[row + 2u] = asuint(right.axes);
+    _SplatProjected[row + 3u] = uint4(PackPair(rgba), PackPair(float4(left.support, right.support, coverage, 0.0)));
+}
+
+float4 EyeColumn(uint column, uint eye)
+{
+    return _SplatEyeColumns.Load(int4(column, 0, eye, 0));
+}
+
+void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, float trim
+#if defined(SPLATXR_FIELD_ACTIVE)
+    , SplatField field
+#endif
+)
+{
+    result = (Footprint)0;
+    float3 x = EyeColumn(4, eye).xyz;
+    float3 y = EyeColumn(5, eye).xyz;
+    float3 z = EyeColumn(6, eye).xyz;
+    float3 view = x * world.x + y * world.y + z * world.z + EyeColumn(7, eye).xyz * world.w;
+    float4 px = EyeColumn(0, eye);
+    float4 py = EyeColumn(1, eye);
+    float4 clip = px * view.x + py * view.y + EyeColumn(2, eye) * view.z + EyeColumn(3, eye) * world.w;
+    float focal = 0.5 * max(_SplatScanRaster.y, _SplatFilterReferenceHeight) * EyeColumn(8, eye).y;
+    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || view.z >= 0.0 || focal <= 0.0) return;
+
+    float2 pixels = 0.5 * _SplatScanRaster.xy / clip.w;
+    float2 origin = clip.xy * pixels;
+    float3x3 mv = mul(transpose(float3x3(x, y, z)), (float3x3)_SplatLocalToWorld);
+    float inv = 1.0 / view.z;
+    float inv2 = inv * inv;
+    float3 tx = mul(float3(focal * inv, 0.0, -(focal * view.x) * inv2), mv);
+    float3 ty = mul(float3(0.0, focal * inv, -(focal * view.y) * inv2), mv);
+#if defined(SPLATXR_FIELD_ACTIVE)
+    if (field.ratio != 0.0)
+    {
+        tx = FieldJacobian(tx, field);
+        ty = FieldJacobian(ty, field);
+    }
+#endif
+    tx = mul(tx, factor);
+    ty = mul(ty, factor);
+    float s = _ScaleFactor * _ScaleFactor;
+    float a = dot(tx, tx) * s + 0.3;
+    float d = dot(ty, ty) * s + 0.3;
+    float halfTrace = 0.5 * (a + d);
+    float b = dot(tx, ty) * s;
+    float major, minor;
+    float2 n = PackedMajorAxis(a, b, d, halfTrace, major, minor);
+    if (minor <= 0.0) return;
+    float2 u = n * min(sqrt(8.0) * sqrt(major), 1024.0);
+    float2 v = float2(n.y, -n.x) * min(sqrt(8.0) * sqrt(minor), 1024.0);
+    float2 scale = (view.z / focal) * pixels;
+    float2 ax = (px.xy * u.x + py.xy * u.y) * scale;
+    float2 ay = (px.xy * v.x + py.xy * v.y) * scale;
+
+    // Mirror the safe early exits of FitScanDiagonal. Keep the unwarped
+    // ellipse for the full vertex algorithm near a change in sampling rate.
+    float2 ab = abs(origin);
+    float side = max(ab.x, ab.y);
+    float2 sqRadius = (ax * ax + ay * ay) * (trim * trim);
+    float2 outer = max(0.0, ab - 164.0);
+    float inner = 12.0 + 2.0 * (160.0 - side);
+    // Expand the uncertain region past the half precision support rounding.
+    const float guard = 1.003;
+    float2 upper = guard * guard * sqRadius;
+    if (any(upper < outer * outer) ||
+        (side <= 160.0 && (ab.x >= ab.y ? upper.x : upper.y) <= inner * inner))
+    {
+        float2 drop = (_SplatScanRaster.xy - _SplatScanRaster.zw) / (_SplatScanRaster.xy - 352.0);
+        float2 outside = max(ab - 160.0, 0.0);
+        float2 t = saturate(outside / 32.0);
+        origin -= sign(origin) * drop * t * (outside - 16.0 * t);
+        float2 slope = 1.0 - drop * t;
+        // The isolated target has one sample at the pixel center. Include
+        // a subpixel guard so raster edge rounding cannot remove a hit.
+        float2 radius = (abs(ax) + abs(ay)) * (trim * guard) * slope + 0.125;
+        float2 lo = max(float2(0.5, 0.5), origin + 0.5 * _SplatScanRaster.zw - radius);
+        float2 hi = min(_SplatScanRaster.zw - 0.5, origin + 0.5 * _SplatScanRaster.zw + radius);
+        if (any(ceil(lo - 0.5) > floor(hi - 0.5))) return;
+        ax *= slope;
+        ay *= slope;
+        trim = -trim;
+    }
+    result.center = origin;
+    result.axes = float4(ax, ay);
+    result.support = trim;
+}
+
+void ProjectScan(uint i)
+{
+    if (i >= _SplatOrderCount) return;
+    uint row = i * 4u;
+    uint id = _SplatOrder[i];
+    SplatData splat = loadSplat(id);
+    float opacity = f16tof32(splat.blueOpacityL.x >> 16);
+    float alpha = opacity * _Transparency;
+    Footprint empty = (Footprint)0;
+    UNITY_BRANCH if (alpha < 1.0 / 255.0)
+    {
+        SavePair(row, empty, empty, 0.0, 0.0);
+        return;
+    }
+    float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
+#if defined(SPLATXR_FIELD_ACTIVE)
+    SplatField field = EvaluateField(center);
+    center += field.offset;
+#endif
+    float4 world = mul(_SplatLocalToWorld, float4(center, 1.0));
+    float density = id >= _SplatOriginalCount ? saturate((opacity - 0.70) * 4.0) : 0.0;
+    float coverage = 1.0 + 2.0 * density;
+    float trim = sqrt(saturate(0.25 * log(510.0 * (alpha * coverage)) + 1e-5));
+    float3x3 factor = unpackCholesky(splat.blueOpacityL.yzw);
+    Footprint left, right;
+#if defined(SPLATXR_FIELD_ACTIVE)
+    ProjectEye(left, 0, world, factor, trim, field);
+    ProjectEye(right, _SplatProjectionEyes - 1u, world, factor, trim, field);
+#else
+    ProjectEye(left, 0, world, factor, trim);
+    ProjectEye(right, _SplatProjectionEyes - 1u, world, factor, trim);
+#endif
+    UNITY_BRANCH if (left.support == 0.0 && right.support == 0.0)
+    {
+        SavePair(row, empty, empty, 0.0, 0.0);
+        return;
+    }
+    // Preserve the full ellipse through each old/new LoD crossfade.
+    UNITY_BRANCH if (_SplatProxyFade0.z != 0.0 && id >= _SplatOriginalCount)
+    {
+        float fade = ProxyFade(id, _SplatProxyFade0) * ProxyFade(id, _SplatProxyFade1) *
+                     ProxyFade(id, _SplatProxyFade2) * ProxyFade(id, _SplatProxyFade3) *
+                     ProxyFade(id, _SplatProxyFade4);
+        float oldWeight = saturate(-fade);
+        alpha *= abs(fade) + 0.5 * saturate(alpha) * oldWeight * (1.0 - oldWeight);
+    }
+    float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
+#if defined(SPLATXR_FIELD_ACTIVE)
+    UNITY_BRANCH if (field.ink.x > 0.0)
+    {
+        float guard, y;
+        float3 rgb = SplatInkInput(color, guard, y);
+        color = SplatInkResult(color, rgb, FieldColor(rgb, y, guard, field.ink));
+    }
+#endif
+    SavePair(row, left, right, float4(color, alpha), coverage);
+}
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectBase(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectFlow(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectCells(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectOrbit(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectBurst(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectBasePaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectFlowPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectCellsPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectOrbitPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+[numthreads(64, 1, 1)]
+void SplatXRProjectBurstPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
