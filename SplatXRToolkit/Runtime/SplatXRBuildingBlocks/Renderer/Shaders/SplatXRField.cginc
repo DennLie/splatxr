@@ -123,8 +123,12 @@ FieldSample FieldProgram(float3 q)
         float a = FieldBand((frac(u + .3) - .42) * 4.4);
         float b = FieldBand((frac(u + .3) - .77) * 6.0);
         f.offset = axis * (.39 * a - .24 * b) + float3(-axis.x, .08, 0) * (.20 * b);
-        f.hue = saturate(.2 + a - .6 * b);
-        f.glow = max(a, .76 * b);
+        // Keep both contractions in phase. The color crest moves across
+        // equal-radius surfaces so a whole wall never peaks in unison.
+        float phase = u - dot(q, float3(.165, .11, -.145));
+        float w = FieldBand((frac(phase + .3) - .42) * 3.2);
+        f.hue = .29 + .53 * w + .16 * (a - b);
+        f.glow = .23 + .31 * w + .16 * max(a, b);
     }
     else if (index < 4.5) // Long folded aurora curtains, pinned at different heights.
     {
@@ -417,32 +421,35 @@ SplatField EvaluateField(float3 p)
     float2 edge = 1.0 - smoothstep(.76, 1.03, ndc);
     float border = edge.x * edge.y;
     float amount = _SplatFieldClock.z * mask * mask * nearFade;
-    UNITY_BRANCH if (amount <= 0.0) return f;
-
-    float invSize = _SplatFieldOrigin.w;
-    FieldSample shape = FieldProgram(rel * invSize);
-    float4 music = _SplatFieldSignal;
-    float energy = saturate(dot(music, float4(.42, .37, .25, .48)));
-    float response = amount * sqrt(energy);
-    f.ink = float3(response, shape.hue, shape.glow);
-    UNITY_BRANCH if (border <= 0.0 || clip.w <= 0.0) return f;
-    float level = response * border * (.75 + .25 * max(music.x, music.w));
-    float3 d = shape.offset / invSize;
-    // Keep room motion out of the near field. At the limit the angular
-    // change of a ray stays below 0.091 radians before local hits.
-    float limit = min(.09 * dist, .45 / _SplatFieldEye.w);
-    float gain = level * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
-    float3 v = ray + gain * d;
-    float invLength = rsqrt(max(dot(v, v), 1.0e-12));
-    f.sourceUnit = ray / dist;
-    f.movedUnit = v * invLength;
-    f.ratio = dist * invLength;
-    // Subtract the unnormalized ray without losing precision for small displacements.
-    f.offset = d * (gain * f.ratio) + ray * (f.ratio - 1.0);
-    f.dx = shape.dx * gain;
-    f.dy = shape.dy * gain;
-    f.dz = shape.dz * gain;
-    f.shrink = shape.shrink * response * border;
+    UNITY_BRANCH if (amount > 0.0)
+    {
+        float invSize = _SplatFieldOrigin.w;
+        FieldSample shape = FieldProgram(rel * invSize);
+        float4 music = _SplatFieldSignal;
+        float energy = saturate(dot(music, float4(.42, .37, .25, .48)));
+        float response = amount * sqrt(energy);
+        f.ink = float3(response, shape.hue, shape.glow);
+        UNITY_BRANCH if (border > 0.0 && clip.w > 0.0)
+        {
+            float level = response * border * (.75 + .25 * max(music.x, music.w));
+            float3 d = shape.offset / invSize;
+            // Keep room motion out of the near field. At the limit the angular
+            // change of a ray stays below 0.091 radians before local hits.
+            float limit = min(.09 * dist, .45 / _SplatFieldEye.w);
+            float gain = level * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
+            float3 v = ray + gain * d;
+            float invLength = rsqrt(max(dot(v, v), 1.0e-12));
+            f.sourceUnit = ray / dist;
+            f.movedUnit = v * invLength;
+            f.ratio = dist * invLength;
+            // Subtract the unnormalized ray without losing precision for small displacements.
+            f.offset = d * (gain * f.ratio) + ray * (f.ratio - 1.0);
+            f.dx = shape.dx * gain;
+            f.dy = shape.dy * gain;
+            f.dz = shape.dz * gain;
+            f.shrink = shape.shrink * response * border;
+        }
+    }
     return f;
 }
 

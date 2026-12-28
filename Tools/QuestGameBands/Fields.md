@@ -75,7 +75,7 @@ Reference the shader **SplatXR/QuestFieldFragments** from a serialized
 shader field in the player scene so it is included in builds. After a
 successful library scene change, call
 `int anchors = library.PrepareFieldFragments(shader, entry)` on the main
-thread. Here `entry` is the viewpoint in the original dataset coordinates
+thread. Use the loaded scan coordinates for `entry` (X already reflected),
 **before** material scale. Prepare once at load time. Use
 `library.ClearFieldFragments()` to release the mesh early. A scene swap
 also releases it. Invalid preparation clears an existing mesh and returns 0.
@@ -95,6 +95,65 @@ splat budget. The focused scan path composites the scan first and draws
 the pieces at camera resolution. Portal commands include both layers.
 A larger fragment count or brighter image is no guarantee of higher quality.
 Profile application frame times on the target headset.
+
+Trails in Comets, Fountain and Fireworks keep both end faces. The four
+transparent walls do not need rasterization. Supernova still uses its
+whole cube while charging.
+
+## Place a field with a controller
+
+The same preparation builds a finer grid for pointing. It holds at most
+18,816 original slot indices, independent of the current LoD. For the
+common case of unit material scale and a rigid scan transform, add this
+method to `MusicSurface` and pass a tracked controller ray.
+
+```csharp
+public static bool Aim(QuestSceneLibrary scan, Ray worldRay,
+    out Vector3 localCenter, out int sourceIndex)
+{
+    localCenter = default;
+    sourceIndex = -1;
+    if (!scan) return false;
+    var root = scan.transform;
+    var ray = new Ray(root.InverseTransformPoint(worldRay.origin),
+        root.InverseTransformDirection(worldRay.direction));
+    return scan.TryFindFieldAnchor(ray, .9f, 18f, 7f, out localCenter, out sourceIndex);
+}
+```
+
+The example accepts a point 0.9 to 18 scan units from the controller,
+within 7 degrees. The smallest angle wins, with distance as the tiebreaker.
+Call on the main thread. The function returns false during a load, without
+a prepared grid or when no candidate qualifies. Do not retain the old
+source index across a change of scene. The controller does not need to
+remain tracked once a placement has been confirmed.
+
+All query values are in the loaded scan before material scale. Do not
+mirror X a second time. For a positive uniform material scale other than
+one, divide the local ray origin and local ranges by that scale. Multiply
+the returned point by that scale before passing it to `Submit`.
+
+Show a reticle at the proposed point. Reject a release after tracking
+loss. Fade motion down, move the field origin while its gain is zero,
+then fade up. The origin controls the spatial pattern. This query is sparse
+and can select a point behind another surface. Use a collider for a gameplay hit.
+
+To launch an accent at the confirmed point, call
+`receiver.SetFieldFrame(sample.WithEmitter())` instead of passing the
+unmodified sample in `Submit`. Reuse the confirmed origin until the next
+placement. For the 13 programs with prepared pieces this redirects up to
+128 of them (one sixth rounded up, capped at 128). Preparation creates two immutable
+materials sharing one mesh. A draw uses just one of them. Fireworks
+launch two shells two beats apart,
+while other clusters remain distributed across the scan. An unchanged
+sample or `WithEmitter(false)` restores the original distribution.
+Changing the palette preserves the choice. This option is inert in
+silence and in the 11 programs that move only the splats.
+
+The range and opacity tests still apply to the point. In particular,
+an accent fades out within 1.58 metres of the order eye and disappears
+at 0.95 metres. A point close to the controller can be closer still to
+the viewer. Show a distance cue if direct feedback is essential.
 
 ## Spatial limits and selection
 

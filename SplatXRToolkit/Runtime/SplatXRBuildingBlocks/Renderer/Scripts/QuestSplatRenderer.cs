@@ -1610,7 +1610,7 @@ namespace SplatXR
                     QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
                 if (pieces != null)
                 {
-                    pieces.Bind(properties, materialScale, gameColor.Field.Pattern, opacity);
+                    pieces.Bind(properties, materialScale, gameColor.Field.Pattern, opacity, gameColor.Field.HasEmitter);
                     var bounds = renderParams.worldBounds;
                     bounds.Expand(4f);
                     renderParams.worldBounds = bounds;

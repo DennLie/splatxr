@@ -14,6 +14,7 @@ Shader "SplatXR/QuestFieldFragments"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile_local __ SPLATXR_FIELD_EMITTER
             #include "UnityCG.cginc"
             #include "SplatXRField.cginc"
 
@@ -50,7 +51,13 @@ Shader "SplatXR/QuestFieldFragments"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 float mode = _SplatFlight.y;
                 float scale = _SplatFlight.x;
+                #if defined(SPLATXR_FIELD_EMITTER)
+                    bool accent = v.launch.w < 0;
+                #else
+                    const bool accent = false;
+                #endif
                 float3 p = (mode == 22 ? v.launch.xyz : v.source.xyz) * scale;
+                if (accent) p = _SplatFieldOrigin.xyz;
                 float3 ray = p - _SplatFieldEye.xyz;
                 float dist = sqrt(max(dot(ray, ray), 1.0e-12));
                 float metres = dist * _SplatFieldEye.w;
@@ -59,16 +66,18 @@ Shader "SplatXR/QuestFieldFragments"
                 // An off-screen anchor can still throw a streak into view.
                 // Let each eye clip the final geometry, not the resting point.
                 o.position = float4(-2,-2,-2,1);
-                UNITY_BRANCH if (mask <= 0 || metres <= .95 || metres >= 25) return o;
+                if (mask <= 0 || metres <= .95 || metres >= 25) return o;
                 float t = _SplatFieldClock.x;
                 float4 music = _SplatFieldSignal;
                 float bass = max(music.x, music.w);
                 float detail = music.z;
                 float power = sqrt(saturate(dot(music,float4(.46,.29,.45,.36))));
                 float level = mask * mask * _SplatFieldClock.z * power;
-                float3 q = local * _SplatFieldOrigin.w;
-                float3 seed = FieldSeed(float3(v.launch.w, 17, 7));
+                float3 seed = FieldSeed(float3(abs(v.launch.w), 17, 7));
                 float3 rand = 2 * seed - 1;
+                // The accent inherits each program's timing, not the distant
+                // source cell. Spread its phases in a stable local volume.
+                float3 q = accent ? rand : local * _SplatFieldOrigin.w;
                 float3 n = ray / dist;
                 float3 path = 0;
                 float3 shape = 1;
@@ -204,8 +213,10 @@ Shader "SplatXR/QuestFieldFragments"
                 {
                     float r = sqrt(dot(q,q) + .085);
                     float age = frac(phase - .075 * r);
-                    float charge = FieldBand((age - .135) * 7.5);
-                    float blast = FieldBand((age - .56) * 2.36);
+                    // Switch from a solid charge to a luminous trail only
+                    // while both are dark. Keep their peaks in musical time.
+                    float charge = FieldBand((age - .135) * 7.5) * (1 - smoothstep(.15,.20,age));
+                    float blast = FieldBand((age - .56) * 2.36) * smoothstep(.20,.25,age);
                     flight = saturate(blast + charge * .54);
                     tangent = q / r;
                     path = tangent * (blast * 1.15 - charge * .26) - .28 * n * flight;
@@ -217,7 +228,9 @@ Shader "SplatXR/QuestFieldFragments"
                 else if (mode == 22) // A fan of trails from a shared real surface point.
                 {
                     float3 group = FieldSeed(floor(q * 17));
-                    float age = frac(phase + group.y - seed.y * .03);
+                    // Stagger the two central shells by two musical beats.
+                    float launch = accent ? .5 * step(.5, frac(13 * seed.y)) : group.y;
+                    float age = frac(phase + launch - seed.y * .03);
                     float fade = 1 - smoothstep(.47, .94, age);
                     flight = smoothstep(0,.15,age) * fade;
                     float2 spoke = FieldOrbit(seed.x);
@@ -230,7 +243,8 @@ Shader "SplatXR/QuestFieldFragments"
                     tangent = reach * (2 - 2 * age) * dir - float3(0, 1.48 * age, 0);
                     stretch = 2.2 + 4.7 * (1 - age) + .75 * rand.z;
                     trail = 1;
-                    hue = saturate(.74 * group.x + .26 * seed.y);
+                    hue = accent ? saturate(.5 + .45 * FieldSin(seed.x + .125 * t) + .1 * rand.z) :
+                        saturate(.74 * group.x + .26 * seed.y);
                     size = .023 + .009 * seed.z;
                 }
                 else if (mode == 23) // Tumbling glass.
@@ -254,6 +268,37 @@ Shader "SplatXR/QuestFieldFragments"
                     path = (float3(orbit.x * .58, .92 * age + .18 * orbit.y, orbit.y * .32) - .6 * n) * flight;
                     size = .029 + .02 * detail;
                     hue = .37 + .63 * seed.z;
+                }
+
+                // The scan stays active across the room. Just the marked
+                // pieces take these short paths relative to the chosen point.
+                UNITY_BRANCH if (accent)
+                {
+                    if (mode <= 9)
+                    {
+                        float3 lattice = floor(rand * 3 + .5);
+                        path += lattice * (flight * .19);
+                        size *= .75;
+                    }
+                    else if (mode <= 12)
+                    {
+                        path += (mode == 11 ? float3(.05,.56,.25) : float3(.54,.18,.54)) * rand * flight;
+                    }
+                    else if (mode == 19)
+                    {
+                        float side = seed.x < .5 ? 1 : -1;
+                        float2 arc = FieldOrbit(side * (phase - .23 * seed.z)) * side;
+                        tangent = side * float3(-arc.y, arc.x, 0);
+                        trail = 1;
+                        flight = (.9 - .57 * seed.z) * (.8 + .2 * bass);
+                        path = float3(arc * (.61 + .09 * rand.y), .14 * side + .08 * rand.z) - .29 * n;
+                        hue = .5 + .5 * side;
+                    }
+                    else if (mode == 20)
+                    {
+                        path += float3(rand.x * .50, .20 * rand.z, .34 * rand.y) * flight;
+                    }
+                    else if (mode == 18 || mode >= 23) path += .58 * rand * flight;
                 }
 
                 float range = smoothstep(.95,1.58,metres) * (1 - smoothstep(13,25,metres));
@@ -302,7 +347,9 @@ Shader "SplatXR/QuestFieldFragments"
                 UNITY_BRANCH if (i.shade.x < 0)
                 {
                     half x = i.corner.x;
-                    half y = .5h + .5h * i.corner.y;
+                    // Partial pixel coverage can extrapolate y below the end of
+                    // a thin trail. A negative tail would re-light its outer rim.
+                    half y = saturate(.5h + .5h * i.corner.y);
                     half head = saturate(1.0h - 1.45h * x * x - 24.0h * (y - .79h) * (y - .79h));
                     half hot = head * head;
                     half blur = saturate(1.0h - x * x);

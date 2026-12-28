@@ -30,6 +30,77 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void OnlyContinuousTrailsUseTheTwoEndFaces()
+        {
+            using var parts = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name),
+                new[] { Vector3.forward * 3f }, 1, Vector3.zero);
+            Assert.AreEqual(1, parts.Count);
+            var view = new MaterialPropertyBlock();
+            var other = new MaterialPropertyBlock();
+            parts.Bind(other, 1, QuestFieldPattern.Supernova, 1);
+            foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+            {
+                if (!QuestFieldFragments.Supports(mode)) continue;
+                parts.Bind(view, 1, mode, 1);
+                int id = (int)mode;
+                Assert.AreEqual(id == 19 || id == 20 || id == 22 ? 1 : 0,
+                    QuestFieldFragments.Submesh(view), mode.ToString());
+                Assert.Zero(QuestFieldFragments.Submesh(other), "do not change the other camera's draw");
+            }
+        }
+
+        [Test]
+        public void SurfaceEmitterIsOptionalBoundedAndIndependentOfBothPalettes()
+        {
+            foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+            {
+                var a = QuestSplatField.Sample(mode, Vector3.up, 2.5, Vector3.one, 1);
+                var b = a.WithEmitter();
+                Assert.IsFalse(a.HasEmitter);
+                Assert.AreEqual(QuestFieldFragments.Supports(mode), b.HasEmitter, mode.ToString());
+                Assert.AreEqual(a.Origin, b.Origin);
+                Assert.AreEqual(a.Signal, b.Signal);
+                Assert.AreEqual(a.Clock, b.Clock);
+                Assert.AreEqual(a.Pattern, b.Pattern);
+                Assert.AreEqual(b.HasEmitter, b.WithPalette(Vector3.zero, Vector3.right).HasEmitter);
+                Assert.AreEqual(b.HasEmitter, b.WithPalette(Vector3.one, Vector3.left, Vector3.up).HasEmitter);
+                Assert.IsFalse(b.WithEmitter(false).HasEmitter);
+                Assert.IsFalse(QuestSplatField.Sample(mode, Vector3.one, 1, Vector3.zero, 0).WithEmitter().HasEmitter);
+            }
+            Assert.IsFalse(QuestFieldFragments.FromEmitter(0, 0));
+            foreach (int total in new[] { 1, 2, 6, 8, 765, 768, 893, 2162, 4195, QuestFieldFragments.Limit })
+            {
+                int count = 0;
+                for (int i = 0; i < total; ++i)
+                    if (QuestFieldFragments.FromEmitter(i, total)) ++count;
+                Assert.AreEqual(System.Math.Min(128, (total + 5) / 6), count, total.ToString());
+            }
+        }
+
+        [Test]
+        public void SurfaceEmitterResetsOnTheNextDrawWithoutTouchingOtherViews()
+        {
+            using var parts = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name),
+                new[] { Vector3.forward * 3f }, 1, Vector3.zero);
+            var view = new MaterialPropertyBlock();
+            var other = new MaterialPropertyBlock();
+            int key = Shader.PropertyToID("_SplatFlight");
+            parts.Bind(view, 1, QuestFieldPattern.Fireworks, 1, true);
+            parts.Bind(other, 1, QuestFieldPattern.Fireworks, 1);
+            Assert.AreEqual(1, view.GetVector(key).w);
+            Assert.Zero(other.GetVector(key).w);
+            var held = parts.MaterialFor(view);
+            var plain = parts.MaterialFor(other);
+            Assert.AreNotSame(held, plain);
+            Assert.IsTrue(held.IsKeywordEnabled(QuestFieldFragments.EmitterKeyword));
+            Assert.IsFalse(plain.IsKeywordEnabled(QuestFieldFragments.EmitterKeyword));
+            parts.Bind(view, 1, QuestFieldPattern.Fireworks, 1);
+            Assert.Zero(view.GetVector(key).w);
+            Assert.AreSame(plain, parts.MaterialFor(view));
+            Assert.IsTrue(held.IsKeywordEnabled(QuestFieldFragments.EmitterKeyword));
+        }
+
+        [Test]
         public void FragmentSeedsOnlyUseOriginalSlotsAndKeepTheClosestSampleInEachDirection()
         {
             var origin = new Vector3(1, 2, 3);
@@ -49,6 +120,65 @@ namespace SplatXR.Tests
             Assert.IsFalse(QuestFieldFragments.Supports(QuestFieldPattern.Heartbeat));
             Assert.IsTrue(QuestFieldFragments.Supports(QuestFieldPattern.VoxelWave));
             Assert.IsTrue(QuestFieldFragments.Supports(QuestFieldPattern.Fireworks));
+        }
+
+        [Test]
+        public void FineAimRetainsTwoSurfacePointsWithoutAddingAnotherCube()
+        {
+            var points = new[] { Vector3.forward, new Vector3(.052f, 0, 1.02f),
+                Vector3.forward * 3, Vector3.up };
+            var mesh = QuestFieldFragments.Collect(points, 3, Vector3.zero, out var targets);
+            CollectionAssert.AreEqual(new[] { 0 }, System.Array.FindAll(mesh, i => i >= 0));
+            CollectionAssert.AreEquivalent(new[] { 0, 1 }, targets);
+            Assert.AreEqual(1, QuestFieldFragments.Find(targets, points,
+                new Ray(Vector3.zero, points[1]), .8f, 4, .5f));
+            Assert.IsEmpty(QuestFieldFragments.Collect(null, 3, Vector3.zero, out targets));
+            Assert.IsEmpty(targets);
+        }
+
+        [Test]
+        public void FieldAimUsesTheRayOriginAndDirectionAndIgnoresNearOrRearPoints()
+        {
+            var origin = new Vector3(3, -1, 2);
+            var positions = new[] { origin + Vector3.back, origin, origin + Vector3.forward * .4f,
+                origin + new Vector3(.06f, 0, 1), origin + Vector3.forward * 17,
+                origin + new Vector3(.1f, 0, 3), origin + Vector3.forward * 8,
+                Vector3.positiveInfinity };
+            int[] slots = { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+            var ray = new Ray(origin, Vector3.forward);
+            int Pick(float min, float max, float cone) =>
+                QuestFieldFragments.Find(slots, positions, ray, min, max, cone);
+            Assert.AreEqual(6, Pick(.5f, 20, 7), "closer of two equally well aligned anchors");
+            Assert.AreEqual(5, Pick(.5f, 6, 7), "prefer the smaller angle, not the smaller lateral distance");
+            Assert.AreEqual(3, Pick(.5f, 2, 4));
+            Assert.AreEqual(-1, Pick(.5f, 2, 3));
+            Assert.AreEqual(4, Pick(17, 17, 0), "closed interval and exact direction");
+            Assert.AreEqual(-1, Pick(0, .1f, 10));
+            Assert.AreEqual(-1, Pick(18, 30, 70));
+            Assert.AreEqual(0, QuestFieldFragments.Find(slots, positions,
+                new Ray(origin, Vector3.back), 1, 1, 1));
+        }
+
+        [Test]
+        public void InvalidFieldAimNeverPublishesAnAnchor()
+        {
+            var centers = new[] { Vector3.forward };
+            var slots = new[] { 0 };
+            var ray = new Ray(Vector3.zero, Vector3.forward);
+            int Pick(float min, float max, float cone) =>
+                QuestFieldFragments.Find(slots, centers, ray, min, max, cone);
+            Assert.AreEqual(-1, Pick(-1, 5, 10));
+            Assert.AreEqual(-1, Pick(3, 1, 10));
+            Assert.AreEqual(-1, Pick(float.NaN, 5, 7));
+            Assert.AreEqual(-1, Pick(0, float.PositiveInfinity, 7));
+            Assert.AreEqual(-1, Pick(0, 5, -2));
+            Assert.AreEqual(-1, Pick(0, 5, 90));
+            Assert.AreEqual(-1, Pick(0, 5, float.NaN));
+            Assert.AreEqual(-1, QuestFieldFragments.Find(slots, centers, default, 0, 5, 10));
+            Assert.AreEqual(-1, QuestFieldFragments.Find(slots, centers,
+                new Ray(Vector3.positiveInfinity, Vector3.forward), 0, 5, 10));
+            Assert.AreEqual(-1, QuestFieldFragments.Find(null, centers, ray, 0, 5, 10));
+            Assert.AreEqual(-1, QuestFieldFragments.Find(slots, null, ray, 0, 5, 10));
         }
 
         [Test]

@@ -332,6 +332,34 @@ float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, flo
     return z + dot(z, tangent) * gradient;
 }
 #endif
+// Keep the full signal path and the field-only path on the same transfer
+// curve, including negative and over-range material values.
+float3 SplatInkInput(float3 rgb, out float guard, out float y)
+{
+    float3 linearRGB = rgb;
+    #if defined(SPLATXR_BASE_PROJECTION)
+    // Keep the selected blend space through both silence and attacks.
+    if (_SplatEncodedScan > 0.5) linearRGB = GammaToLinearSpace(rgb);
+    #endif
+    // Fade out on over-range SH and authored glow. Never clamp the scan.
+    float hi = max(linearRGB.r, max(linearRGB.g, linearRGB.b));
+    float lo = min(linearRGB.r, min(linearRGB.g, linearRGB.b));
+    guard = saturate(1.0 + 8.0 * min(lo, 1.0 - hi));
+    y = dot(linearRGB, float3(0.2126, 0.7152, 0.0722));
+    return linearRGB;
+}
+
+float3 SplatInkResult(float3 rgb, float3 linearRGB, float3 change)
+{
+    #if defined(SPLATXR_BASE_PROJECTION)
+    // Subtract the same approximate transfer function at rest. Points
+    // outside the sphere retain the exact input even on the scan path.
+    if (_SplatEncodedScan > 0.5)
+        change = LinearToGammaSpace(linearRGB + change) - LinearToGammaSpace(linearRGB);
+    #endif
+    return rgb + change;
+}
+
 #if defined(SPLATXR_FIELD_ACTIVE)
 float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent, float3 fieldInk)
 #elif defined(SPLATXR_HIT_COLOR)
@@ -343,17 +371,9 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
     float3 delta = world - _SplatGameSphere.xyz;
     float falloff = saturate(1.0 - dot(delta, delta) * _SplatGameSphere.w);
     float amount = _SplatGameTint.w * falloff * falloff;
-    float3 linearRGB = rgb;
-    #if defined(SPLATXR_BASE_PROJECTION)
-    // Keep the selected blend space through both silence and attacks.
-    if (_SplatEncodedScan > 0.5) linearRGB = GammaToLinearSpace(rgb);
-    #endif
-    // Fade out on over-range SH and authored glow. Never clamp the scan.
-    float hi = max(linearRGB.r, max(linearRGB.g, linearRGB.b));
-    float lo = min(linearRGB.r, min(linearRGB.g, linearRGB.b));
-    float guard = saturate(1.0 + 8.0 * min(lo, 1.0 - hi));
+    float guard, y;
+    float3 linearRGB = SplatInkInput(rgb, guard, y);
     amount *= guard;
-    float y = dot(linearRGB, float3(0.2126, 0.7152, 0.0722));
     float3 target = y + saturate(min(y, 1.0 - y)) * _SplatGameTint.xyz;
     float3 change = (target - linearRGB) * amount;
 #if defined(SPLATXR_FIELD_ACTIVE)
@@ -389,13 +409,7 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
         float3 lift = (1.0 - base) * light * (0.32 + 0.56 * saturate(y));
         change += strength * (lift - 0.42 * base * (1.0 - light));
     }
-    #if defined(SPLATXR_BASE_PROJECTION)
-    // Subtract the same approximate transfer function at rest. Points
-    // outside the sphere retain the exact input even on the scan path.
-    if (_SplatEncodedScan > 0.5)
-        change = LinearToGammaSpace(linearRGB + change) - LinearToGammaSpace(linearRGB);
-    #endif
-    return rgb + change;
+    return SplatInkResult(rgb, linearRGB, change);
 }
 #endif
 
@@ -556,7 +570,29 @@ v2f vert (appdata v)
         return o;
     }
 
-#if defined(SPLATXR_LOCAL_PULSE)
+#if defined(SPLATXR_FIELD_ACTIVE)
+    float3 localCenter = centerPos * _ScaleFactor;
+    // Both eyes and all vertices share the same two optional hit slots.
+    // Avoid radial influence, shape and tint math when only the field is bound.
+    float3 radial = 0, radialB = 0;
+    float w = 0, wB = 0, stretch = 0, stretchB = 0, gainAB = 0;
+    float3 offset = 0;
+    bool useHits = _SplatLocalGain != 0.0 || _SplatSecondGain != 0.0 ||
+        _SplatHitTint.w > 0.0 || _SplatSecondTint.w > 0.0;
+    UNITY_BRANCH if (useHits)
+    {
+        radial = localCenter - _SplatLocalPulse.xyz;
+        w = saturate(1.0 - dot(radial, radial) * _SplatLocalPulse.w);
+        stretch = _SplatLocalGain * w;
+        radialB = localCenter - _SplatSecondPulse.xyz;
+        wB = saturate(1.0 - dot(radialB, radialB) * _SplatSecondPulse.w);
+        stretchB = _SplatSecondGain * wB;
+        offset = (stretch * w) * radial + (stretchB * wB) * radialB;
+        gainAB = stretch * w + stretchB * wB;
+    }
+    SplatField field = EvaluateField(localCenter);
+    float4 worldCenter = mul(localToWorld, float4(localCenter + (offset + field.offset), 1.0));
+#elif defined(SPLATXR_LOCAL_PULSE)
     float3 localCenter = centerPos * _ScaleFactor;
     float3 radial = localCenter - _SplatLocalPulse.xyz;
     float w = saturate(1.0 - dot(radial, radial) * _SplatLocalPulse.w);
@@ -585,10 +621,6 @@ v2f vert (appdata v)
     float stretchB = _SplatSecondGain * wB;
     float expansionB = stretchB * wB;
     float3 offset = expansion * radial + expansionB * radialB;
-#if defined(SPLATXR_FIELD_ACTIVE)
-    SplatField field = EvaluateField(localCenter);
-    offset += field.offset;
-#endif
     float4 worldCenter = mul(localToWorld, float4(localCenter + offset, 1.0));
 #else
     float4 worldCenter = mul(localToWorld, float4(localCenter + expansion * radial, 1.0));
@@ -638,7 +670,20 @@ v2f vert (appdata v)
     float3 J1 = float3(0, focal * invZ, -(focal * viewCenter.y) * s);
     float3 T0 = mul(J0, MV);
     float3 T1 = mul(J1, MV);
-#if defined(SPLATXR_LOCAL_PULSE)
+#if defined(SPLATXR_FIELD_ACTIVE)
+    // Each displacement is defined on the rest position. Apply the field
+    // Jacobian once, then add derivatives of both contacts to those rows.
+    float3 dT0 = FieldRow(T0, field), dT1 = FieldRow(T1, field);
+    UNITY_BRANCH if (useHits)
+    {
+        float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
+        float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
+        dT0 = dT0 + gainAB * T0 + dot(T0, radial) * gradient + dot(T0, radialB) * gradientB;
+        dT1 = dT1 + gainAB * T1 + dot(T1, radial) * gradient + dot(T1, radialB) * gradientB;
+    }
+    T0 = dT0;
+    T1 = dT1;
+#elif defined(SPLATXR_LOCAL_PULSE)
     // Chain the local deformation Jacobian into both projection rows.
     // Works on thin and singular Gaussians without inverting covariance.
 #if defined(SPLATXR_GAME_TWIST)
@@ -649,15 +694,9 @@ v2f vert (appdata v)
 #if defined(SPLATXR_GAME_DUAL_PULSE)
     // One identity term and the sum of the two displacement derivatives.
     float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
-#if defined(SPLATXR_FIELD_ACTIVE)
-    float gainAB = expansion + expansionB;
-    T0 = FieldRow(T0, field) + gainAB * T0 + dot(T0, radial) * gradient + dot(T0, radialB) * gradientB;
-    T1 = FieldRow(T1, field) + gainAB * T1 + dot(T1, radial) * gradient + dot(T1, radialB) * gradientB;
-#else
     float scaleAB = 1.0 + (expansion + expansionB);
     T0 = scaleAB * T0 + (dot(T0, radial) * gradient + dot(T0, radialB) * gradientB);
     T1 = scaleAB * T1 + (dot(T1, radial) * gradient + dot(T1, radialB) * gradientB);
-#endif
 #else
     T0 = (1.0 + expansion) * T0 + dot(T0, radial) * gradient;
     T1 = (1.0 + expansion) * T1 + dot(T1, radial) * gradient;
@@ -858,9 +897,21 @@ v2f vert (appdata v)
     tintMix += _SplatSecondTint.w;
 #endif
 #if defined(SPLATXR_FIELD_ACTIVE)
-    tintMix += field.ink.x;
-#endif
+    UNITY_BRANCH if (tintMix <= 0.0)
+    {
+        UNITY_BRANCH if (field.ink.x > 0.0)
+        {
+            float3 rgb = o.colorOpacity.rgb;
+            float guard, y;
+            float3 linearRGB = SplatInkInput(rgb, guard, y);
+            float3 ink = FieldColor(linearRGB, y, guard, field.ink);
+            o.colorOpacity.rgb = SplatInkResult(rgb, linearRGB, ink);
+        }
+    }
+    else
+#else
     UNITY_BRANCH if (tintMix > 0.0)
+#endif
     {
         float a = _SplatHitTint.w * w * w;
 #if defined(SPLATXR_GAME_DUAL_PULSE)

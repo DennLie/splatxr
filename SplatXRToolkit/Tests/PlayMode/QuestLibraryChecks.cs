@@ -1930,7 +1930,7 @@ namespace SplatXR.Tests
             Assert.AreEqual(Vector3.zero, response.Bands);
         }
 
-        private static readonly string[] FieldCases = { "rain", "dust", "dustFine", "vortex", "visibility", "target", "idle" };
+        private static readonly string[] FieldCases = { "rain", "dust", "dustFine", "vortex", "visibility", "target", "idle", "heart", "hands" };
 
         [UnityTest]
         public IEnumerator FieldKeepsGeometryAndCompositeInSync([ValueSource(nameof(FieldCases))] string check)
@@ -1950,11 +1950,13 @@ namespace SplatXR.Tests
             var tex = new Texture2D(129, 129, TextureFormat.RGBA32, false, true);
             RenderTexture other = null;
             var prior = RenderTexture.active;
-            void Submit(QuestFieldPattern mode, double time, QuestLocalPulse hit = default)
+            void Submit(QuestFieldPattern mode, double time, QuestLocalPulse hit = default,
+                QuestLocalPulse second = default, float originX = 0f)
             {
-                var field = QuestSplatField.Sample(mode, center, time, Vector3.one, 1f);
+                var field = QuestSplatField.Sample(mode, center + originX * Vector3.right, time, Vector3.one, 1f);
                 gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
-                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field), gamePulse: hit);
+                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field), gamePulse: hit,
+                    secondPulse: second);
             }
             Color32[] Capture()
             {
@@ -2006,6 +2008,56 @@ namespace SplatXR.Tests
                     Assert.LessOrEqual(System.Math.Abs(a.r - b.r) + System.Math.Abs(a.g - b.g) +
                         System.Math.Abs(a.b - b.b), 3, "visible color step at the cell's wrap");
                 }
+                else if (check == "heart")
+                {
+                    // Equal radii contract together. Their colors should travel
+                    // across the room instead of brightening in perfect unison.
+                    Vector3 Pigment(Color32[] view)
+                    {
+                        Vector3 sum = default;
+                        float alpha = 0;
+                        foreach (var p in view)
+                        {
+                            alpha += p.a;
+                            sum += new Vector3(p.r, p.g, p.b);
+                        }
+                        Assert.Greater(alpha, 2000);
+                        return sum / alpha;
+                    }
+                    Submit(QuestFieldPattern.Heartbeat, .33, originX: -1);
+                    Vector3 left = Pigment(Capture());
+                    Submit(QuestFieldPattern.Heartbeat, .33, originX: 1);
+                    Vector3 right = Pigment(Capture());
+                    Assert.Greater((left - right).magnitude, .15f, "a crest and a trough at equal radii");
+                }
+                else if (check == "hands")
+                {
+                    // Geometric gains cancel for the same support, but both
+                    // color accents must survive while a field remains active.
+                    var a = new QuestLocalPulse(center, .34f, .4f, Vector3.right, 1);
+                    var b = new QuestLocalPulse(center, .34f, -.4f, Vector3.up, 1);
+                    Assert.IsTrue(QuestLocalPulse.TryPair(ref a, ref b));
+                    Assert.AreNotEqual(0, b.Gain);
+                    Submit(QuestFieldPattern.Heartbeat, .12);
+                    var solo = Capture();
+                    Submit(QuestFieldPattern.Heartbeat, .12, a, b);
+                    // The single test splat has no LoD tree. A radial contact
+                    // needs a padded selection even at the center of the image.
+                    if (!gpu.SubmittedPulse(a, b))
+                    {
+                        FinishSelection(gpu);
+                        Submit(QuestFieldPattern.Heartbeat, .12, a, b);
+                    }
+                    Assert.IsTrue(gpu.SubmittedPulse(a, b));
+                    var pair = Capture();
+                    Assert.AreEqual(QuestFieldPattern.Heartbeat, gpu.LastSubmission.GameField);
+                    Assert.Greater(System.Math.Abs(pair[mid].g - solo[mid].g) +
+                        System.Math.Abs(pair[mid].b - solo[mid].b), 5, "both hands must reach the field");
+                    Submit(QuestFieldPattern.Heartbeat, .12, b, a);
+                    CollectionAssert.AreEqual(pair, Capture(), "a pair is independent of hand order");
+                    Submit(QuestFieldPattern.Heartbeat, .12);
+                    CollectionAssert.AreEqual(solo, Capture(), "contacts cannot leak into the field alone");
+                }
                 else if (check == "idle")
                 {
                     Submit(QuestFieldPattern.Tide, 1, QuestLocalPulse.Twist(center, .5f, 0));
@@ -2040,6 +2092,40 @@ namespace SplatXR.Tests
                 Object.Destroy(tex);
             }
             yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator MusicAimReportsTheSourceIdAndExpiresWithThePreparedScan()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            // QuestSplatData reflects X at import. Aim in the renderer local coordinate system.
+            var ray = new Ray(Vector3.zero, new Vector3(-.6f, 0, 2));
+            bool Aim(out Vector3 point, out int id) => library.TryFindFieldAnchor(ray, .9f, 8, 3, out point, out id);
+            Assert.IsFalse(Aim(out _, out _));
+            yield return WaitFor(() => library.Current != null);
+            Assert.IsFalse(Aim(out _, out _));
+            var shader = Shader.Find("SplatXR/QuestFieldFragments");
+            Assert.AreEqual(2, library.PrepareFieldFragments(shader, Vector3.zero));
+            Assert.IsTrue(Aim(out var hit, out int source));
+            Assert.AreEqual(1, source, "the package reverses the slot order");
+            Assert.AreEqual(new Vector3(-.6f, 0, 2), hit);
+            Assert.IsTrue(library.TryFindFieldAnchor(new Ray(Vector3.zero, Vector3.forward),
+                .8f, 8, 3, out hit, out source));
+            Assert.AreEqual(0, source);
+            Assert.AreEqual(new Vector3(0, 0, 2), hit);
+            Assert.IsFalse(library.TryFindFieldAnchor(new Ray(Vector3.zero, Vector3.up),
+                .8f, 8, 3, out hit, out source));
+            Assert.AreEqual(Vector3.zero, hit);
+            Assert.AreEqual(-1, source);
+            library.ClearFieldFragments();
+            Assert.IsFalse(Aim(out _, out _));
+            Assert.AreEqual(2, library.PrepareFieldFragments(shader, Vector3.zero));
+            library.LoadScene(green);
+            Assert.IsTrue(library.IsLoading);
+            Assert.IsFalse(Aim(out _, out _), "never issue a new anchor from a retiring scan");
+            yield return WaitFor(() => library.CurrentFile == green);
+            Assert.IsFalse(Aim(out _, out _));
         }
 
         [UnityTest]
@@ -2132,29 +2218,90 @@ namespace SplatXR.Tests
                 var fragments = Shader.Find("SplatXR/QuestFieldFragments");
                 Assert.AreEqual(0, library.PrepareFieldFragments(null, Vector3.zero));
                 Assert.AreEqual(2, library.PrepareFieldFragments(fragments, Vector3.zero));
-                var changedPieces = new bool[2];
-                for (int step = 0; step < 12; ++step)
+                foreach (var mode in new[] { QuestFieldPattern.VoxelWave, QuestFieldPattern.Fountain,
+                    QuestFieldPattern.Supernova, QuestFieldPattern.Fireworks })
                 {
-                    Assert.IsTrue(input.SetFieldFrame(QuestSplatField.Sample(QuestFieldPattern.VoxelWave,
-                        center, .167 * step, Vector3.one, 1)));
-                    Draw();
-                    Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
-                    Assert.AreEqual(2, gpu.LastSubmission.Splats);
-                    Assert.AreEqual(order, gpu.LastSubmission.Order);
-                    var with = new[] { Capture(0), Capture(1) };
-                    var saved = gpu.Fragments;
-                    gpu.Fragments = null;
-                    Draw();
-                    Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
-                    for (int eye = 0; eye < 2; ++eye)
+                    var changedPieces = new bool[2];
+                    for (int step = 0; step < 18; ++step)
                     {
-                        Color32[] image = Capture(eye);
-                        for (int i = 0; i < image.Length; ++i)
-                            if (System.Math.Abs(with[eye][i].g - image[i].g) > 24) changedPieces[eye] = true;
+                        Assert.IsTrue(input.SetFieldFrame(QuestSplatField.Sample(mode,
+                            center, .167 * step, Vector3.one, 1)));
+                        Draw();
+                        Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
+                        Assert.AreEqual(2, gpu.LastSubmission.Splats);
+                        Assert.AreEqual(order, gpu.LastSubmission.Order);
+                        var with = new[] { Capture(0), Capture(1) };
+                        var saved = gpu.Fragments;
+                        gpu.Fragments = null;
+                        Draw();
+                        Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
+                        for (int eye = 0; eye < 2; ++eye)
+                        {
+                            Color32[] image = Capture(eye);
+                            for (int i = 0; i < image.Length; ++i)
+                                if (System.Math.Abs(with[eye][i].g - image[i].g) > 12 ||
+                                    System.Math.Abs(with[eye][i].b - image[i].b) > 12 ||
+                                    System.Math.Abs(with[eye][i].r - image[i].r) > 12) changedPieces[eye] = true;
+                        }
+                        gpu.Fragments = saved;
                     }
-                    gpu.Fragments = saved;
+                    Assert.IsTrue(changedPieces[0] && changedPieces[1], mode.ToString());
                 }
-                Assert.IsTrue(changedPieces[0] && changedPieces[1]);
+                // Put the accent away from the original launch points. It must
+                // move the additional geometry and leave the visible order intact.
+                var accent = QuestSplatField.Sample(QuestFieldPattern.Fireworks,
+                    new Vector3(.38f, .22f, 2.4f), .73, Vector3.one, 1, radius: .05f);
+                Assert.IsTrue(input.SetFieldFrame(accent));
+                Draw();
+                var off = new[] { Capture(0), Capture(1) };
+                Assert.IsTrue(input.SetFieldFrame(accent.WithEmitter()));
+                Draw();
+                Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
+                Assert.AreEqual(2, gpu.LastSubmission.Splats);
+                Assert.AreEqual(order, gpu.LastSubmission.Order);
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreNotEqual(off[eye], Capture(eye), "expected a local burst");
+                Assert.IsTrue(input.SetFieldFrame(accent));
+                Draw();
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreEqual(off[eye], Capture(eye), "stale local burst");
+                // A fixed original chooses a known seed. A small mask keeps
+                // the test card still while the selected piece changes model.
+                void CheckTrail(QuestFieldPattern mode, Vector3 source, double t)
+                {
+                    var normal = gpu.Fragments;
+                    using var single = new QuestFieldFragments(fragments, new[] { source }, 1, Vector3.zero);
+                    try
+                    {
+                        gpu.Fragments = single;
+                        Color32[][] At(double beat)
+                        {
+                            var field = QuestSplatField.Sample(mode, Vector3.forward * 4,
+                                beat, Vector3.one, 1, radius: .05f).WithEmitter();
+                            Assert.IsTrue(input.SetFieldFrame(field));
+                            Draw();
+                            Assert.AreEqual(1, gpu.LastSubmission.FragmentCount);
+                            return new[] { Capture(0), Capture(1) };
+                        }
+                        var prev = At(t - .0001);
+                        var after = At(t + .0001);
+                        var middle = At(t);
+                        int painted = 0, jumps = 0;
+                        for (int eye = 0; eye < 2; ++eye)
+                            for (int i = 0; i < middle[eye].Length; ++i)
+                            {
+                                int delta = middle[eye][i].a - rest[eye][i].a;
+                                if (delta > 12) ++painted;
+                                if (System.Math.Abs(prev[eye][i].a - middle[eye][i].a) > 48 ||
+                                    System.Math.Abs(after[eye][i].a - middle[eye][i].a) > 48) ++jumps;
+                            }
+                        Assert.Positive(painted, mode + " must still be visible");
+                        Assert.LessOrEqual(jumps, 1, mode + " changed shape at high opacity");
+                    }
+                    finally { gpu.Fragments = normal; }
+                }
+                CheckTrail(QuestFieldPattern.Supernova, Vector3.forward * 4, .91279);
+                CheckTrail(QuestFieldPattern.Comets, new Vector3(-.4f, -.7f, 4), 1.4215234375);
                 input.ResetSignals();
                 Draw();
                 Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);

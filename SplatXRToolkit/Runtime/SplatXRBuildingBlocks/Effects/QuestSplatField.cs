@@ -21,6 +21,8 @@ namespace SplatXR
     public readonly struct QuestSplatField
     {
         public QuestFieldPattern Pattern { get; }
+        /// <summary>Some prepared pieces will launch at the field origin.</summary>
+        public bool HasEmitter { get; }
         public bool Active => Pattern != QuestFieldPattern.Off;
         internal int Family => ((int)Pattern - 1) / 6;
         internal readonly Vector4 Origin, Signal, Clock;
@@ -50,6 +52,7 @@ namespace SplatXR
             Vector4 input, float amount, float size, float radius)
         {
             Pattern = pattern;
+            HasEmitter = false;
             Origin = new Vector4(origin.x, origin.y, origin.z, 1f / size);
             Signal = input;
             // Keep the fractional beat accurate on long tracks. All shader phases repeat within 64 beats.
@@ -61,10 +64,11 @@ namespace SplatXR
             Warm = Colors[first + 2];
         }
 
-        // A palette can be overridden without changing the deformation or its clock.
-        private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm)
+        // A palette or launch selection may change independently of the song clock.
+        private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm, bool emitter)
         {
             Pattern = source.Pattern;
+            HasEmitter = emitter;
             Origin = source.Origin;
             Signal = source.Signal;
             Clock = source.Clock;
@@ -73,13 +77,24 @@ namespace SplatXR
             Warm = warm;
         }
 
+        /// <summary>
+        /// Redirect a bounded subset of the optional flying pieces to the
+        /// field origin. No effect on programs without pieces or on silence.
+        /// Prepare the mesh on the scene library once before use.
+        /// </summary>
+        public QuestSplatField WithEmitter(bool enabled = true)
+        {
+            enabled &= QuestFieldFragments.Supports(Pattern);
+            return enabled == HasEmitter ? this : new QuestSplatField(this, Cool, Mid, Warm, enabled);
+        }
+
         /// <summary>Two linear RGB endpoints for an authored game palette. Invalid colors retain the existing pair.</summary>
         public QuestSplatField WithPalette(Vector3 cool, Vector3 warm)
         {
             if (!Active || !float.IsFinite(cool.sqrMagnitude) || !float.IsFinite(warm.sqrMagnitude))
                 return this;
             Vector4 a = Clamp(cool), b = Clamp(warm);
-            return new QuestSplatField(this, a, .5f * (a + b), b);
+            return new QuestSplatField(this, a, .5f * (a + b), b, HasEmitter);
         }
 
         /// <summary>Linear RGB for the shadows, middle stop and crest, independent of the motion.</summary>
@@ -87,7 +102,7 @@ namespace SplatXR
         {
             if (!Active || !float.IsFinite(cool.sqrMagnitude) || !float.IsFinite(mid.sqrMagnitude) ||
                 !float.IsFinite(warm.sqrMagnitude)) return this;
-            return new QuestSplatField(this, Clamp(cool), Clamp(mid), Clamp(warm));
+            return new QuestSplatField(this, Clamp(cool), Clamp(mid), Clamp(warm), HasEmitter);
         }
 
         // Use the eye that built the visible list. Uniform scale preserves a local

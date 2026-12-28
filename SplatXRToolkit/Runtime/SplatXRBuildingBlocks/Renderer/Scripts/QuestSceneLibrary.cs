@@ -131,6 +131,24 @@ namespace SplatXR
             Current.Fragments = null;
         }
 
+        /// <summary>
+        /// Find the prepared original closest to the aim direction, breaking ties by distance.
+        /// Use loaded scan coordinates (already X-reflected) before material scale for the ray and result.
+        /// The angular radius is in [0, 90) degrees. Returns false during a load or without
+        /// prepared fragments. This sparse effect control does not test occlusion or physics.
+        /// </summary>
+        public bool TryFindFieldAnchor(Ray aim, float minRange, float maxRange, float halfAngleDegrees,
+            out Vector3 anchor, out int sourceIndex)
+        {
+            anchor = default;
+            sourceIndex = -1;
+            if (IsLoading || Current?.Fragments == null) return false;
+            int slot = Current.Fragments.FindAnchor(Centers, aim, minRange, maxRange, halfAngleDegrees);
+            if (!TryGetSourceIndex(slot, out sourceIndex)) return false;
+            anchor = Centers[slot];
+            return true;
+        }
+
         // Both slot and source index refer to originals. LoD proxies have no single source ID.
         public bool TryGetSourceIndex(int slot, out int index)
         {
