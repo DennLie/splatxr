@@ -22,9 +22,11 @@ namespace SplatXR
         private static readonly int SourcesId = Shader.PropertyToID("_SplatFlightSources");
         private static readonly int PosesId = Shader.PropertyToID("_SplatFlightPoses");
         private static readonly int CountId = Shader.PropertyToID("_SplatFlightCount");
+        private static readonly int OriginId = Shader.PropertyToID("_SplatFieldOrigin");
+        private static readonly int EyeId = Shader.PropertyToID("_SplatFieldEye");
         private static readonly int[] FlightParams =
         {
-            FlightId, Shader.PropertyToID("_SplatFieldOrigin"), Shader.PropertyToID("_SplatFieldEye"),
+            FlightId, OriginId, EyeId,
             Shader.PropertyToID("_SplatFieldClock"), Shader.PropertyToID("_SplatFieldSignal"),
             Shader.PropertyToID("_SplatFieldCool"), Shader.PropertyToID("_SplatFieldMid"),
             Shader.PropertyToID("_SplatFieldWarm")
@@ -34,6 +36,8 @@ namespace SplatXR
         private readonly int basic, emitter;
         private int queued;
         private bool retired;
+        private int warmupFrame = -1;
+        private MaterialPropertyBlock dormant;
         private readonly int[] anchors;
         internal int Count { get; }
 
@@ -262,6 +266,33 @@ namespace SplatXR
             }
         }
 
+        private bool CanPrepare => motion && preparedMaterial && sources.IsValid() && poses.IsValid();
+
+        internal bool RequestWarmup()
+        {
+            if (retired || !CanPrepare) return false;
+            if (dormant == null)
+            {
+                // Use the ordinary capped mesh, compute kernel and prepared material.
+                // Keep both scales finite. Zero clock gain and zero bands make every
+                // pose hidden, even when the last live draw used a custom emitter.
+                dormant = new MaterialPropertyBlock();
+                Bind(dormant, 1f, QuestFieldPattern.Fireworks, 1f);
+                dormant.SetVector(OriginId, new Vector4(0, 0, 0, 1));
+                dormant.SetVector(EyeId, new Vector4(0, 0, 0, 1));
+            }
+            warmupFrame = Time.frameCount;
+            return true;
+        }
+
+        internal MaterialPropertyBlock TakeWarmup()
+        {
+            if (warmupFrame < 0) return null;
+            bool pending = warmupFrame == Time.frameCount;
+            warmupFrame = -1;
+            return pending ? dormant : null;
+        }
+
         internal void Bind(MaterialPropertyBlock properties, float scale, QuestFieldPattern mode, float opacity,
             bool emitter = false)
         {
@@ -297,7 +328,7 @@ namespace SplatXR
         // if another view of this scene has overwritten the scratch buffer.
         internal bool PrepareFlight(CommandBuffer commands, MaterialPropertyBlock properties)
         {
-            if (!motion || !preparedMaterial || !sources.IsValid() || !poses.IsValid()) return false;
+            if (!CanPrepare) return false;
             int kernel = properties.GetVector(FlightId).w > 0f ? emitter : basic;
             foreach (int id in FlightParams)
                 commands.SetComputeVectorParam(motion, id, properties.GetVector(id));

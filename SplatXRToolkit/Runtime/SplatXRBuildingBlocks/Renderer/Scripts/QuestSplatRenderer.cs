@@ -57,6 +57,8 @@ namespace SplatXR
         public readonly int FragmentCount;
         /// <summary>A shared GPU calculation for the flying pieces was queued before the scan.</summary>
         public readonly bool PreparedFlight;
+        /// <summary>One dormant flight was queued during loading. It contributes no visible pieces.</summary>
+        public readonly bool FlightWarmup;
         public readonly bool GameTwist;
         /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
         public readonly float GameMotionGain;
@@ -79,6 +81,7 @@ namespace SplatXR
             GameField = gameField;
             FragmentCount = fragmentCount;
             PreparedFlight = preparedFlight && scanPass && fragmentCount > 0;
+            FlightWarmup = preparedFlight && scanPass && fragmentCount == 0 && gameField == QuestFieldPattern.Off;
             GameMotionGain = gameMotionGain;
             GameMotionGain2 = gameMotionGain2;
             GameTwist = gameTwist && gameMotionGain != 0f;
@@ -1634,11 +1637,16 @@ namespace SplatXR
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0,
                         scanPass && this.scanPass.PreparedFlight);
                 }
+                // Consume on the next submission, even if a live field or a fallback
+                // path supersedes the request. Never change the scan's own uniforms.
+                var warmup = Fragments?.TakeWarmup();
+                if (warmup != null && (gameColor.Field.Active || !supportsField || view.Crop ||
+                    TemporaryCoverage || camera.orthographic)) warmup = null;
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
-                        instances, isolatedScanSide, pieces))
+                        instances, isolatedScanSide, warmup == null ? pieces : Fragments, warmup))
                     {
                         Record(1, true);
                         return;

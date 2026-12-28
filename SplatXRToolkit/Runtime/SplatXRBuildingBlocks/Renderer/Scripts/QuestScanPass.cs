@@ -95,7 +95,8 @@ namespace SplatXR
             material.GetFloat(Temperature) == 0f && material.GetFloat(Cdl) <= .5f;
 
         public bool Queue(Camera camera, Shader shader, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0, QuestFieldFragments pieces = null)
+            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0, QuestFieldFragments pieces = null,
+            MaterialPropertyBlock warmup = null)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -140,7 +141,10 @@ namespace SplatXR
             }
             // The flight has no dependency on the eye matrices or the scan
             // color target. Finish it once before either eye starts drawing.
-            bool prepared = pieces != null && pieces.PrepareFlight(commands, properties);
+            var flight = warmup ?? properties;
+            bool prepared = pieces != null && pieces.PrepareFlight(commands, flight);
+            // Never route an idle request through the visible vertex fallback.
+            if (warmup != null && !prepared) pieces = null;
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
@@ -155,7 +159,7 @@ namespace SplatXR
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
             // A late camera target change must discard both draws.
-            pieces?.Queue(commands, properties, prepared);
+            pieces?.Queue(commands, flight, prepared);
             commands.ReleaseTemporaryRT(LayerId);
             if (attached != camera || camera.commandBufferCount == 0)
             {

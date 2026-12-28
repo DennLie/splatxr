@@ -132,6 +132,15 @@ namespace SplatXR
         }
 
         /// <summary>
+        /// Request one invisible flight draw while loading, after PrepareSharedFieldFragments.
+        /// Call on the main thread before rendering. The request expires this frame and a
+        /// live field takes precedence. True means accepted, not executed. Check the
+        /// submission's FlightWarmup flag for the queued scan. This can add GPU work.
+        /// </summary>
+        public bool RequestFieldWarmup() =>
+            !IsLoading && Current?.Fragments?.RequestWarmup() == true;
+
+        /// <summary>
         /// Return to the pure splat field on the next submission. A queued scan or
         /// portal pair can finish its current frame with the previous geometry.
         /// </summary>

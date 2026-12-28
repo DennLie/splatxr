@@ -125,6 +125,23 @@ on the next submission. An already queued scan or pair finishes with the
 previous geometry. Source opacity at or below half an 8-bit step is suppressed
 so a faint fragment cannot leave color behind when alpha rounds to zero.
 
+### Optional first use during loading
+
+To exercise the prepared draw once, request `library.RequestFieldWarmup()`
+in an early `Update` during loading, after the mesh is ready. This can add
+work to that frame. Use a flag to call it only once. If a loading coroutine
+resumes after the renderer's `Update`, set the flag there and consume it in
+the following early `Update`. Use a script execution order earlier than the
+renderer, such as `[DefaultExecutionOrder(-500)]`.
+
+The call returns whether the request was accepted. It expires in the same
+frame. A live field takes precedence. A normal idle scan uses the shared
+kernel and a capped mesh with zero music and zero motion strength. A direct
+or portal submission uses no warmup. Check `QuestSubmission.FlightWarmup`
+for the queued scan. `PreparedFlight` and `FragmentCount` still refer to
+active animation. A queued warmup does not guarantee that the camera
+presented that frame or that a driver will keep all state resident.
+
 ## Place a field with a controller
 
 The same preparation builds a finer grid for pointing. It holds at most

@@ -8,6 +8,23 @@ using UnityEngine.TestTools;
 
 namespace SplatXR.Tests
 {
+#if UNITY_EDITOR
+    // Match a game feeding the default-order renderer from an earlier Update.
+    [DefaultExecutionOrder(-500)]
+    internal sealed class FlightLoadRequester : MonoBehaviour
+    {
+        public QuestSceneLibrary Pending;
+        public int Accepted = -1;
+
+        private void Update()
+        {
+            if (!Pending) return;
+            if (Pending.RequestFieldWarmup()) Accepted = Time.frameCount;
+            Pending = null;
+        }
+    }
+#endif
+
     public class QuestLibraryChecks
     {
         private Camera previous, camera;
@@ -2295,6 +2312,162 @@ namespace SplatXR.Tests
                 Assert.IsFalse(legacy.PrepareFlight(current, LaunchBlock(legacy, QuestFieldPattern.Crystal, 1, 1, false)));
             }
             finally { Object.Destroy(image); }
+        }
+
+        [UnityTest]
+        public IEnumerator LoadingFlightRunsOnceBeforeTheFirstBeat()
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            renderer.questScanComposite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 &&
+                renderer.QuestLastSubmission.ScanPass);
+            var shader = Shader.Find(QuestFieldFragments.Name);
+            Assert.AreEqual(2, library.PrepareSharedFieldFragments(shader, Vector3.zero, LoadFlightShader()));
+
+            var sender = scene.AddComponent<FlightLoadRequester>();
+            var driver = camera.gameObject.AddComponent<PortalCaptureDriver>();
+            var seen = new List<QuestSubmission>();
+            void Observe(Camera view)
+            {
+                if (view != camera) return;
+                var draw = renderer.QuestLastSubmission;
+                if (draw.InFrame(Time.frameCount) && (seen.Count == 0 || seen[seen.Count - 1].Frame != draw.Frame))
+                    seen.Add(draw);
+            }
+            Camera.onPostRender += Observe;
+            driver.Capture = camera.Render;
+            try
+            {
+                // A coroutine can resume after the normal renderer Update.
+                // A late request cannot patch an existing submission or leak
+                // into a later frame.
+                double deadline = Time.realtimeSinceStartupAsDouble + 5;
+                yield return new WaitUntil(() => renderer.QuestLastSubmission.InFrame(Time.frameCount) ||
+                    Time.realtimeSinceStartupAsDouble > deadline);
+                Assert.IsTrue(renderer.QuestLastSubmission.InFrame(Time.frameCount));
+                Assert.IsTrue(library.RequestFieldWarmup());
+                int late = Time.frameCount;
+                yield return WaitFor(() => seen.Exists(x => x.Frame > late));
+                Assert.IsFalse(seen.Exists(x => x.FlightWarmup));
+                sender.Pending = library;
+                yield return WaitFor(() => sender.Accepted >= 0 && seen.Exists(x => x.Frame > sender.Accepted));
+                var draws = seen.FindAll(x => x.FlightWarmup);
+                Assert.AreEqual(1, draws.Count);
+                Assert.AreEqual(sender.Accepted, draws[0].Frame);
+                Assert.IsTrue(draws[0].ScanPass);
+                Assert.AreEqual(QuestFieldPattern.Off, draws[0].GameField);
+                Assert.IsFalse(draws[0].PreparedFlight);
+                Assert.Zero(draws[0].FragmentCount);
+            }
+            finally
+            {
+                Camera.onPostRender -= Observe;
+                driver.Capture = null;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator LoadingFlightWarmupIsInvisibleAndExpires()
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            Assert.IsFalse(library.RequestFieldWarmup());
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var shader = Shader.Find(QuestFieldFragments.Name);
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            var gpu = library.Current;
+            var tex = new Texture2D(129, 129, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            void Submit(bool warming, bool music = false)
+            {
+                var field = music ? QuestSplatField.Sample(QuestFieldPattern.Fireworks,
+                    Vector3.forward * 2, 1.36, Vector3.one, 1).WithEmitter() : default;
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field));
+                var draw = gpu.LastSubmission;
+                Assert.IsTrue(draw.ScanPass);
+                Assert.AreEqual(warming, draw.FlightWarmup);
+                Assert.AreEqual(music, draw.PreparedFlight);
+                Assert.AreEqual(music ? 2 : 0, draw.FragmentCount);
+                Assert.AreEqual(music ? QuestFieldPattern.Fireworks : QuestFieldPattern.Off, draw.GameField);
+            }
+            Color32[] Capture()
+            {
+                camera.Render();
+                RenderTexture.active = target;
+                tex.ReadPixels(new Rect(0, 0, 129, 129), 0, 0, false);
+                RenderTexture.active = prior;
+                return tex.GetPixels32();
+            }
+            try
+            {
+                Assert.IsFalse(library.RequestFieldWarmup());
+                Assert.AreEqual(2, library.PrepareFieldFragments(shader, Vector3.zero));
+                Assert.IsFalse(library.RequestFieldWarmup(), "The vertex fallback must not receive an idle draw.");
+                Submit(false);
+                var idle = Capture();
+                Assert.IsTrue(System.Array.Exists(idle, p => p.a > 0));
+                var flight = LoadFlightShader();
+                Assert.AreEqual(2, library.PrepareSharedFieldFragments(shader, Vector3.zero, flight));
+                Submit(false);
+                CollectionAssert.AreEqual(idle, Capture(), "Preparing the mesh is opt-in and silent.");
+                Assert.IsTrue(library.RequestFieldWarmup());
+                Submit(true);
+                CollectionAssert.AreEqual(idle, Capture(), "No hidden piece can leave a color or alpha trace.");
+                Submit(false);
+                CollectionAssert.AreEqual(idle, Capture(), "Only one submission consumes the request.");
+                Assert.IsTrue(library.RequestFieldWarmup());
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0);
+                Assert.IsFalse(gpu.LastSubmission.ScanPass);
+                Assert.IsFalse(gpu.LastSubmission.FlightWarmup);
+                Assert.Zero(gpu.LastSubmission.FragmentCount);
+                // A direct draw may still be queued for this camera. Finish it
+                // before comparing pixels of the next standalone scan.
+                Capture();
+                Submit(false);
+                Submit(false, true);
+                var fireworks = Capture();
+                CollectionAssert.AreNotEqual(idle, fireworks);
+                Assert.IsTrue(library.RequestFieldWarmup());
+                Submit(false, true);
+                CollectionAssert.AreEqual(fireworks, Capture(), "A live beat always wins.");
+                Submit(false);
+                CollectionAssert.AreEqual(idle, Capture(), "An actual flight also consumes the request.");
+                Assert.IsTrue(library.RequestFieldWarmup());
+                Submit(true);
+                CollectionAssert.AreEqual(idle, Capture(), "No motion from the previous emitter can survive.");
+                Assert.IsTrue(library.RequestFieldWarmup());
+                yield return null;
+                Submit(false);
+                CollectionAssert.AreEqual(idle, Capture(), "A missed loading frame must not warm up later.");
+                Assert.IsTrue(library.RequestFieldWarmup());
+                Assert.AreEqual(2, library.PrepareSharedFieldFragments(shader, Vector3.zero, flight));
+                Submit(false);
+                Assert.IsTrue(library.RequestFieldWarmup());
+                Submit(true);
+                library.ClearFieldFragments();
+                Assert.IsFalse(library.RequestFieldWarmup());
+                CollectionAssert.AreEqual(idle, Capture(), "Retain queued buffers until the final scan is drawn.");
+                Submit(false);
+                CollectionAssert.AreEqual(idle, Capture());
+            }
+            finally
+            {
+                RenderTexture.active = prior;
+                Object.Destroy(tex);
+            }
         }
 
         [UnityTest]
