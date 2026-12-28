@@ -108,6 +108,29 @@ namespace SplatXR
         internal Vector3[] Centers { get; private set; }
         internal int? OriginalCount => sourceIds?.Length;
 
+        /// <summary>
+        /// Optionally build one reusable mesh of flying pieces for the current scan.
+        /// Call once after sceneChanged, on the main thread. The entry point is in
+        /// original scan units before the material scale. Zero means unavailable.
+        /// A replacement scan never inherits the previous mesh.
+        /// </summary>
+        public int PrepareFieldFragments(Shader shader, Vector3 entry)
+        {
+            if (Current == null) return 0;
+            var pieces = new QuestFieldFragments(shader, Centers, OriginalCount ?? 0, entry);
+            ClearFieldFragments();
+            if (pieces.Count != 0) Current.Fragments = pieces;
+            return pieces.Count;
+        }
+
+        /// <summary>Return to the pure splat field without modifying the scan or input.</summary>
+        public void ClearFieldFragments()
+        {
+            if (Current == null) return;
+            Current.Fragments?.Dispose();
+            Current.Fragments = null;
+        }
+
         // Both slot and source index refer to originals. LoD proxies have no single source ID.
         public bool TryGetSourceIndex(int slot, out int index)
         {

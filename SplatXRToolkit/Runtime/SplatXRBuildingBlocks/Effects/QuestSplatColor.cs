@@ -11,7 +11,8 @@ namespace SplatXR
     {
         internal readonly Vector4 Tint;
         internal readonly Vector4 Sphere;
-        public bool Active => Tint.w > 0 || Wave.Active;
+        public bool Active => Tint.w > 0 || Wave.Active || Field.Active;
+        public QuestSplatField Field { get; }
         public QuestLightWave Wave { get; }
 
         /// <summary>Replace only this frame's moving light. Default removes the light and keeps the tint.</summary>
@@ -22,6 +23,18 @@ namespace SplatXR
             Tint = color.Tint;
             Sphere = color.Sphere;
             Wave = wave;
+            Field = color.Field;
+        }
+
+        /// <summary>Set or clear the room field without changing the grade or light wave.</summary>
+        public QuestSplatColor WithField(QuestSplatField field) => new QuestSplatColor(this, field);
+
+        private QuestSplatColor(QuestSplatColor color, QuestSplatField field)
+        {
+            Tint = color.Tint;
+            Sphere = color.Sphere;
+            Wave = color.Wave;
+            Field = field;
         }
 
         /// <summary>Linear RGB selects hue, not brightness. White removes chroma.</summary>

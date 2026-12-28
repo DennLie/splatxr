@@ -38,7 +38,7 @@ namespace SplatXR
     }
 
     /// <summary>
-    /// Last draw queued by one renderer. Passes counts API draws (or one queued scan pass).
+    /// Last draw queued by one renderer. Passes counts scan draws (or one queued scan pass).
     /// A stereo instanced draw counts once. A portal pair counts twice and shares one list.
     /// This does not imply that either eye was visible, rendered or presented.
     /// </summary>
@@ -51,6 +51,10 @@ namespace SplatXR
         public readonly bool GameColor;
         /// <summary>A moving light was supplied to this draw. Its surface can still be outside the band.</summary>
         public readonly bool GameWave;
+        /// <summary>The room field bound for this submission, or Off on a fallback path.</summary>
+        public readonly QuestFieldPattern GameField;
+        /// <summary>Separate fragment mesh pieces submitted per pass, before culling and flight envelopes.</summary>
+        public readonly int FragmentCount;
         public readonly bool GameTwist;
         /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
         public readonly float GameMotionGain;
@@ -59,7 +63,7 @@ namespace SplatXR
 
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
             bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
-            bool gameWave = false)
+            bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0)
         {
             Frame = frame;
             Passes = passes;
@@ -69,6 +73,8 @@ namespace SplatXR
             ScanPass = scanPass;
             GameColor = gameColor;
             GameWave = gameWave;
+            GameField = gameField;
+            FragmentCount = fragmentCount;
             GameMotionGain = gameMotionGain;
             GameMotionGain2 = gameMotionGain2;
             GameTwist = gameTwist && gameMotionGain != 0f;
@@ -94,6 +100,16 @@ namespace SplatXR
         private const string SphereKeyword = "SPLATXR_SPHERE_SHADOW";
         private const string GameColorKeyword = "SPLATXR_GAME_COLOR";
         private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
+        private static readonly string[] FieldKeywords =
+            { "SPLATXR_FIELD_FLOW", "SPLATXR_FIELD_CELLS", "SPLATXR_FIELD_ORBIT", "SPLATXR_FIELD_BURST" };
+        private static readonly int FieldOriginId = Shader.PropertyToID("_SplatFieldOrigin");
+        private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
+        private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");
+        private static readonly int FieldEyeId = Shader.PropertyToID("_SplatFieldEye");
+        private static readonly int FieldCoolId = Shader.PropertyToID("_SplatFieldCool");
+        private static readonly int FieldMidId = Shader.PropertyToID("_SplatFieldMid");
+        private static readonly int FieldWarmId = Shader.PropertyToID("_SplatFieldWarm");
+        private static readonly int FieldClipId = Shader.PropertyToID("_SplatFieldClip");
         private static readonly int LocalPulseId = Shader.PropertyToID("_SplatLocalPulse");
         private const string GameDualKeyword = "SPLATXR_GAME_DUAL_PULSE";
         private static readonly int SecondPulseId = Shader.PropertyToID("_SplatSecondPulse");
@@ -189,7 +205,7 @@ namespace SplatXR
         private readonly QuestHarmonicBuffer harmonicBuffer;
         internal bool AllowDirectionalColors { get; set; }
         internal bool ExtendDirectionalColors { get; set; }
-        private bool hasDirectionalKeyword, hasDualKeyword, supportsHitColor, supportsWave;
+        private bool hasDirectionalKeyword, hasDualKeyword, supportsHitColor, supportsWave, supportsField;
         internal bool HasDirectionalColors => harmonicBuffer?.Ready == true;
         internal bool UsingDirectionalColors { get; private set; }
         internal bool UsingSphereShadow { get; private set; }
@@ -258,6 +274,7 @@ namespace SplatXR
         private Upload upload;
         private BoundsJob boundsJob;
         public bool Ready => selection != null;
+        internal QuestFieldFragments Fragments { get; set; }
         internal bool HasOrder { get; private set; }
         private QuestScenePackage preparing;
         private int uploaded;
@@ -314,6 +331,10 @@ namespace SplatXR
             supportsBlend = baseShader && shader && material.HasProperty(ProxyFadeIds[QuestLodBlend.MaxGroups - 1]);
             hasDualKeyword = baseShader && shader && shader.keywordSpace.FindKeyword(GameDualKeyword).isValid;
             supportsWave = shader && material.HasProperty(WaveTintId);
+            supportsField = baseShader && shader && material.HasProperty(FieldClockId);
+            if (supportsField)
+                foreach (string key in FieldKeywords)
+                    supportsField &= shader.keywordSpace.FindKeyword(key).isValid;
             supportsHitColor = baseShader && shader && material.HasProperty(HitTintId) && material.HasProperty(SecondTintId);
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
@@ -900,6 +921,44 @@ namespace SplatXR
             return PulseHistory.Save;
         }
 
+        // Field variants have two optional radial hits. Always overwrite their uniforms,
+        // including the frame following a two-handed hit, to avoid replaying stale values.
+        private void BindField(in QuestSplatField field, Vector4 eye, float scale, bool first, bool second, in View view)
+        {
+            properties.SetVector(FieldOriginId, field.Origin);
+            properties.SetVector(FieldSignalId, field.Signal);
+            properties.SetVector(FieldClockId, field.Clock);
+            properties.SetVector(FieldCoolId, field.Cool);
+            properties.SetVector(FieldMidId, field.Mid);
+            properties.SetVector(FieldWarmId, field.Warm);
+            properties.SetVector(FieldEyeId, eye);
+            // Fade geometric motion before the edge of the published selection.
+            // Use one view for both eyes. Positions already include material scale.
+            // The same prepared order can cover many head rotations. Follow
+            // the validated current frusta, retaining the original sort eye.
+            bool prepared = displayedDetail != null && displayedDetail == view.Detail;
+            Matrix4x4 clip = prepared ? view.Left : publishedView.Left;
+            if (prepared ? view.Stereo : publishedView.Stereo)
+            {
+                Matrix4x4 right = prepared ? view.Right : publishedView.Right;
+                for (int i = 0; i < 16; ++i) clip[i] = (clip[i] + right[i]) * .5f;
+            }
+            properties.SetMatrix(FieldClipId, clip * (prepared ? view.Matrix : publishedView.Matrix) *
+                Matrix4x4.Scale(Vector3.one / scale));
+            if (!first)
+            {
+                properties.SetVector(LocalPulseId, Vector4.zero);
+                properties.SetFloat(LocalGainId, 0f);
+                properties.SetVector(HitTintId, Vector4.zero);
+            }
+            if (!second)
+            {
+                properties.SetVector(SecondPulseId, Vector4.zero);
+                properties.SetFloat(SecondGainId, 0f);
+                properties.SetVector(SecondTintId, Vector4.zero);
+            }
+        }
+
         public void Render(Camera camera, Material source, Transform transform, float interval, float padding,
             bool crop, Vector3 cropMin, Vector3 cropMax, Vector3 rotation, int splatBudget, float pixelBudget,
             QuestTurnMode turnMode = QuestTurnMode.Standard, bool trimEdges = false, float backdropStart = 0f,
@@ -1469,6 +1528,19 @@ namespace SplatXR
                 submittedSecond = dual ? secondPulse.Sphere : default;
                 submittedTwist = localPulse && twist;
                 bool deform = localPulse && gain != 0f;
+                Vector4 fieldEye = default;
+                bool field = Packed && supportsField && gameColor.Field.Active && !(twist && deform) && !camera.orthographic &&
+                    QuestLocalPulse.Uniform(view.Matrix) &&
+                    gameColor.Field.TryOrderEye(publishedView.Matrix, publishedView.Eye, materialScale, out fieldEye);
+                if (field)
+                {
+                    BindField(gameColor.Field, fieldEye, materialScale, deform, dual, view);
+                    // The shader limits offsets to 0.45 world units at the recorded scale.
+                    // A unit-sphere projection can amplify this by at most a factor of two.
+                    float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
+                        Mathf.Max(model.GetColumn(1).sqrMagnitude, model.GetColumn(2).sqrMagnitude)));
+                    drawPadding += .9f * stretch / fieldEye.w;
+                }
                 // Color alone must use the original projection arithmetic. Even
                 // a zero-strength displacement can change edge coverage by a bit.
                 if (baseShader)
@@ -1478,28 +1550,34 @@ namespace SplatXR
                         properties.SetVector(LocalPulseId, gamePulse.Sphere);
                         properties.SetFloat(LocalGainId, gain);
                         if (twist) properties.SetVector(TwistAxisId, axis);
-                    else if (supportsHitColor) properties.SetVector(HitTintId, gamePulse.Tint);
+                        else if (supportsHitColor) properties.SetVector(HitTintId, gamePulse.Tint);
                         if (dual)
                         {
                             properties.SetVector(SecondPulseId, secondPulse.Sphere);
                             properties.SetFloat(SecondGainId, secondPulse.Gain);
-                        if (supportsHitColor) properties.SetVector(SecondTintId, secondPulse.Tint);
+                            if (supportsHitColor) properties.SetVector(SecondTintId, secondPulse.Tint);
                         }
                     }
-                    if (dual) material.EnableKeyword(GameDualKeyword);
+                    if (supportsField)
+                    {
+                        for (int i = 0; i < FieldKeywords.Length; ++i)
+                            if (field && gameColor.Field.Family == i) material.EnableKeyword(FieldKeywords[i]);
+                            else material.DisableKeyword(FieldKeywords[i]);
+                    }
+                    if (dual && !field) material.EnableKeyword(GameDualKeyword);
                     else material.DisableKeyword(GameDualKeyword);
-                    if (deform && !twist && !dual) material.EnableKeyword(GamePulseKeyword);
+                    if (deform && !twist && !dual && !field) material.EnableKeyword(GamePulseKeyword);
                     else material.DisableKeyword(GamePulseKeyword);
                     if (deform && twist) material.EnableKeyword(GameTwistKeyword);
                     else material.DisableKeyword(GameTwistKeyword);
                 }
                 bool wave = Packed && supportsWave && gameColor.Wave.Active;
-                bool tinted = (Packed && gameColor.Tint.w > 0) || wave ||
+                bool tinted = field || (Packed && gameColor.Tint.w > 0) || wave ||
                 (deform && !twist && supportsHitColor && (gamePulse.Tint.w > 0f || (dual && secondPulse.Tint.w > 0f)));
-                bool colorOnly = tinted && !deform;
+                bool colorOnly = tinted && !deform && !field;
                 if (colorOnly) material.EnableKeyword(GameColorKeyword);
                 else material.DisableKeyword(GameColorKeyword);
-                if (colorOnly || deform)
+                if (colorOnly || deform || field)
                 {
                     properties.SetVector(GameTintId, gameColor.Tint);
                     properties.SetVector(GameSphereId, gameColor.Sphere);
@@ -1525,6 +1603,18 @@ namespace SplatXR
                     receiveShadows = false,
                     lightProbeUsage = LightProbeUsage.Off
                 };
+                // The optional mesh lives outside the sort and scan texture. Do not
+                // draw it on a cropped view, through an unready list or in a backdrop pass.
+                float opacity = field && Fragments != null ? Mathf.Clamp01(source.GetFloat(TransparencyId)) : 0f;
+                var pieces = opacity > 0f && !view.Crop && !TemporaryCoverage && backdropStart <= 0f &&
+                    QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
+                if (pieces != null)
+                {
+                    pieces.Bind(properties, materialScale, gameColor.Field.Pattern, opacity);
+                    var bounds = renderParams.worldBounds;
+                    bounds.Expand(4f);
+                    renderParams.worldBounds = bounds;
+                }
                 var weights = mixEnabled ? blend.Weights(Time.frameCount) : default;
                 int activeGroups = BindBlend(weights);
                 int instances = 1 + (SubmittedCount - 1) / batchSize;
@@ -1536,13 +1626,14 @@ namespace SplatXR
                     UsingSphereShadow = shadow;
                     UsingLocalPulse = localPulse;
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
-                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave);
+                        AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave,
+                        field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0);
                 }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
-                        instances, isolatedScanSide))
+                        instances, isolatedScanSide, pieces))
                     {
                         Record(1, true);
                         return;
@@ -1552,16 +1643,18 @@ namespace SplatXR
                 if (pair && queuePortal)
                 {
                     portalCommands ??= new QuestPortalCommands();
-                    if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances))
+                    if (portalCommands.Queue(portalLeft, portalRight, renderParams.layer, quads, material, properties, instances, pieces))
                         Record(2, false);
                     return;
                 }
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
+                pieces?.Draw(renderParams);
                 Record(1, false);
                 if (pair)
                 {
                     renderParams.camera = portalRight;
                     Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
+                    pieces?.Draw(renderParams);
                     Record(2, false);
                 }
             }
@@ -1804,6 +1897,8 @@ namespace SplatXR
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
             portalCommands?.Dispose();
+            Fragments?.Dispose();
+            Fragments = null;
             boundsJob?.Discard();
             boundsJob = null;
             foreach (var page in pages) page?.Dispose();
@@ -1812,7 +1907,7 @@ namespace SplatXR
             DestroyOwned(material);
         }
 
-        private static void DestroyOwned(Object owned)
+        internal static void DestroyOwned(Object owned)
         {
             if (owned == null) return;
 #if UNITY_EDITOR

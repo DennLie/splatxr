@@ -1930,6 +1930,283 @@ namespace SplatXR.Tests
             Assert.AreEqual(Vector3.zero, response.Bands);
         }
 
+        private static readonly string[] FieldCases = { "rain", "dust", "dustFine", "vortex", "visibility", "target", "idle" };
+
+        [UnityTest]
+        public IEnumerator FieldKeepsGeometryAndCompositeInSync([ValueSource(nameof(FieldCases))] string check)
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            var center = new Vector3(0, 0, 4);
+            var positions = new[] { center };
+            using var gpu = new QuestSplatRenderer(material, 1, true, null);
+            Assert.IsTrue(gpu.Prepare(default, positions, new[] { Vector3.one * .5f }, new[] { 1f },
+                new[] { new Vector3(.0576f, 0, 0) }, new[] { new Vector3(.000625f, 0, .000625f) }, 0));
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var tex = new Texture2D(129, 129, TextureFormat.RGBA32, false, true);
+            RenderTexture other = null;
+            var prior = RenderTexture.active;
+            void Submit(QuestFieldPattern mode, double time, QuestLocalPulse hit = default)
+            {
+                var field = QuestSplatField.Sample(mode, center, time, Vector3.one, 1f);
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field), gamePulse: hit);
+            }
+            Color32[] Capture()
+            {
+                camera.Render();
+                RenderTexture.active = camera.targetTexture;
+                tex.ReadPixels(new Rect(0, 0, 129, 129), 0, 0, false);
+                RenderTexture.active = prior;
+                return tex.GetPixels32();
+            }
+            try
+            {
+                Submit(QuestFieldPattern.Off, 0);
+                FinishSelection(gpu);
+                Submit(QuestFieldPattern.Off, 0);
+                Assert.IsTrue(gpu.LastSubmission.ScanPass);
+                var rest = Capture();
+                int mid = 64 * 129 + 64;
+                Assert.Greater(rest[mid].a, 128);
+                if (check == "vortex")
+                {
+                    Submit(QuestFieldPattern.Vortex, 1);
+                    var moved = Capture();
+                    // At the origin a 1 mm x step maps to roughly (.78, 1.32) mm.
+                    // The long axis of the Gaussian should follow those two points.
+                    double xx = 0, yy = 0, xy = 0;
+                    for (int i = 0; i < moved.Length; ++i)
+                    {
+                        int x = i % 129 - 64, y = i / 129 - 64;
+                        xx += x * x * moved[i].a;
+                        yy += y * y * moved[i].a;
+                        xy += x * y * moved[i].a;
+                    }
+                    Assert.That(yy / xx, Is.InRange(2.2, 3.3));
+                    Assert.That(System.Math.Abs(xy / xx), Is.InRange(1.40, 1.90));
+                }
+                else if (check == "rain" || check == "dust" || check == "dustFine")
+                {
+                    var mode = check == "rain" ? QuestFieldPattern.Rain : QuestFieldPattern.PixelDust;
+                    // In cell (0,0,0), seed.x = 284/1024, seed.y < .5.
+                    double wrap = (1 - 284 / 1024.0) * 4;
+                    double delta = check == "dustFine" ? .00001 : .002;
+                    Submit(mode, wrap - delta);
+                    var a = Capture()[mid];
+                    Submit(mode, wrap + delta);
+                    var b = Capture()[mid];
+                    Assert.AreEqual(mode, gpu.LastSubmission.GameField);
+                    Assert.Greater(a.a, 230, "before wrap");
+                    Assert.Greater(b.a, 230, "after wrap");
+                    Assert.LessOrEqual(System.Math.Abs(a.r - b.r) + System.Math.Abs(a.g - b.g) +
+                        System.Math.Abs(a.b - b.b), 3, "visible color step at the cell's wrap");
+                }
+                else if (check == "idle")
+                {
+                    Submit(QuestFieldPattern.Tide, 1, QuestLocalPulse.Twist(center, .5f, 0));
+                    Assert.AreEqual(QuestFieldPattern.Tide, gpu.LastSubmission.GameField);
+                }
+                else
+                {
+                    gpu.Fragments = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name), positions, 1, Vector3.zero);
+                    Submit(QuestFieldPattern.VoxelWave, .75);
+                    Assert.AreEqual(1, gpu.LastSubmission.FragmentCount);
+                    Assert.IsTrue(gpu.LastSubmission.ScanPass);
+                    if (check == "target")
+                    {
+                        other = new RenderTexture(target.descriptor);
+                        other.Create();
+                        camera.targetTexture = other;
+                    }
+                    else
+                    {
+                        material.SetFloat("_Transparency", 0);
+                        Submit(QuestFieldPattern.VoxelWave, .75);
+                        Assert.Zero(gpu.LastSubmission.FragmentCount);
+                    }
+                    Assert.IsFalse(System.Array.Exists(Capture(), p => p.a != 0), "stray pieces without scan");
+                }
+            }
+            finally
+            {
+                RenderTexture.active = prior;
+                camera.targetTexture = target;
+                if (other) Object.Destroy(other);
+                Object.Destroy(tex);
+            }
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator MusicFieldMovesRealGeometryInBothEyesAndReleasesWithoutAnOrderChange()
+        {
+            library.initialFile = red;
+            renderer.questSplatBudget = 2;
+            renderer.questFrustumPadding = 0;
+            renderer.questPortalCommands = true;
+            var input = scene.AddComponent<SplatAudioResponse>();
+            input.motion = 0;
+            input.colorMix = 0;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2 && Sample().r > .9f);
+            yield return null;
+            var gpu = library.Current;
+            var eyes = new Camera[2];
+            var tex = new Texture2D(129, 129, TextureFormat.RGBA32, false, true);
+            var pending = typeof(QuestSplatRenderer).GetField("pending",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            void Draw() => renderer.DrawQuest(gpu, camera, material, eyes[0], eyes[1]);
+            Color32[] Capture(int eye)
+            {
+                var old = RenderTexture.active;
+                try
+                {
+                    eyes[eye].Render();
+                    RenderTexture.active = eyes[eye].targetTexture;
+                    tex.ReadPixels(new Rect(0, 0, 129, 129), 0, 0, false);
+                    return tex.GetPixels32();
+                }
+                finally { RenderTexture.active = old; }
+            }
+            try
+            {
+                for (int i = 0; i < eyes.Length; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Field eye").AddComponent<Camera>();
+                    eye.transform.SetParent(camera.transform, false);
+                    eye.transform.localPosition = (i == 0 ? Vector3.left : Vector3.right) * .032f;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.cullingMask = 1 << scene.layer;
+                    eye.clearFlags = CameraClearFlags.SolidColor;
+                    eye.backgroundColor = Color.clear;
+                    eye.fieldOfView = 60;
+                    eye.targetTexture = new RenderTexture(target.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                Draw();
+                if (pending.GetValue(gpu) != null) FinishSelection(gpu);
+                Draw();
+                int order = gpu.LastSubmission.Order;
+                var rest = new[] { Capture(0), Capture(1) };
+                Vector3 center = new Vector3(.11f, -.26f, 1.65f);
+                foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+                {
+                    if (mode == QuestFieldPattern.Off) continue;
+                    var changed = new int[2];
+                    var colored = new int[2];
+                    for (int sample = 0; sample < 8; ++sample)
+                    {
+                        var field = QuestSplatField.Sample(mode, center, .13 + sample * .543, Vector3.one, .92f);
+                        Assert.IsTrue(input.SetFieldFrame(field));
+                        Draw();
+                        Assert.AreEqual(mode, gpu.LastSubmission.GameField);
+                        Assert.AreEqual(2, gpu.LastSubmission.Passes);
+                        Assert.AreEqual(2, gpu.LastSubmission.Splats);
+                        Assert.AreEqual(order, gpu.LastSubmission.Order);
+                        for (int eye = 0; eye < 2; ++eye)
+                        {
+                            var image = Capture(eye);
+                            for (int i = 0; i < image.Length; ++i)
+                            {
+                                if (System.Math.Abs(image[i].a - rest[eye][i].a) > 16) changed[eye]++;
+                                if (image[i].g + image[i].b > 16) colored[eye]++;
+                            }
+                        }
+                    }
+                    for (int eye = 0; eye < 2; ++eye)
+                    {
+                        Assert.Greater(changed[eye], 20, mode + " silhouette, eye " + eye);
+                        Assert.Greater(colored[eye], 20, mode + " color, eye " + eye);
+                    }
+                }
+                var fire = QuestSplatField.Sample(QuestFieldPattern.Fireworks, center, 1, Vector3.one, 1);
+                Assert.IsTrue(input.SetFieldFrame(fire));
+                Draw();
+                var alone = new[] { Capture(0), Capture(1) };
+                Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
+                var fragments = Shader.Find("SplatXR/QuestFieldFragments");
+                Assert.AreEqual(0, library.PrepareFieldFragments(null, Vector3.zero));
+                Assert.AreEqual(2, library.PrepareFieldFragments(fragments, Vector3.zero));
+                var changedPieces = new bool[2];
+                for (int step = 0; step < 12; ++step)
+                {
+                    Assert.IsTrue(input.SetFieldFrame(QuestSplatField.Sample(QuestFieldPattern.VoxelWave,
+                        center, .167 * step, Vector3.one, 1)));
+                    Draw();
+                    Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
+                    Assert.AreEqual(2, gpu.LastSubmission.Splats);
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    var with = new[] { Capture(0), Capture(1) };
+                    var saved = gpu.Fragments;
+                    gpu.Fragments = null;
+                    Draw();
+                    Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
+                    for (int eye = 0; eye < 2; ++eye)
+                    {
+                        Color32[] image = Capture(eye);
+                        for (int i = 0; i < image.Length; ++i)
+                            if (System.Math.Abs(with[eye][i].g - image[i].g) > 24) changedPieces[eye] = true;
+                    }
+                    gpu.Fragments = saved;
+                }
+                Assert.IsTrue(changedPieces[0] && changedPieces[1]);
+                input.ResetSignals();
+                Draw();
+                Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreEqual(rest[eye], Capture(eye), "no stale mesh");
+                library.ClearFieldFragments();
+                Assert.IsNull(gpu.Fragments);
+                Assert.IsTrue(input.SetFieldFrame(fire));
+                Assert.IsTrue(input.SetPulseFrame(
+                    new QuestLocalPulse(new Vector3(0, 0, 2), .34f, .4f, Vector3.up, 2),
+                    new QuestLocalPulse(new Vector3(-.6f, 0, 2), .34f, -.4f, Vector3.forward, 2)));
+                Assert.IsTrue(input.SetWaveFrame(QuestLightWave.Shell(center, .4f, .3f, Vector3.one, .8f)));
+                Draw();
+                Assert.IsTrue(gpu.LastSubmission.GameWave);
+                Assert.AreEqual(fire.Pattern, gpu.LastSubmission.GameField);
+                Assert.Less(gpu.LastSubmission.GameMotionGain2, 0);
+                Assert.Greater(gpu.LastSubmission.GameMotionGain, 0);
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreNotEqual(alone[eye], Capture(eye));
+                Assert.IsTrue(input.SetPulseFrame(default));
+                Assert.IsTrue(input.SetWaveFrame(default));
+                Draw();
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreEqual(alone[eye], Capture(eye), "no stale contact");
+                input.ResetSignals();
+                Draw();
+                Assert.AreEqual(QuestFieldPattern.Off, gpu.LastSubmission.GameField);
+                for (int eye = 0; eye < 2; ++eye)
+                    CollectionAssert.AreEqual(rest[eye], Capture(eye));
+                Assert.IsTrue(input.SetFieldFrame(fire));
+                yield return null;
+                input.BindToPose();
+                Assert.IsFalse(renderer.QuestColor.Field.Active);
+                Assert.IsTrue(input.SetFieldFrame(fire));
+                input.enabled = false;
+                Assert.IsFalse(renderer.QuestColor.Field.Active);
+                Assert.IsFalse(input.SetFieldFrame(fire));
+            }
+            finally
+            {
+                Object.Destroy(tex);
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    var image = eye.targetTexture;
+                    eye.targetTexture = null;
+                    Object.Destroy(eye.gameObject);
+                    if (image) Object.Destroy(image);
+                }
+            }
+        }
+
         [UnityTest]
         public IEnumerator GamePulsePairKeepsEachAccentWithItsOwnHand()
         {

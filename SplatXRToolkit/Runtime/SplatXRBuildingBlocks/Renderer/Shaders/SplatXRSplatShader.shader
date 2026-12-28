@@ -17,6 +17,7 @@ Shader "SplatXR/SplatShader"
         [HideInInspector] _SplatSecondTint ("Second hit color", Vector) = (0,0,0,0)
 
         [HideInInspector] _SplatWaveTint ("Moving light", Vector) = (0,0,0,0)
+        [HideInInspector] _SplatFieldClock ("Music field", Vector) = (0,0,0,0)
 
         [Header(Color Adjustments)]
         _ColorTint ("Color Tint", Color) = (1,1,1,1)
@@ -61,7 +62,7 @@ Shader "SplatXR/SplatShader"
             #pragma multi_compile_local_vertex _ SPLATXR_FILTER_THIN
             #pragma multi_compile_local_vertex _ SPLATXR_SCAN_FOCUS
             #pragma multi_compile_local_vertex _ SPLATXR_DIRECTIONAL
-            #pragma multi_compile_local_vertex _ SPLATXR_GAME_COLOR SPLATXR_GAME_PULSE SPLATXR_GAME_TWIST SPLATXR_GAME_DUAL_PULSE
+            #pragma multi_compile_local_vertex _ SPLATXR_GAME_COLOR SPLATXR_GAME_PULSE SPLATXR_GAME_TWIST SPLATXR_GAME_DUAL_PULSE SPLATXR_FIELD_FLOW SPLATXR_FIELD_CELLS SPLATXR_FIELD_ORBIT SPLATXR_FIELD_BURST
             #pragma multi_compile_local_vertex _ SPLATXR_SPHERE_SHADOW
 
             #define SPLATXR_BASE_PROJECTION

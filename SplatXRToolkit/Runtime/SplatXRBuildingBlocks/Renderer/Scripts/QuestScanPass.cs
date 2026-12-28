@@ -93,7 +93,7 @@ namespace SplatXR
             material.GetFloat(Temperature) == 0f && material.GetFloat(Cdl) <= .5f;
 
         public bool Queue(Camera camera, Shader shader, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0)
+            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0, QuestFieldFragments pieces = null)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -149,6 +149,8 @@ namespace SplatXR
             commands.SetRenderTarget(target);
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
+            // A late camera target change must discard both draws.
+            pieces?.Queue(commands, properties);
             commands.ReleaseTemporaryRT(LayerId);
             if (attached != camera)
             {

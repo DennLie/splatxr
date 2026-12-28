@@ -6,6 +6,13 @@ the existing SplatXR color and displacement shaders. Use just one input
 writer per scan. None of the examples needs a microphone, an audio asset,
 a native plug-in or a change to the playback buffer.
 
+## Moving whole surfaces and fragments
+
+For a packed scan using the base shader, [choose a field](Fields.md) and
+sample it at the absolute beat position. Each of the 24 programs can be
+used with just the original splats. A prepared library can also launch
+small cubes, tiles or trails from original scan points.
+
 ## Silent test before connecting the game
 
 Copy [ScanSignalSetup.cs](ScanSignalSetup.cs),

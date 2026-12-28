@@ -33,7 +33,7 @@ namespace SplatXR
             first.commandBufferCount > 0 && second.commandBufferCount > 0 && Ordered(first, second);
 
         public bool Queue(Camera first, Camera second, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances)
+            MaterialPropertyBlock properties, int instances, QuestFieldFragments pieces = null)
         {
             int layerMask = 1 << layer;
             if (!first || !second || first == second ||
@@ -49,6 +49,7 @@ namespace SplatXR
                 commands ??= new CommandBuffer { name = "SplatXR portal splats" };
                 commands.Clear();
                 commands.DrawMeshInstancedProcedural(mesh, 0, material, 0, instances, properties);
+                pieces?.Queue(commands, properties);
                 if (left != first || right != second ||
                     first.commandBufferCount == 0 || second.commandBufferCount == 0)
                 {

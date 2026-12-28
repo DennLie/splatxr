@@ -290,6 +290,15 @@ float3 SplatRayColor(uint id, float3 world)
 }
 #endif
 
+#if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
+#if defined(SPLATXR_FIELD_FLOW) || defined(SPLATXR_FIELD_CELLS) || defined(SPLATXR_FIELD_ORBIT) || defined(SPLATXR_FIELD_BURST)
+#define SPLATXR_FIELD_ACTIVE
+// These variants include both radial contacts. Unused slots have zero gain.
+#define SPLATXR_GAME_DUAL_PULSE
+#include "SplatXRField.cginc"
+#endif
+#endif
+
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED) && (defined(SPLATXR_GAME_COLOR) || defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST) || defined(SPLATXR_GAME_DUAL_PULSE))
 #define SPLATXR_GAME_COLOR_ACTIVE
 #if defined(SPLATXR_BASE_PROJECTION) && (defined(SPLATXR_GAME_PULSE) || defined(SPLATXR_GAME_TWIST) || defined(SPLATXR_GAME_DUAL_PULSE))
@@ -323,7 +332,9 @@ float3 TwistProjectRow(float3 row, float3 axis, float2 turn, float3 tangent, flo
     return z + dot(z, tangent) * gradient;
 }
 #endif
-#if defined(SPLATXR_HIT_COLOR)
+#if defined(SPLATXR_FIELD_ACTIVE)
+float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent, float3 fieldInk)
+#elif defined(SPLATXR_HIT_COLOR)
 float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent)
 #else
 float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
@@ -345,6 +356,9 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
     float y = dot(linearRGB, float3(0.2126, 0.7152, 0.0722));
     float3 target = y + saturate(min(y, 1.0 - y)) * _SplatGameTint.xyz;
     float3 change = (target - linearRGB) * amount;
+#if defined(SPLATXR_FIELD_ACTIVE)
+    change += FieldColor(linearRGB + change, y, guard, fieldInk);
+#endif
 #if defined(SPLATXR_HIT_COLOR)
     // The local accent takes priority over the shared music tint.
     // Blend in linear space once and leave the original alpha untouched.
@@ -571,6 +585,10 @@ v2f vert (appdata v)
     float stretchB = _SplatSecondGain * wB;
     float expansionB = stretchB * wB;
     float3 offset = expansion * radial + expansionB * radialB;
+#if defined(SPLATXR_FIELD_ACTIVE)
+    SplatField field = EvaluateField(localCenter);
+    offset += field.offset;
+#endif
     float4 worldCenter = mul(localToWorld, float4(localCenter + offset, 1.0));
 #else
     float4 worldCenter = mul(localToWorld, float4(localCenter + expansion * radial, 1.0));
@@ -631,9 +649,15 @@ v2f vert (appdata v)
 #if defined(SPLATXR_GAME_DUAL_PULSE)
     // One identity term and the sum of the two displacement derivatives.
     float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
+#if defined(SPLATXR_FIELD_ACTIVE)
+    float gainAB = expansion + expansionB;
+    T0 = FieldRow(T0, field) + gainAB * T0 + dot(T0, radial) * gradient + dot(T0, radialB) * gradientB;
+    T1 = FieldRow(T1, field) + gainAB * T1 + dot(T1, radial) * gradient + dot(T1, radialB) * gradientB;
+#else
     float scaleAB = 1.0 + (expansion + expansionB);
     T0 = scaleAB * T0 + (dot(T0, radial) * gradient + dot(T0, radialB) * gradientB);
     T1 = scaleAB * T1 + (dot(T1, radial) * gradient + dot(T1, radialB) * gradientB);
+#endif
 #else
     T0 = (1.0 + expansion) * T0 + dot(T0, radial) * gradient;
     T1 = (1.0 + expansion) * T1 + dot(T1, radial) * gradient;
@@ -725,8 +749,11 @@ v2f vert (appdata v)
         if (eigenValue2 <= 0.0) return o;
 
         float2 axis = float2(b, eigenValue1 - a);
-        // For diagonal covariance with a > d this eigenvector can be zero.
-        eigenVector1 = all(axis == 0.0) ? float2(1.0, 0.0) : normalize(axis);
+        // A near-diagonal ellipse can have a nonzero b whose square rounds
+        // to zero near a motion turnaround. Never normalize that vanishing
+        // vector. Use the same horizontal axis as the exactly diagonal case.
+        float length2 = dot(axis, axis);
+        eigenVector1 = length2 > 1e-20 ? axis * rsqrt(max(length2, 1e-20)) : float2(1.0, 0.0);
     }
     float2 eigenVector2 = float2(eigenVector1.y, -eigenVector1.x);
 
@@ -830,6 +857,9 @@ v2f vert (appdata v)
 #if defined(SPLATXR_GAME_DUAL_PULSE)
     tintMix += _SplatSecondTint.w;
 #endif
+#if defined(SPLATXR_FIELD_ACTIVE)
+    tintMix += field.ink.x;
+#endif
     UNITY_BRANCH if (tintMix > 0.0)
     {
         float a = _SplatHitTint.w * w * w;
@@ -843,7 +873,11 @@ v2f vert (appdata v)
 #else
         float4 accent = float4(a * _SplatHitTint.xyz, a);
 #endif
+#if defined(SPLATXR_FIELD_ACTIVE)
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent, field.ink);
+#else
         o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent);
+#endif
     }
 #else
     UNITY_BRANCH if (_SplatGameTint.w + _SplatWaveTint.w > 0.0)
