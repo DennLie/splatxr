@@ -1,0 +1,34 @@
+// Optional. The vertex path remains available without this asset.
+#pragma kernel SplatXRBuildFlights
+#pragma kernel SplatXRBuildEmitterFlights SPLATXR_FIELD_EMITTER
+
+#include "HLSLSupport.cginc"
+#include "SplatXRFlight.cginc"
+
+StructuredBuffer<float4> _SplatFlightSources;
+RWStructuredBuffer<float4> _SplatFlightPoses;
+uint _SplatFlightCount;
+
+void BuildFlight(uint id)
+{
+    if (id >= _SplatFlightCount) return;
+    SplatFlightPose p = SplatFlightAt(_SplatFlightSources[id * 2].xyz, _SplatFlightSources[id * 2 + 1]);
+    uint row = id * 5;
+    _SplatFlightPoses[row] = p.center;
+    _SplatFlightPoses[row + 1] = p.color;
+    _SplatFlightPoses[row + 2] = p.extent;
+    _SplatFlightPoses[row + 3] = p.first;
+    _SplatFlightPoses[row + 4] = p.second;
+}
+
+[numthreads(64, 1, 1)]
+void SplatXRBuildFlights(uint3 thread : SV_DispatchThreadID)
+{
+    BuildFlight(thread.x);
+}
+
+[numthreads(64, 1, 1)]
+void SplatXRBuildEmitterFlights(uint3 thread : SV_DispatchThreadID)
+{
+    BuildFlight(thread.x);
+}

@@ -2143,6 +2143,208 @@ namespace SplatXR.Tests
             Assert.IsFalse(Aim(out _, out _));
         }
 
+        private static MaterialPropertyBlock LaunchBlock(QuestFieldFragments parts,
+            QuestFieldPattern mode, double beat, float opacity, bool emitter)
+        {
+            var field = QuestSplatField.Sample(mode, new Vector3(.3f, .1f, 4), beat, Vector3.one, 1);
+            var block = new MaterialPropertyBlock();
+            block.SetVector("_SplatFieldOrigin", field.Origin);
+            block.SetVector("_SplatFieldSignal", field.Signal);
+            block.SetVector("_SplatFieldClock", field.Clock);
+            block.SetVector("_SplatFieldCool", field.Cool);
+            block.SetVector("_SplatFieldMid", field.Mid);
+            block.SetVector("_SplatFieldWarm", field.Warm);
+            block.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+            block.SetMatrix("_SplatLocalToWorld", Matrix4x4.identity);
+            parts.Bind(block, 1, mode, opacity, emitter);
+            return block;
+        }
+
+        private static Vector3[] LaunchGrid()
+        {
+            var points = new Vector3[17 * 13];
+            for (int i = 0; i < points.Length; ++i)
+                points[i] = new Vector3((i % 17 - 8) * .23f, (i / 17 - 6) * .25f, 3.8f);
+            return points;
+        }
+
+        private Color[] LaunchImage(CommandBuffer commands, Texture2D image)
+        {
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            camera.backgroundColor = Color.clear;
+            camera.cullingMask = 0;
+            camera.fieldOfView = 60;
+            var old = RenderTexture.active;
+            const CameraEvent stage = CameraEvent.AfterForwardOpaque;
+            camera.AddCommandBuffer(stage, commands);
+            try
+            {
+                camera.Render();
+                RenderTexture.active = target;
+                image.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0, false);
+                return image.GetPixels();
+            }
+            finally
+            {
+                RenderTexture.active = old;
+                camera.RemoveCommandBuffer(stage, commands);
+            }
+        }
+
+        [TestCase(QuestFieldPattern.VoxelWave, false)]
+        [TestCase(QuestFieldPattern.Fireworks, true)]
+        public void SubByteFragmentsDoNotBleedIntoTransparentPixels(QuestFieldPattern mode, bool emitter)
+        {
+            var points = LaunchGrid();
+            using var parts = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name),
+                points, points.Length, Vector3.zero);
+            using var commands = new CommandBuffer();
+            var image = new Texture2D(target.width, target.height, TextureFormat.RGBAFloat, false, true);
+            try
+            {
+                float Peak(float opacity)
+                {
+                    commands.Clear();
+                    parts.Queue(commands, LaunchBlock(parts, mode, 1.36, opacity, emitter));
+                    float peak = 0;
+                    foreach (var c in LaunchImage(commands, image))
+                        peak = Mathf.Max(peak, Mathf.Max(c.a, Mathf.Max(c.r, Mathf.Max(c.g, c.b))));
+                    return peak;
+                }
+                // Read back float output before quantization can hide a tiny
+                // source. In an sRGB 8-bit layer RGB can survive zero alpha.
+                Assert.Greater(Peak(1), .1f);
+                Assert.Greater(Peak(1.0f / 255), .5f / 255);
+                Assert.Zero(Peak(.49f / 255));
+            }
+            finally { Object.Destroy(image); }
+        }
+
+#if UNITY_EDITOR
+        private static ComputeShader LoadFlightShader()
+        {
+            string path = UnityEditor.AssetDatabase.GUIDToAssetPath("8cb729ad838e423dbfb42002c85e8f72");
+            var shader = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+            Assert.IsNotNull(shader, "The optional SplatXR flight shader must be present in the toolkit.");
+            return shader;
+        }
+
+        [Test]
+        public void SharedFlightKeepsBothVariantsAndEachQueuedBeat()
+        {
+            var motion = LoadFlightShader();
+            var shader = Shader.Find(QuestFieldFragments.Name);
+            var points = LaunchGrid();
+            using var parts = new QuestFieldFragments(shader, points, points.Length, Vector3.zero, motion);
+            using var direct = new CommandBuffer();
+            using var current = new CommandBuffer();
+            using var held = new CommandBuffer();
+            var image = new Texture2D(target.width, target.height, TextureFormat.RGBAFloat, false, true);
+            int checkedModes = 0;
+            void Schedule(CommandBuffer queue, MaterialPropertyBlock block)
+            {
+                queue.Clear();
+                Assert.IsTrue(parts.PrepareFlight(queue, block));
+                parts.Queue(queue, block, true);
+            }
+            try
+            {
+                Assert.Greater(parts.Count, 64);
+                Assert.AreNotEqual(0, parts.Count % 64, "exercise the partial final group");
+                var first = LaunchBlock(parts, QuestFieldPattern.Fireworks, 1.36, 1, true);
+                Schedule(held, first);
+                var fire = LaunchImage(held, image);
+                Assert.IsTrue(System.Array.Exists(fire, c => c.a > .1f));
+                first.Clear();
+                foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+                {
+                    if (!QuestFieldFragments.Supports(mode)) continue;
+                    ++checkedModes;
+                    foreach (bool emitter in new[] { false, true })
+                    {
+                        int marks = 0;
+                        foreach (double time in new[] { .27, 1.36, 3.71 })
+                        {
+                            var block = LaunchBlock(parts, mode, time, .77f, emitter);
+                            direct.Clear();
+                            parts.Queue(direct, block);
+                            Schedule(current, block);
+                            block.Clear();
+                            var expected = LaunchImage(direct, image);
+                            var result = LaunchImage(current, image);
+                            int edges = 0;
+                            float coverage = 0, error = 0;
+                            for (int i = 0; i < result.Length; ++i)
+                            {
+                                if (expected[i].a > .01f) ++marks;
+                                Vector4 delta = result[i] - expected[i];
+                                error += delta.sqrMagnitude;
+                                if (delta.sqrMagnitude > .01f) ++edges;
+                                coverage += Mathf.Abs(delta.w);
+                            }
+                            Assert.IsTrue(float.IsFinite(error));
+                            Assert.LessOrEqual(edges, 8, mode + " changed visible pieces");
+                            Assert.Less(coverage, 3f, mode + " changed alpha");
+                        }
+                        Assert.Positive(marks, mode + " should paint the grid");
+                    }
+                }
+                Assert.AreEqual(13, checkedModes);
+                CollectionAssert.AreEqual(fire, LaunchImage(held, image), "replay must restore its own flight data");
+                using var legacy = new QuestFieldFragments(shader, points, points.Length, Vector3.zero);
+                Assert.IsFalse(legacy.PrepareFlight(current, LaunchBlock(legacy, QuestFieldPattern.Crystal, 1, 1, false)));
+            }
+            finally { Object.Destroy(image); }
+        }
+
+        [UnityTest]
+        public IEnumerator ScanPassSharesFlightOnlyUntilItsMeshIsCleared()
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var shader = Shader.Find(QuestFieldFragments.Name);
+            Assert.AreEqual(2, library.PrepareSharedFieldFragments(shader, Vector3.zero, LoadFlightShader()));
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            var gpu = library.Current;
+            void Submit(QuestFieldPattern mode)
+            {
+                var field = QuestSplatField.Sample(mode, Vector3.forward * 2, 1.36, Vector3.one, 1).WithEmitter();
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    scanComposite: pass, gameColor: default(QuestSplatColor).WithField(field));
+                Assert.IsTrue(gpu.LastSubmission.ScanPass);
+            }
+            Submit(QuestFieldPattern.Fireworks);
+            Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
+            Assert.IsTrue(gpu.LastSubmission.PreparedFlight);
+            Assert.Greater(Sample().a, 0);
+            Submit(QuestFieldPattern.Heartbeat);
+            Assert.IsFalse(gpu.LastSubmission.PreparedFlight);
+            Assert.Zero(gpu.LastSubmission.FragmentCount);
+            Submit(QuestFieldPattern.VoxelWave);
+            Assert.IsTrue(gpu.LastSubmission.PreparedFlight);
+            library.ClearFieldFragments();
+            Assert.IsNotEmpty(camera.GetCommandBuffers(CameraEvent.BeforeForwardAlpha));
+            Assert.Greater(Sample().a, 0, "clearing pieces cannot cancel a queued scan");
+            Submit(QuestFieldPattern.VoxelWave);
+            Assert.IsFalse(gpu.LastSubmission.PreparedFlight);
+            Assert.Zero(gpu.LastSubmission.FragmentCount);
+            Assert.Greater(Sample().a, 0, "the next draw contains just the scan");
+            camera.RemoveAllCommandBuffers();
+            Assert.AreEqual(2, library.PrepareFieldFragments(shader, Vector3.zero));
+            Submit(QuestFieldPattern.Fireworks);
+            Assert.AreEqual(2, gpu.LastSubmission.FragmentCount);
+            Assert.IsFalse(gpu.LastSubmission.PreparedFlight);
+            Assert.Greater(Sample().a, 0, "restore a cleared camera");
+        }
+#endif
+
         [UnityTest]
         public IEnumerator MusicFieldMovesRealGeometryInBothEyesAndReleasesWithoutAnOrderChange()
         {
@@ -2322,8 +2524,15 @@ namespace SplatXR.Tests
                 Assert.AreEqual(0, gpu.LastSubmission.FragmentCount);
                 for (int eye = 0; eye < 2; ++eye)
                     CollectionAssert.AreEqual(rest[eye], Capture(eye), "no stale mesh");
+                Assert.IsTrue(input.SetFieldFrame(accent.WithEmitter()));
+                Draw();
+                Assert.IsTrue(gpu.PortalQueued(eyes[0], eyes[1]));
+                Assert.IsFalse(gpu.LastSubmission.PreparedFlight, "a portal must use the direct vertex path");
+                var queued = new[] { Capture(0), Capture(1) };
                 library.ClearFieldFragments();
                 Assert.IsNull(gpu.Fragments);
+                Assert.IsTrue(gpu.PortalQueued(eyes[0], eyes[1]), "keep both submitted portal images");
+                for (int eye = 0; eye < 2; ++eye) CollectionAssert.AreEqual(queued[eye], Capture(eye));
                 Assert.IsTrue(input.SetFieldFrame(fire));
                 Assert.IsTrue(input.SetPulseFrame(
                     new QuestLocalPulse(new Vector3(0, 0, 2), .34f, .4f, Vector3.up, 2),

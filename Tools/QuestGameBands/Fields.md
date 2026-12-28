@@ -100,6 +100,31 @@ Trails in Comets, Fountain and Fireworks keep both end faces. The four
 transparent walls do not need rasterization. Supernova still uses its
 whole cube while charging.
 
+### Share flight work across both eyes
+
+Assign **QuestFieldFlights.compute** (next to the fragment shader) to a
+serialized `ComputeShader` field, for example `flightShader`. To opt in on
+scene load, use
+`int anchors = library.PrepareSharedFieldFragments(shader, entry, flightShader)`.
+Keep both shader assets referenced for the lifetime of the scene.
+
+The scan command buffer evaluates one trajectory per piece just before
+the scan. Both eyes still project and clip the moving corners separately.
+Each active camera submission records its own beat, colors and origin.
+The GPU holds 32 bytes of source and 80 bytes of scratch space per piece
+(up to 526,848 bytes per prepared mesh). It does not read back trajectories.
+A portal pair, an ordinary direct draw or a device without the required
+compute and vertex buffer support uses vertex animation. Passing a null
+compute shader keeps that path available as well. The original two-argument
+method continues to use vertex animation.
+
+`QuestSubmission.PreparedFlight` indicates that the shared calculation was
+queued for this scan. Measure it together with `FragmentCount` and the
+actual presentation cadence. Removing or replacing the mesh takes effect
+on the next submission. An already queued scan or pair finishes with the
+previous geometry. Source opacity at or below half an 8-bit step is suppressed
+so a faint fragment cannot leave color behind when alpha rounds to zero.
+
 ## Place a field with a controller
 
 The same preparation builds a finer grid for pointing. It holds at most

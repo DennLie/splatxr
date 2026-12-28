@@ -12,6 +12,7 @@ namespace SplatXR
         private Camera left, right;
         private RenderTexture leftTarget, rightTarget;
         private CommandBuffer commands;
+        private QuestFieldFragments queuedPieces;
         private int frame, mask;
 
         private static bool Valid(Camera camera, RenderTexture target, int layerMask) =>
@@ -60,6 +61,7 @@ namespace SplatXR
                     right = second;
                     Camera.onPreCull += Expire;
                 }
+                QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
                 leftTarget = first.targetTexture;
                 rightTarget = second.targetTexture;
                 frame = Time.frameCount;
@@ -87,6 +89,7 @@ namespace SplatXR
             Camera.onPreCull -= Expire;
             if (left && left.commandBufferCount > 0) left.RemoveCommandBuffer(Stage, commands);
             if (right && right.commandBufferCount > 0) right.RemoveCommandBuffer(Stage, commands);
+            QuestFieldFragments.TrackDraw(ref queuedPieces, null);
             left = right = null;
             leftTarget = rightTarget = null;
         }

@@ -22,11 +22,42 @@ namespace SplatXR.Tests
         public void OptionalFragmentsArePreparedFromTheLoadedLibraryAndCountedSeparately()
         {
             Assert.IsNotNull(typeof(QuestSceneLibrary).GetMethod("PrepareFieldFragments"));
+            Assert.IsNotNull(typeof(QuestSceneLibrary).GetMethod("PrepareSharedFieldFragments",
+                new[] { typeof(Shader), typeof(Vector3), typeof(ComputeShader) }));
+            Assert.IsNotNull(typeof(QuestSubmission).GetField("PreparedFlight"));
             Assert.IsNotNull(typeof(QuestSceneLibrary).GetMethod("ClearFieldFragments"));
             Assert.IsNotNull(typeof(QuestSubmission).GetField("FragmentCount"));
             Shader shader = Shader.Find("SplatXR/QuestFieldFragments");
             Assert.IsTrue(shader);
             Assert.IsTrue(shader.isSupported);
+        }
+
+        [Test]
+        public void SubmittedMeshLivesUntilTheLastDrawIsReplaced()
+        {
+            var parts = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name),
+                new[] { Vector3.forward * 3f }, 1, Vector3.zero);
+            QuestFieldFragments scan = null, portal = null;
+            var material = parts.MaterialFor(new MaterialPropertyBlock());
+            try
+            {
+                QuestFieldFragments.TrackDraw(ref scan, parts);
+                QuestFieldFragments.TrackDraw(ref scan, parts);
+                QuestFieldFragments.TrackDraw(ref portal, parts);
+                parts.Dispose();
+                parts.Dispose();
+                Assert.IsTrue(material);
+                QuestFieldFragments.TrackDraw(ref scan, null);
+                Assert.IsTrue(material, "the submitted portal still uses the mesh");
+                QuestFieldFragments.TrackDraw(ref portal, null);
+                Assert.IsFalse(material, "release the retired material exactly once");
+            }
+            finally
+            {
+                QuestFieldFragments.TrackDraw(ref scan, null);
+                QuestFieldFragments.TrackDraw(ref portal, null);
+                parts.Dispose();
+            }
         }
 
         [Test]

@@ -55,6 +55,8 @@ namespace SplatXR
         public readonly QuestFieldPattern GameField;
         /// <summary>Separate fragment mesh pieces submitted per pass, before culling and flight envelopes.</summary>
         public readonly int FragmentCount;
+        /// <summary>A shared GPU calculation for the flying pieces was queued before the scan.</summary>
+        public readonly bool PreparedFlight;
         public readonly bool GameTwist;
         /// <summary>Signed gain actually bound to the local game motion shader, or zero.</summary>
         public readonly float GameMotionGain;
@@ -63,7 +65,8 @@ namespace SplatXR
 
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
             bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
-            bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0)
+            bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0,
+            bool preparedFlight = false)
         {
             Frame = frame;
             Passes = passes;
@@ -75,6 +78,7 @@ namespace SplatXR
             GameWave = gameWave;
             GameField = gameField;
             FragmentCount = fragmentCount;
+            PreparedFlight = preparedFlight && scanPass && fragmentCount > 0;
             GameMotionGain = gameMotionGain;
             GameMotionGain2 = gameMotionGain2;
             GameTwist = gameTwist && gameMotionGain != 0f;
@@ -1627,7 +1631,8 @@ namespace SplatXR
                     UsingLocalPulse = localPulse;
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                         AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave,
-                        field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0);
+                        field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0,
+                        scanPass && this.scanPass.PreparedFlight);
                 }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {

@@ -27,6 +27,8 @@ namespace SplatXR
         private static readonly int Cdl = Shader.PropertyToID("_ASC_CDL_Enable");
 
         private Camera attached;
+        private QuestFieldFragments queuedPieces;
+        internal bool PreparedFlight { get; private set; }
         private CommandBuffer commands;
         private Material composite;
         private int frame;
@@ -136,6 +138,9 @@ namespace SplatXR
                 material.DisableKeyword(FocusKeyword);
                 composite.DisableKeyword(FocusKeyword);
             }
+            // The flight has no dependency on the eye matrices or the scan
+            // color target. Finish it once before either eye starts drawing.
+            bool prepared = pieces != null && pieces.PrepareFlight(commands, properties);
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
@@ -150,9 +155,9 @@ namespace SplatXR
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
             // A late camera target change must discard both draws.
-            pieces?.Queue(commands, properties);
+            pieces?.Queue(commands, properties, prepared);
             commands.ReleaseTemporaryRT(LayerId);
-            if (attached != camera)
+            if (attached != camera || camera.commandBufferCount == 0)
             {
                 Detach();
                 camera.AddCommandBuffer(Stage, commands);
@@ -160,6 +165,8 @@ namespace SplatXR
                 Camera.onPreCull += Expire;
             }
             focusedSize = isolated ? new Vector2Int(layerDesc.width, layerDesc.height) : default;
+            QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
+            PreparedFlight = prepared;
             frame = Time.frameCount;
             layerMask = 1 << layer;
             destination = camera.targetTexture;
@@ -183,8 +190,10 @@ namespace SplatXR
         {
             if (ReferenceEquals(attached, null)) return;
             Camera.onPreCull -= Expire;
-            if (attached) attached.RemoveCommandBuffer(Stage, commands);
+            if (attached && attached.commandBufferCount > 0) attached.RemoveCommandBuffer(Stage, commands);
+            QuestFieldFragments.TrackDraw(ref queuedPieces, null);
             attached = null;
+            PreparedFlight = false;
             destination = null;
             focusedSize = default;
         }

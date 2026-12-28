@@ -114,21 +114,33 @@ namespace SplatXR
         /// original scan units before the material scale. Zero means unavailable.
         /// A replacement scan never inherits the previous mesh.
         /// </summary>
-        public int PrepareFieldFragments(Shader shader, Vector3 entry)
+        public int PrepareFieldFragments(Shader shader, Vector3 entry) =>
+            PrepareSharedFieldFragments(shader, entry, null);
+
+        /// <summary>
+        /// Optionally share flight calculations between the vertices and eyes of a scan pass.
+        /// Pass the toolkit's QuestFieldFlights.compute asset. Other render paths and
+        /// devices without compute support keep vertex animation. The caller owns both shaders.
+        /// </summary>
+        public int PrepareSharedFieldFragments(Shader shader, Vector3 entry, ComputeShader flight)
         {
             if (Current == null) return 0;
-            var pieces = new QuestFieldFragments(shader, Centers, OriginalCount ?? 0, entry);
+            var pieces = new QuestFieldFragments(shader, Centers, OriginalCount ?? 0, entry, flight);
             ClearFieldFragments();
             if (pieces.Count != 0) Current.Fragments = pieces;
             return pieces.Count;
         }
 
-        /// <summary>Return to the pure splat field without modifying the scan or input.</summary>
+        /// <summary>
+        /// Return to the pure splat field on the next submission. A queued scan or
+        /// portal pair can finish its current frame with the previous geometry.
+        /// </summary>
         public void ClearFieldFragments()
         {
             if (Current == null) return;
-            Current.Fragments?.Dispose();
+            var previous = Current.Fragments;
             Current.Fragments = null;
+            previous?.Dispose();
         }
 
         /// <summary>

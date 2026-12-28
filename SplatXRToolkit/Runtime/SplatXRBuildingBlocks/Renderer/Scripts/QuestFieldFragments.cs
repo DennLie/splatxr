@@ -15,7 +15,25 @@ namespace SplatXR
         private static readonly int FlightId = Shader.PropertyToID("_SplatFlight");
         private readonly Mesh mesh;
         internal const string EmitterKeyword = "SPLATXR_FIELD_EMITTER";
-        private readonly Material material, emitterMaterial;
+        private readonly Material material, emitterMaterial, preparedMaterial;
+        private const string PreparedKeyword = "SPLATXR_FIELD_PREPARED";
+        private const string BasicKernel = "SplatXRBuildFlights", EmitterKernel = "SplatXRBuildEmitterFlights";
+        private const int GroupSize = 64;
+        private static readonly int SourcesId = Shader.PropertyToID("_SplatFlightSources");
+        private static readonly int PosesId = Shader.PropertyToID("_SplatFlightPoses");
+        private static readonly int CountId = Shader.PropertyToID("_SplatFlightCount");
+        private static readonly int[] FlightParams =
+        {
+            FlightId, Shader.PropertyToID("_SplatFieldOrigin"), Shader.PropertyToID("_SplatFieldEye"),
+            Shader.PropertyToID("_SplatFieldClock"), Shader.PropertyToID("_SplatFieldSignal"),
+            Shader.PropertyToID("_SplatFieldCool"), Shader.PropertyToID("_SplatFieldMid"),
+            Shader.PropertyToID("_SplatFieldWarm")
+        };
+        private readonly ComputeShader motion;
+        private readonly ComputeBuffer sources, poses;
+        private readonly int basic, emitter;
+        private int queued;
+        private bool retired;
         private readonly int[] anchors;
         internal int Count { get; }
 
@@ -157,7 +175,8 @@ namespace SplatXR
             0,1,4, 1,5,4,  2,6,3, 3,6,7
         };
 
-        internal QuestFieldFragments(Shader shader, Vector3[] centers, int originals, Vector3 entry)
+        internal QuestFieldFragments(Shader shader, Vector3[] centers, int originals, Vector3 entry,
+            ComputeShader flight = null)
         {
             if (!shader || !shader.isSupported || shader.name != Name) return;
             int[] bins = Collect(centers, originals, entry, out anchors);
@@ -190,6 +209,7 @@ namespace SplatXR
                 Array.Copy(indices, piece * 36, caps, piece * 12, 12);
                 ++piece;
             }
+            bool meshReady = false;
             try
             {
                 material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
@@ -203,6 +223,37 @@ namespace SplatXR
                 mesh.SetTriangles(indices, 0);
                 mesh.SetTriangles(caps, 1, false);
                 mesh.UploadMeshData(true);
+                meshReady = true;
+                if (!flight || !SystemInfo.supportsComputeShaders || SystemInfo.graphicsShaderLevel < 45 ||
+                    SystemInfo.maxComputeBufferInputsVertex < 1 ||
+                    !shader.keywordSpace.FindKeyword(PreparedKeyword).isValid ||
+                    !Kernel(flight, BasicKernel, out basic) || !Kernel(flight, EmitterKernel, out emitter)) return;
+
+                // One source point and one launch root per piece. The order
+                // matches the vertex indices of both immutable submeshes.
+                var pairs = new Vector4[Count * 2];
+                for (int i = 0; i < Count; ++i)
+                {
+                    pairs[i * 2] = points[i * 8];
+                    pairs[i * 2 + 1] = launches[i * 8];
+                }
+                sources = new ComputeBuffer(pairs.Length, 16, ComputeBufferType.Structured);
+                sources.SetData(pairs);
+                poses = new ComputeBuffer(Count * 5, 16, ComputeBufferType.Structured);
+                preparedMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                preparedMaterial.EnableKeyword(PreparedKeyword);
+                preparedMaterial.SetBuffer(PosesId, poses);
+                motion = flight;
+            }
+            catch (Exception e) when (meshReady && (e is UnityException || e is NotSupportedException ||
+                e is OutOfMemoryException))
+            {
+                // Buffer allocation can fail even with compute support. The
+                // original material, mesh and aim points are still usable.
+                ReleaseFlight();
+                preparedMaterial = null;
+                sources = poses = null;
+                Debug.LogWarning("SplatXR using vertex flights. " + e.Message);
             }
             catch
             {
@@ -231,8 +282,35 @@ namespace SplatXR
         internal Material MaterialFor(MaterialPropertyBlock properties) =>
             properties.GetVector(FlightId).w > 0f ? emitterMaterial : material;
 
-        internal void Queue(CommandBuffer commands, MaterialPropertyBlock properties) =>
-            commands.DrawMesh(mesh, Matrix4x4.identity, MaterialFor(properties), Submesh(properties), 0, properties);
+        private static bool Kernel(ComputeShader flight, string name, out int index)
+        {
+            index = -1;
+            if (!flight.HasKernel(name)) return false;
+            index = flight.FindKernel(name);
+            if (index < 0 || !flight.IsSupported(index)) return false;
+            flight.GetKernelThreadGroupSizes(index, out uint x, out uint y, out uint z);
+            return x == GroupSize && y == 1 && z == 1;
+        }
+
+        // Record constants, computation and draw in the same camera command
+        // buffer. Replaying a camera restores its exact beat and emitter even
+        // if another view of this scene has overwritten the scratch buffer.
+        internal bool PrepareFlight(CommandBuffer commands, MaterialPropertyBlock properties)
+        {
+            if (!motion || !preparedMaterial || !sources.IsValid() || !poses.IsValid()) return false;
+            int kernel = properties.GetVector(FlightId).w > 0f ? emitter : basic;
+            foreach (int id in FlightParams)
+                commands.SetComputeVectorParam(motion, id, properties.GetVector(id));
+            commands.SetComputeIntParam(motion, CountId, Count);
+            commands.SetComputeBufferParam(motion, kernel, SourcesId, sources);
+            commands.SetComputeBufferParam(motion, kernel, PosesId, poses);
+            commands.DispatchCompute(motion, kernel, (Count + GroupSize - 1) / GroupSize, 1, 1);
+            return true;
+        }
+
+        internal void Queue(CommandBuffer commands, MaterialPropertyBlock properties, bool prepared = false) =>
+            commands.DrawMesh(mesh, Matrix4x4.identity, prepared ? preparedMaterial : MaterialFor(properties),
+                Submesh(properties), 0, properties);
 
         internal void Draw(RenderParams parameters)
         {
@@ -240,8 +318,36 @@ namespace SplatXR
             Graphics.RenderMesh(parameters, mesh, Submesh(parameters.matProps), Matrix4x4.identity);
         }
 
+        // A library may replace the mesh after LateUpdate but before either
+        // camera executes its command buffer. The buffer keeps the submitted
+        // geometry alive until detached or recorded again, including both
+        // eyes of a portal. Never release the compute buffers mid-draw.
+        internal static void TrackDraw(ref QuestFieldFragments held, QuestFieldFragments next)
+        {
+            if (held == next) return;
+            if (next != null) ++next.queued;
+            var old = held;
+            held = next;
+            if (old != null && --old.queued == 0 && old.retired) old.Release();
+        }
+
         public void Dispose()
         {
+            if (retired) return;
+            retired = true;
+            if (queued == 0) Release();
+        }
+
+        private void ReleaseFlight()
+        {
+            QuestSplatRenderer.DestroyOwned(preparedMaterial);
+            poses?.Dispose();
+            sources?.Dispose();
+        }
+
+        private void Release()
+        {
+            ReleaseFlight();
             QuestSplatRenderer.DestroyOwned(mesh);
             QuestSplatRenderer.DestroyOwned(emitterMaterial);
             QuestSplatRenderer.DestroyOwned(material);
