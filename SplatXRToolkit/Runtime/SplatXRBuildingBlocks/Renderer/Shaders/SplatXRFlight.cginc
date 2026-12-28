@@ -319,7 +319,7 @@ SplatFlightPose SplatFlightAt(float3 src, float4 launch)
     float dist = sqrt(max(dot(ray, ray), 1.0e-12));
     float metres = dist * _SplatFieldEye.w;
     float3 local = p - _SplatFieldOrigin.xyz;
-    float mask = saturate(1.0 - dot(local, local) * _SplatFieldClock.w);
+    float mask = FieldMask(local);
     // An off-screen anchor can still throw a streak into view.
     // Let each eye clip the final geometry, not the resting point.
     SplatFlightPose pose = (SplatFlightPose)0;

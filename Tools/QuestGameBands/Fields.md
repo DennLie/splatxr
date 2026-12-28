@@ -53,6 +53,44 @@ public static class MusicSurface
   `renderer.QuestLastSubmission.GameField` after drawing. An inactive or
   unsupported draw reports `Off`. These values do not measure display rate.
 
+## Let the player walk through the pattern
+
+Keep `localCenter` at a fixed point in the scan if the cells should stay
+aligned with walls or furniture. Apply a second position to the sample
+before passing it to `SetFieldFrame`. The player can now light up nearby
+cells without changing the grid, orbit phase or launch positions.
+
+```csharp
+if (!tracked) sample = default;
+else
+{
+    var t = receiver.transform;
+    float metresPerUnit = t.TransformVector(Vector3.right).magnitude;
+    var player = t.InverseTransformPoint(trackedBody.position);
+    sample = sample.WithInfluence(player, 8f / metresPerUnit);
+}
+```
+
+Use a nonzero, uniform transform and a valid tracked pose. Both positions
+are already in local space after material scaling. The radius in this
+example is eight world metres. Use a smaller radius for a local response
+around a distant object. Near the player's head the renderer fades
+movement independently, so a small sphere around the player can miss
+every visible surface. This controls the surrounding scan. It does not
+create a tracked avatar.
+
+`WithInfluence` replaces the previous spherical mask. At half radius
+the mask multiplies the effect level by 0.5625. At or beyond the radius
+the mask is zero. Radius zero explicitly restores full range. An invalid
+center, a negative radius, or a positive radius outside 0.01 to 10,000
+local units clears the field. Submit a default field on tracking loss.
+If the optional emitter sits outside the mask its accent disappears too.
+The free pieces use their launch point for this test.
+
+Use the renderer and both field includes from the same package. The three
+unused fourth components of the palette uniforms carry the local offset
+from the fixed origin. A zero offset preserves the original response.
+
 ## Program IDs
 
 | Family | First three | Next three |

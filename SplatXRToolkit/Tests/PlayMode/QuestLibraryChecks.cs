@@ -2198,6 +2198,12 @@ namespace SplatXR.Tests
             QuestFieldPattern mode, double beat, float opacity, bool emitter)
         {
             var field = QuestSplatField.Sample(mode, new Vector3(.3f, .1f, 4), beat, Vector3.one, 1);
+            return LaunchBlock(parts, field.WithEmitter(emitter), opacity);
+        }
+
+        private static MaterialPropertyBlock LaunchBlock(QuestFieldFragments parts,
+            QuestSplatField field, float opacity = 1f)
+        {
             var block = new MaterialPropertyBlock();
             block.SetVector("_SplatFieldOrigin", field.Origin);
             block.SetVector("_SplatFieldSignal", field.Signal);
@@ -2207,7 +2213,7 @@ namespace SplatXR.Tests
             block.SetVector("_SplatFieldWarm", field.Warm);
             block.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
             block.SetMatrix("_SplatLocalToWorld", Matrix4x4.identity);
-            parts.Bind(block, 1, mode, opacity, emitter);
+            parts.Bind(block, 1, field.Pattern, opacity, field.HasEmitter);
             return block;
         }
 
@@ -2642,6 +2648,44 @@ namespace SplatXR.Tests
             Assert.AreEqual(held.x + held.z, fresh.x + fresh.z, .002f);
             Assert.Greater(held.x - fresh.x, .15f);
             Assert.Less(held.z - fresh.z, -.15f);
+        }
+
+        [Test]
+        public void StereoInfluenceWeightsBothEyesAtTheSameRestPoint()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Cells", 1f);
+            var shader = probe.Project;
+            var point = 1.5f * Vector3.forward;
+            var anchor = new Vector3(.375f, .125f, 1.25f);
+            const QuestFieldPattern mode = QuestFieldPattern.VoxelWave;
+            QuestSplatField Full(float mix) => QuestSplatField.Sample(mode, anchor, 1.36, Vector3.one, 1, mix);
+            Vector4[] Render(QuestSplatField f)
+            {
+                shader.SetVector("_SplatFieldOrigin", f.Origin);
+                shader.SetVector("_SplatFieldClock", f.Clock);
+                shader.SetVector("_SplatFieldSignal", f.Signal);
+                shader.SetVector("_SplatFieldCool", f.Cool);
+                shader.SetVector("_SplatFieldMid", f.Mid);
+                shader.SetVector("_SplatFieldWarm", f.Warm);
+                shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+                shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+                shader.SetVector("_SplatFieldShift", Vector4.zero);
+                return probe.Render();
+            }
+            var expected = Render(Full(.5625f));
+            var centers = expected[0];
+            Assert.AreNotEqual(centers.x, centers.z);
+            Assert.AreNotEqual(centers, Render(Full(1))[0], "Motion should respond to the mask");
+            foreach (var unit in new[] { Vector3.right, Vector3.left, Vector3.up, Vector3.back })
+            {
+                var actual = Render(Full(1).WithInfluence(point + unit, 2));
+                // Metadata is packed as words. Compare the bits including
+                // values which happen to encode a floating-point NaN.
+                for (int row = 0; row < 4; ++row)
+                    for (int c = 0; c < 4; ++c)
+                        Assert.AreEqual(RecordBits(expected[row][c]), RecordBits(actual[row][c]));
+            }
         }
 
         // Read a projected record independently of the display shader. Unlike
@@ -3192,6 +3236,89 @@ namespace SplatXR.Tests
 
         [TestCase(false)]
         [TestCase(true)]
+        public void MovingTheInfluenceChangesTheGainWithoutMovingThePattern(bool project)
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            if (project && !ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var gpu = new QuestSplatRenderer(material, 1, true, null);
+            // Exact binary offsets make the mask at half radius equal to a
+            // global mix of (1 - 1/4)^2 on the same point.
+            var p = new Vector3(.125f, -.125f, 4);
+            var anchor = new Vector3(-.25f, .25f, 3.625f);
+            Assert.IsTrue(gpu.Prepare(default, new[] { new Vector3(-p.x, p.y, p.z) }, new[] { Vector3.right },
+                new[] { 1f }, new[] { new Vector3(.0009f, 0, 0) },
+                new[] { new Vector3(.0009f, 0, .0009f) }, 0));
+            if (project)
+                Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                    LoadProjectionShader(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 1));
+            const int size = 512;
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var image = new RenderTexture(size, size, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(size, size, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            void Submit(QuestSplatField field) =>
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
+                    0, 0, trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 480,
+                    gameColor: default(QuestSplatColor).WithField(field));
+            Color32[] Draw(QuestSplatField field)
+            {
+                Submit(field);
+                Assert.AreEqual(project, gpu.LastSubmission.PreparedProjection);
+                Assert.AreEqual(field.Pattern, gpu.LastSubmission.GameField);
+                Assert.AreEqual(1, gpu.LastSubmission.Splats);
+                camera.Render();
+                RenderTexture.active = image;
+                checker.ReadPixels(new Rect(0, 0, size, size), 0, 0, false);
+                RenderTexture.active = prior;
+                return checker.GetPixels32();
+            }
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            try
+            {
+                camera.targetTexture = image;
+                Assert.IsTrue(image.Create());
+                camera.fieldOfView = 60;
+                Submit(default);
+                FinishSelection(gpu);
+                foreach (var mode in new[] { QuestFieldPattern.Shockwave, QuestFieldPattern.VoxelWave,
+                                             QuestFieldPattern.Helix, QuestFieldPattern.Crystal })
+                {
+                    QuestSplatField Sample(float gain, float radius = 0) =>
+                        QuestSplatField.Sample(mode, anchor, 1.36, Vector3.one, 1, gain, 1, radius);
+                    var field = Sample(1);
+                    var full = Draw(field);
+                    var half = Draw(Sample(.5625f));
+                    var hidden = Draw(Sample(1, .125f));
+                    Assert.IsTrue(System.Array.Exists(half, c => c.a > 4));
+                    Assert.IsFalse(System.Linq.Enumerable.SequenceEqual(full, half), "Gain had no effect for " + mode);
+                    Assert.IsFalse(System.Linq.Enumerable.SequenceEqual(hidden, half), "No field for " + mode);
+                    void Same(Color32[] reference, QuestSplatField f, string name) =>
+                        Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(reference, Draw(f)), mode + " " + name);
+                    Same(full, field.WithInfluence(p, 2), "center");
+                    Same(half, field.WithInfluence(p - Vector3.right, 2), "left");
+                    Same(half, field.WithInfluence(p + Vector3.right, 2), "right");
+                    Same(half, field.WithInfluence(p + Vector3.up, 2), "above");
+                    Same(half, field.WithInfluence(p - Vector3.forward, 2), "front");
+                    Same(hidden, field.WithInfluence(p + 2 * Vector3.up, 2), "edge");
+                    Same(full, field, "following unmasked frame");
+                }
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                image.Release();
+                Object.Destroy(image);
+                Object.Destroy(checker);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
         public void PublishingAnOrderAfterWalkingKeepsFreeFlightsContinuous(bool shared)
         {
             if (QualitySettings.activeColorSpace != ColorSpace.Linear)
@@ -3274,6 +3401,54 @@ namespace SplatXR.Tests
             var shader = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
             Assert.IsNotNull(shader, "The optional SplatXR flight shader must be present in the toolkit.");
             return shader;
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FlightInfluenceFollowsTheActualLaunchPoint(bool shared)
+        {
+            var grid = LaunchGrid();
+            using var parts = new QuestFieldFragments(Shader.Find(QuestFieldFragments.Name), grid,
+                grid.Length, Vector3.zero, shared ? LoadFlightShader() : null);
+            using var commands = new CommandBuffer();
+            var image = new Texture2D(target.width, target.height, TextureFormat.RGBAFloat, false, true);
+            var point = new Vector3(.3f, .1f, 4);
+            Color[] Capture(bool emitter, Vector3 center, float radius)
+            {
+                const QuestFieldPattern mode = QuestFieldPattern.Fireworks;
+                var field = QuestSplatField.Sample(mode, point, 1.36, Vector3.one, 1)
+                    .WithInfluence(center, radius).WithEmitter(emitter);
+                var block = LaunchBlock(parts, field);
+                commands.Clear();
+                if (shared) Assert.IsTrue(parts.PrepareFlight(commands, block));
+                parts.Queue(commands, block, shared);
+                block.Clear();
+                return LaunchImage(commands, image);
+            }
+            try
+            {
+                // All mesh anchors have z=3.8. Only the redirected accent can
+                // start inside the 5 cm sphere around the program origin.
+                var accent = Capture(true, point, .05f);
+                Assert.IsTrue(System.Array.Exists(accent, c => c.a > .01f));
+                Assert.IsFalse(System.Array.Exists(Capture(false, point, .05f), c => c.a > 0));
+                var elsewhere = point + 4f * Vector3.up;
+                Assert.IsFalse(System.Array.Exists(Capture(true, elsewhere, .05f), c => c.a > 0));
+                var original = Capture(false, point, 0);
+                Assert.IsTrue(System.Array.Exists(original, c => c.a > .01f));
+                // The two spheres have identical weights on the planar grid.
+                // Neither the grid nor the flight phase may follow the mask.
+                var plane = new Vector3(0, 0, grid[0].z);
+                var near = Capture(false, plane - .125f * Vector3.forward, 2);
+                var far = Capture(false, plane + .125f * Vector3.forward, 2);
+                Assert.IsTrue(System.Array.Exists(near, c => c.a > .01f));
+                Assert.IsFalse(System.Linq.Enumerable.SequenceEqual(original, near));
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(near, far));
+                Assert.IsFalse(System.Array.Exists(Capture(false, elsewhere, 1), c => c.a > 0));
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(original, Capture(false, point, 0)));
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(accent, Capture(true, point, .05f)));
+            }
+            finally { Object.Destroy(image); }
         }
 
         [Test]

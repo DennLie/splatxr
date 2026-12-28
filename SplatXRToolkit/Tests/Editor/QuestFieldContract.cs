@@ -232,6 +232,62 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void MovingTheInfluenceKeepsTheProgramAnchorPaletteAndEmitter()
+        {
+            var origin = new Vector3(.125f, -1, 4);
+            var delta = new Vector3(-.5f, .25f, .75f);
+            var center = origin + delta;
+            var cool = Vector3.left;
+            var mid = Vector3.right;
+            var warm = Vector3.up;
+            foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
+            {
+                var a = QuestSplatField.Sample(mode, origin, 65.125, Vector3.up, .7f, .8f, .25f);
+                var b = a.WithInfluence(center, 4);
+                if (!a.Active)
+                {
+                    Assert.AreEqual(default(QuestSplatField), b);
+                    continue;
+                }
+                Assert.AreEqual(a.Pattern, b.Pattern);
+                Assert.AreEqual(a.Origin, b.Origin);
+                Assert.AreEqual(a.Signal, b.Signal);
+                Assert.AreEqual(new Vector4(a.Clock.x, a.Clock.y, a.Clock.z, 1f / 16), b.Clock);
+                Assert.AreEqual(new Vector4(delta.x, delta.y, delta.z, b.Clock.w), b.Influence);
+                Assert.AreEqual(a.WithPalette(cool, warm).WithEmitter().WithInfluence(center, 4),
+                    b.WithEmitter().WithPalette(cool, warm));
+                var painted = b.WithPalette(cool, mid, warm).WithEmitter();
+                Assert.AreEqual(a.WithEmitter().WithPalette(cool, mid, warm).WithInfluence(center, 4), painted);
+                Assert.AreEqual(b.Influence, painted.Influence);
+                Assert.AreEqual(new Vector4(0, 0, 0, delta.x), painted.Cool);
+                Assert.AreEqual(new Vector4(1, 0, 0, delta.y), painted.Mid);
+                Assert.AreEqual(new Vector4(0, 1, 0, delta.z), painted.Warm);
+                Assert.AreEqual(a.WithInfluence(-center, 2), b.WithInfluence(-center, 2));
+                Assert.AreEqual(a, b.WithInfluence(center, 0));
+                Assert.AreEqual(a.WithInfluence(origin, 4),
+                    QuestSplatField.Sample(mode, origin, 65.125, Vector3.up, .7f, .8f, .25f, 4));
+            }
+        }
+
+        [Test]
+        public void InvalidInfluenceNeverPromotesATrackedEffectToTheFullScene()
+        {
+            var f = QuestSplatField.Sample(QuestFieldPattern.Fireworks, Vector3.forward,
+                1.5, Vector3.one, 1).WithEmitter();
+            foreach (float radius in new[] { -1f, .009f, 10001f, float.NaN, float.PositiveInfinity })
+                Assert.AreEqual(default(QuestSplatField), f.WithInfluence(Vector3.zero, radius));
+            foreach (float radius in new[] { 0f, .01f, 6f, 10000f })
+            {
+                Assert.IsTrue(f.WithInfluence(Vector3.up, radius).Active);
+                Assert.IsFalse(f.WithInfluence(Vector3.positiveInfinity, radius).Active);
+                Assert.IsFalse(f.WithInfluence(Vector3.one * float.NaN, radius).Active);
+            }
+            var far = QuestSplatField.Sample(QuestFieldPattern.Tide, Vector3.right * 1.1e19f, 0, Vector3.one, 0);
+            Assert.IsTrue(far.Active);
+            Assert.IsFalse(far.WithInfluence(Vector3.left * 1.1e19f, 2).Active);
+        }
+
+        [Test]
         public void TwentyFourProgramsAreFiniteBoundedAndDeterministic()
         {
             var point = new Vector3(-2, .5f, 4);

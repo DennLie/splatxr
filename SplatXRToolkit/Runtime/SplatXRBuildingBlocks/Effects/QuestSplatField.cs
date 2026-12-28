@@ -40,7 +40,7 @@ namespace SplatXR
                 !double.IsFinite(beats) || beats < 0 || !float.IsFinite(origin.sqrMagnitude) ||
                 !float.IsFinite(bands.sqrMagnitude) || !float.IsFinite(onset) ||
                 !float.IsFinite(amount) || amount <= 0f || !(size >= .05f && size <= 100f) ||
-                !(radius == 0f || (radius >= .01f && radius <= 10000f)))
+                !ValidRadius(radius))
                 return default;
             var input = new Vector4(Mathf.Clamp01(bands.x), Mathf.Clamp01(bands.y),
                 Mathf.Clamp01(bands.z), Mathf.Clamp01(onset));
@@ -57,21 +57,52 @@ namespace SplatXR
             Signal = input;
             // Keep the fractional beat accurate on long tracks. All shader phases repeat within 64 beats.
             Clock = new Vector4((float)(beats % 64.0), ((int)pattern - 1) % 6, amount,
-                radius == 0f ? 0f : 1f / (radius * radius));
+                InverseRadiusSquared(radius));
             int first = 3 * ((int)pattern - 1);
             Cool = Colors[first];
             Mid = Colors[first + 1];
             Warm = Colors[first + 2];
         }
 
-        // A palette or launch selection may change independently of the song clock.
-        private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm, bool emitter)
+        // RGB still carries only the palette. The spare words of the three
+        // float4 uniforms carry mask center minus program origin in scan units.
+        internal Vector4 Influence => new Vector4(Cool.w, Mid.w, Warm.w, Clock.w);
+
+        /// <summary>
+        /// Move just the spherical falloff while the pattern and optional
+        /// emitter stay fixed to the scan. Use post-material scan coordinates.
+        /// A positive radius replaces any previous mask. Zero restores the
+        /// whole scan. Invalid input clears this frame instead of widening it.
+        /// </summary>
+        public QuestSplatField WithInfluence(Vector3 center, float radius)
+        {
+            if (!Active || !float.IsFinite(center.sqrMagnitude) || !ValidRadius(radius))
+                return default;
+            Vector3 offset = radius == 0f ? default : center - (Vector3)Origin;
+            if (!float.IsFinite(offset.sqrMagnitude)) return default;
+            var influence = new Vector4(offset.x, offset.y, offset.z, InverseRadiusSquared(radius));
+            return new QuestSplatField(this, Cool, Mid, Warm, HasEmitter, influence);
+        }
+
+        private static bool ValidRadius(float radius) =>
+            radius == 0f || (radius >= .01f && radius <= 10000f);
+
+        private static float InverseRadiusSquared(float radius) =>
+            radius == 0f ? 0f : 1f / (radius * radius);
+
+        private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm,
+            bool emitter, Vector4 influence)
         {
             Pattern = source.Pattern;
             HasEmitter = emitter;
             Origin = source.Origin;
             Signal = source.Signal;
-            Clock = source.Clock;
+            var clock = source.Clock;
+            clock.w = influence.w;
+            Clock = clock;
+            cool.w = influence.x;
+            mid.w = influence.y;
+            warm.w = influence.z;
             Cool = cool;
             Mid = mid;
             Warm = warm;
@@ -85,7 +116,7 @@ namespace SplatXR
         public QuestSplatField WithEmitter(bool enabled = true)
         {
             enabled &= QuestFieldFragments.Supports(Pattern);
-            return enabled == HasEmitter ? this : new QuestSplatField(this, Cool, Mid, Warm, enabled);
+            return enabled == HasEmitter ? this : new QuestSplatField(this, Cool, Mid, Warm, enabled, Influence);
         }
 
         /// <summary>Two linear RGB endpoints for an authored game palette. Invalid colors retain the existing pair.</summary>
@@ -94,7 +125,7 @@ namespace SplatXR
             if (!Active || !float.IsFinite(cool.sqrMagnitude) || !float.IsFinite(warm.sqrMagnitude))
                 return this;
             Vector4 a = Clamp(cool), b = Clamp(warm);
-            return new QuestSplatField(this, a, .5f * (a + b), b, HasEmitter);
+            return new QuestSplatField(this, a, .5f * (a + b), b, HasEmitter, Influence);
         }
 
         /// <summary>Linear RGB for the shadows, middle stop and crest, independent of the motion.</summary>
@@ -102,7 +133,7 @@ namespace SplatXR
         {
             if (!Active || !float.IsFinite(cool.sqrMagnitude) || !float.IsFinite(mid.sqrMagnitude) ||
                 !float.IsFinite(warm.sqrMagnitude)) return this;
-            return new QuestSplatField(this, Clamp(cool), Clamp(mid), Clamp(warm), HasEmitter);
+            return new QuestSplatField(this, Clamp(cool), Clamp(mid), Clamp(warm), HasEmitter, Influence);
         }
 
         // Both views are expressed in the same scan coordinates. A published order

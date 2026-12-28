@@ -13,6 +13,14 @@ float4 _SplatFieldWarm;
 float4x4 _SplatFieldClip;
 float4 _SplatFieldShift;  // Current minus sorting eye, squared length in w. Zero for a fresh order.
 
+// Keep the cell coordinates and flight seed anchored in the scan even
+// when a player moves the region that responds to the music.
+float FieldMask(float3 relative)
+{
+    float3 delta = relative - float3(_SplatFieldCool.w, _SplatFieldMid.w, _SplatFieldWarm.w);
+    return saturate(1.0 - dot(delta, delta) * _SplatFieldClock.w);
+}
+
 // Compact periodic oscillator and its exact derivative, in cycles.
 float FieldSin(float cycles)
 {
@@ -411,7 +419,7 @@ SplatField EvaluateField(float3 p)
 {
     SplatField f = (SplatField)0;
     float3 rel = p - _SplatFieldOrigin.xyz;
-    float mask = saturate(1.0 - dot(rel, rel) * _SplatFieldClock.w);
+    float mask = FieldMask(rel);
     float3 ray = p - _SplatFieldEye.xyz;
     float distance2 = max(dot(ray, ray), 1.0e-12);
     float dist = sqrt(distance2);
