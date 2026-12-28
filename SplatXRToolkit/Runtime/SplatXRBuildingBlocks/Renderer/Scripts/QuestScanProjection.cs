@@ -79,7 +79,7 @@ namespace SplatXR
             int[] kernels = new int[names.Length];
             for (int i = 0; i < names.Length; ++i)
             {
-                string name = "SplatXRProjectV2" + names[i] + (pages.Length == 1 ? "" : "Paged");
+                string name = "SplatXRProjectV3" + names[i] + (pages.Length == 1 ? "" : "Paged");
                 if (!projection.HasKernel(name)) return null;
                 int kernel = projection.FindKernel(name);
                 if (kernel < 0 || !projection.IsSupported(kernel)) return null;
@@ -94,7 +94,7 @@ namespace SplatXR
                 result.Draw = new Material(projected) { hideFlags = HideFlags.HideAndDontSave, enableInstancing = true };
                 // Old assets have the same stride but a different interpretation of
                 // the last two words. Require a matching writer and reader.
-                if (result.Draw.GetTag("SplatXRProjectionLayout", false) != "2") return null;
+                if (result.Draw.GetTag("SplatXRProjectionLayout", false) != "3") return null;
                 result.buffer = new ComputeBuffer(maxEntries * 4, 16, ComputeBufferType.Structured);
                 if (!result.buffer.IsValid()) return null;
                 result.Draw.SetBuffer(BufferId, result.buffer);

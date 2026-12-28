@@ -2293,7 +2293,7 @@ namespace SplatXR.Tests
             foreach (var group in new[] { "Base", "Flow", "Cells", "Orbit", "Burst" })
             foreach (var layout in new[] { "", "Paged" })
             {
-                string name = "SplatXRProjectV2" + group + layout;
+                string name = "SplatXRProjectV3" + group + layout;
                 Assert.IsTrue(compute.HasKernel(name), name);
                 int kernel = compute.FindKernel(name);
                 Assert.IsTrue(compute.IsSupported(kernel), name);
@@ -2307,7 +2307,7 @@ namespace SplatXR.Tests
             Assert.IsTrue(eyeShader && eyeShader.isSupported);
             Assert.IsTrue(outputShader && outputShader.isSupported);
             var draw = new Material(outputShader);
-            try { Assert.AreEqual("2", draw.GetTag("SplatXRProjectionLayout", false)); }
+            try { Assert.AreEqual("3", draw.GetTag("SplatXRProjectionLayout", false)); }
             finally { Object.Destroy(draw); }
             var capture = new Material(eyeShader);
             var eyes = new RenderTexture(9, 1, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
@@ -2591,7 +2591,7 @@ namespace SplatXR.Tests
                 }
                 columns.Apply(false, false);
                 Project.SetTexture(kernel, "_SplatEyeColumns", columns);
-                Project.Dispatch(kernel, 1, 1, 1);
+                Project.Dispatch(kernel, (buffer.count / 4 + 63) / 64, 1, 1);
                 var result = new Vector4[buffer.count];
                 buffer.GetData(result);
                 return result;
@@ -2611,7 +2611,7 @@ namespace SplatXR.Tests
         public void ProjectedMusicKeepsTheSharedRayAndTheActualStereoDepth()
         {
             if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
-            using var probe = new StereoProjectionProbe("SplatXRProjectV2Flow", 1f);
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Flow", 1f);
             var shader = probe.Project;
             shader.SetVector("_SplatFieldOrigin", new Vector4(0, 0, 1.5f, 1));
             shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
@@ -2644,12 +2644,159 @@ namespace SplatXR.Tests
             Assert.Less(held.z - fresh.z, -.15f);
         }
 
+        // Read a projected record independently of the display shader. Unlike
+        // colors, the stored trim and proxy code must round-trip exactly.
+        private static uint RecordBits(float x) => unchecked((uint)System.BitConverter.SingleToInt32Bits(x));
+        private static float RecordValue(uint x) => System.BitConverter.Int32BitsToSingle(unchecked((int)x));
+        private static float RecordTrim(Vector4 m) => RecordValue(0x3e800001u + (RecordBits(m.z) & 0x00ffffffu));
+        private static int RecordDensity(Vector4 m) => (int)((RecordBits(m.w) >> 16) & 1023);
+        private static Vector4 RecordColor(Vector4 m)
+        {
+            uint x = RecordBits(m.x), y = RecordBits(m.y), z = RecordBits(m.z), w = RecordBits(m.w);
+            return new Vector4(RecordValue(((x & 65535) * 256 + (z >> 24)) << 8),
+                RecordValue(((x >> 16) * 256 + (w & 255)) << 8),
+                RecordValue(((y & 65535) * 256 + ((w >> 8) & 255)) << 8),
+                Mathf.HalfToFloat((ushort)(y >> 16)));
+        }
+
+        [Test]
+        public void ProjectedInkRetainsSubHalfStepsWithoutChangingAlpha()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Flow", .78125f);
+            var shader = probe.Project;
+            shader.SetVector("_SplatFieldOrigin", new Vector4(0, 0, 1.5f, 1));
+            shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+            shader.SetVector("_SplatFieldShift", Vector4.zero);
+            shader.SetVector("_SplatFieldClock", new Vector4(1.5536656f, 0, 1, 0));
+            shader.SetVector("_SplatFieldSignal", Vector4.one);
+            shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+            shader.SetFloat("_SplatEncodedScan", 0);
+            shader.SetFloat("_Transparency", .5f);
+            // At the wave crest, pigment and luminance are the only surface
+            // inputs. A constant ramp removes dependence on the hue angle.
+            Vector4 Ink(Vector3 dye)
+            {
+                foreach (string stop in new[] { "Cool", "Mid", "Warm" })
+                    shader.SetVector("_SplatField" + stop, dye);
+                return RecordColor(probe.Render()[3]);
+            }
+            var rgb = new Vector3(.25f, .5f, .125f);
+            float light = .78f + 1.09f * Vector3.Dot(rgb, new Vector3(.2126f, .7152f, .0722f));
+            var dye = new Vector3(.0321567f, .3732156f, .772721f);
+            var expected = rgb * .045f + light * dye;
+            var first = Ink(dye);
+            var second = Ink(dye + new Vector3(.000006f, .00003f, .00004f));
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.AreEqual(expected[i], first[i], .000009f);
+                Assert.Greater(second[i], first[i]);
+            }
+            // The second blue value rounds up at the last stored bit.
+            // Dropping one more bit or truncating gives 0x3f764200 instead.
+            Assert.AreEqual(0x3f764300u, RecordBits(second.z));
+            Assert.AreEqual(.390625f, first.w);
+            Assert.AreEqual(first.w, second.w);
+        }
+
+        [Test]
+        public void PreparedDisplayReadsFullDensityAndOnlyTheVisibleEye()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var buffer = new ComputeBuffer(4, 16, ComputeBufferType.Structured);
+            using var commands = new CommandBuffer();
+            var mesh = new Mesh();
+            var draw = new Material(Shader.Find("Hidden/SplatXR/QuestScanPrepared"));
+            var old = RenderTexture.active;
+            // Keep the low mantissa byte out of the half-float camera target.
+            var bufferImage = new RenderTexture(129, 129, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear);
+            try
+            {
+                mesh.vertices = new[] { new Vector3(-1, -1), new Vector3(-1, 1),
+                    new Vector3(1, 1), new Vector3(1, -1) };
+                mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                draw.SetBuffer("_SplatProjected", buffer);
+                draw.SetInteger("_SplatOrderCount", 1);
+                draw.SetInteger("_SplatBatchSize", 1);
+                draw.SetVector("_SplatScanRaster", new Vector4(129, 129, 129, 129));
+                Assert.IsTrue(bufferImage.Create());
+                commands.SetRenderTarget(bufferImage);
+                commands.ClearRenderTarget(false, true, Color.clear);
+                commands.DrawMesh(mesh, Matrix4x4.identity, draw, 0, 0);
+                // Supply the four rows directly so an encoder bug cannot
+                // cancel out a decoder bug. Only eye zero uses the 8 px axes.
+                var rows = new[] { Vector4.zero, new Vector4(8, 0, 0, 8),
+                    new Vector4(4, 0, 0, 4), Vector4.zero };
+                Color Sample(int code, uint eyes, int x)
+                {
+                    uint w = 0x7f25u | ((uint)code << 16) | (eyes << 26);
+                    rows[3] = new Vector4(RecordValue(0x3f003e84u), RecordValue(0x3c003f43u),
+                        RecordValue(0xa1ffffffu), RecordValue(w));
+                    buffer.SetData(rows);
+                    Graphics.ExecuteCommandBuffer(commands);
+                    RenderTexture.active = bufferImage;
+                    pixel.ReadPixels(new Rect(64 + x, 64, 1, 1), 0, 0, false);
+                    return pixel.GetPixel(0, 0);
+                }
+                Assert.Zero(Sample(513, 4, 0).a, "Only the right eye sees this record");
+                var center = Sample(0, 1, 0);
+                Assert.AreEqual(1f, center.a, .001f);
+                Assert.AreEqual(RecordValue(0x3e84a100u), center.r, .00035f);
+                Assert.AreEqual(RecordValue(0x3f002500u), center.g, .00035f);
+                Assert.AreEqual(RecordValue(0x3f437f00u), center.b, .00035f);
+                // At half radius, exp(-4 * .5^2) = 1/e. The three
+                // coverages are 1, just above 2, and 3 (clamped output).
+                Assert.AreEqual(Mathf.Exp(-1), Sample(0, 1, 4).a, .001f);
+                Assert.AreEqual(2.0015626f * Mathf.Exp(-1), Sample(257, 1, 4).a, .001f);
+                Assert.AreEqual(1f, Sample(513, 1, 4).a, .001f);
+            }
+            finally
+            {
+                RenderTexture.active = old;
+                bufferImage.Release();
+                Object.Destroy(bufferImage);
+                Object.Destroy(draw);
+                Object.Destroy(mesh);
+            }
+        }
+
+        [Test]
+        public void ProjectedDensityCoversEveryCodeBeforeAlphaFade()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            var opacity = new float[514];
+            for (int i = 0; i < opacity.Length; i++)
+                opacity[i] = Mathf.HalfToFloat((ushort)(0x3999 + i));
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Base", opacity);
+            const float transparency = .0390625f;
+            probe.Project.SetFloat("_Transparency", transparency);
+            var rows = probe.Render();
+            for (int i = 0; i < opacity.Length; i++)
+            {
+                Vector4 meta = rows[4*i+3];
+                float coverage = 1 + 2 * Mathf.Clamp01((opacity[i] - .70f) * 4);
+                float trimmed = Mathf.Sqrt(Mathf.Clamp01(.25f * Mathf.Log(510 * (opacity[i] * transparency * coverage)) + 1e-5f));
+                Assert.AreEqual(i, RecordDensity(meta));
+                Assert.AreEqual(coverage, Mathf.Clamp(RecordValue(0x3f7f6668u) + RecordDensity(meta) / 256f, 1, 3));
+                Assert.AreEqual(trimmed, RecordTrim(meta), .000001f);
+                Assert.AreEqual(0u, RecordBits(meta.w) >> 30);
+            }
+            // The identical opacity on an original must leave density disabled.
+            probe.Project.SetInt("_SplatOriginalCount", opacity.Length);
+            var original = probe.Render();
+            for (int i = 0; i < opacity.Length; i++)
+            {
+                Assert.Zero(RecordDensity(original[4*i + 3]));
+                Assert.AreEqual(.25f, RecordColor(original[4*i + 3]).x);
+            }
+        }
+
         [Test]
         public void CommonTrimPreservesBothEyeStatesAndFullProxyCoverage()
         {
             if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
             float[] alpha = { 1f / 512, .0625f, .78125f, 1 };
-            using var probe = new StereoProjectionProbe("SplatXRProjectV2Base", alpha);
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Base", alpha);
             int[] states = { 0, 1, 3 };
             foreach (int left in states)
             foreach (int right in states)
@@ -2667,10 +2814,11 @@ namespace SplatXR.Tests
                     }
                     float coverage = 1 + 2 * Mathf.Clamp01((alpha[i] - .70f) * 4);
                     float trim = Mathf.Sqrt(Mathf.Clamp01(.25f * Mathf.Log(510 * alpha[i] * coverage) + 1e-5f));
-                    Assert.AreEqual(left, (packed >> 24) & 3);
-                    Assert.AreEqual(right, (packed >> 26) & 3);
-                    Assert.AreEqual(coverage, System.BitConverter.Int32BitsToSingle(0x3f800000 + (packed & 0x00ffffff)));
-                    Assert.AreEqual(trim, meta.z, .000001f);
+                    Assert.AreEqual(left, (packed >> 26) & 3);
+                    Assert.AreEqual(right, (packed >> 28) & 3);
+                    Assert.AreEqual(coverage, Mathf.Clamp(RecordValue(0x3f7f6668u) + RecordDensity(meta) / 256f, 1, 3));
+                    Assert.AreEqual(trim, RecordTrim(meta), .000001f);
+                    Assert.AreEqual(new Vector4(.25f, .5f, .125f, alpha[i]), RecordColor(meta));
                 }
             }
         }
@@ -2700,7 +2848,7 @@ namespace SplatXR.Tests
             var canary = new Vector4(23, 36, -4, 17);
             try
             {
-                int kernel = compute.FindKernel("SplatXRProjectV2BasePaged");
+                int kernel = compute.FindKernel("SplatXRProjectV3BasePaged");
                 for (int eye = 0; eye < 2; eye++)
                 {
                     float sign = eye == 0 ? -1 : 1;
@@ -2753,21 +2901,19 @@ namespace SplatXR.Tests
                 compute.Dispatch(kernel, 1, 1, 1);
                 buffer.GetData(result);
                 for (int j = 12; j < 16; ++j) Assert.AreEqual(canary, result[j]);
-                float Decode(float bits, int shift) =>
-                    Mathf.HalfToFloat((ushort)((uint)System.BitConverter.SingleToInt32Bits(bits) >> shift));
                 for (int i = 0; i < ids.Length; i++)
                 {
                     int id = ids[i];
                     var flags = result[4 * i + 3];
-                    Assert.AreEqual(.25f * (id + 1), Decode(flags.x, 0));
-                    Assert.AreEqual(id == 2 ? .5f : 1f, Decode(flags.y, 16));
+                    Vector4 color = RecordColor(flags);
+                    Assert.AreEqual(.25f * (id + 1), color.x);
+                    Assert.AreEqual(id == 2 ? .5f : 1f, color.w);
                     int packed = System.BitConverter.SingleToInt32Bits(flags.w);
-                    Assert.AreEqual(id == 2 ? 3f : 1f,
-                        System.BitConverter.Int32BitsToSingle(0x3f800000 + (packed & 0x00ffffff)));
-                    Assert.AreEqual(1f, flags.z);
+                    Assert.AreEqual(id == 2 ? 513 : 0, RecordDensity(flags));
+                    Assert.AreEqual(1f, RecordTrim(flags));
                     for (int eye = 0; eye < 2; ++eye)
                     {
-                        Assert.AreNotEqual(0, (packed >> (24 + 2 * eye)) & 1);
+                        Assert.AreNotEqual(0, (packed >> (26 + 2 * eye)) & 1);
                         var mv = view[eye] * model;
                         Vector3 point = mv.MultiplyPoint3x4(positions[id]);
                         Vector4 clip = device[eye] * new Vector4(point.x, point.y, point.z, 1);

@@ -2,7 +2,7 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
 {
     SubShader
     {
-        Tags { "SplatXRProjectionLayout" = "2" }
+        Tags { "SplatXRProjectionLayout" = "3" }
         Pass
         {
             // Isolated, transparent scan only. Each eye was already depth-clipped.
@@ -23,13 +23,9 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
             #define SPLATXR_DENSE_PROXIES
             // Share the scan's data layout, nonlinear diagonal fit and fragment filter.
             #include "SplatXRProjection.cginc"
+            #include "SplatXRScanRecord.cginc"
 
             StructuredBuffer<uint4> _SplatProjected;
-
-            float4 UnpackPair(uint2 word)
-            {
-                return f16tof32(uint4(word.x, word.x >> 16, word.y, word.y >> 16));
-            }
 
             v2f PreparedVertex(appdata v)
             {
@@ -51,9 +47,9 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
                 #endif
                 uint row = i * 4u;
                 uint4 meta = _SplatProjected[row + 3u];
-                uint state = meta.w >> (24u + 2u * eye);
+                uint state = ScanEyeState(meta, eye);
                 UNITY_BRANCH if ((state & 1u) == 0u) return o;
-                float trim = asfloat(meta.z);
+                float trim = ScanRecordTrim(meta);
 
                 float4 centers = asfloat(_SplatProjected[row]);
                 float2 origin = eye == 0 ? centers.xy : centers.zw;
@@ -61,9 +57,8 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
                 float2 corner = v.vertex.xy * trim;
                 float2 projected = axes.xy * corner.x + axes.zw * corner.y;
                 o.vpositionScaled = sqrt(8.0) * corner;
-                o.colorOpacity = UnpackPair(meta.xy);
-                // Reverse the lossless coverage bias in QuestScanProjection.compute.
-                o.coverage = asfloat((meta.w & 0x00ffffffu) + 0x3f800000u);
+                o.colorOpacity = ScanRecordColor(meta);
+                o.coverage = ScanRecordCoverage(meta);
 
                 // Without bit 1, center and axes are already in scan pixels.
                 float2 warped = origin + projected;

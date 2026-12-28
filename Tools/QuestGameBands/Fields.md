@@ -177,7 +177,11 @@ directions differ. It reads no pixels back to the CPU. Per-eye clipping,
 the Gaussian falloff, the sorted order and the full-size composite remain
 part of drawing. Both eyes use the same full-precision trim value. Clipping
 and the warp at the edge of the focus region are per eye. Proxy coverage
-is stored losslessly. The intermediate RGBA values use half precision.
+is stored losslessly as a 10-bit index derived from the proxy's original
+opacity, before transparency or level transitions. Layout 3 keeps the
+upper 24 bits of each RGB component with round-to-nearest-even after the
+music tint. This preserves all finite source half colors. Alpha keeps its
+existing half precision. The compact record still uses 64 bytes per entry.
 Check quality and frame times on the target device.
 
 Update the projection compute and display shader assets together. The
