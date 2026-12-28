@@ -64,10 +64,10 @@ public static class MusicSurface
 
 Radial hits from `SetPulseFrame` can accompany a field. A nonzero local
 twist takes precedence. Light waves and hit masks use the original
-positions. Spatial tint and the analytic sphere shadow follow the displaced
-world centers. Other material effects, orthographic cameras and unpacked
-draws retain their original paths. A different effect shader can therefore
-temporarily suppress the field.
+positions. Spatial tint, directional color and the analytic sphere shadow
+follow the displaced surface at the current pose. Other material effects,
+orthographic cameras and unpacked draws retain their original paths.
+A different effect shader can temporarily suppress the field.
 
 ## Optional geometry
 
@@ -257,13 +257,22 @@ the viewer. Show a distance cue if direct feedback is essential.
 
 ## Spatial limits and selection
 
-The field maps centers back to their original distance from the
-published sort eye. The displacement before radial reprojection is bounded
-by 9 percent of that distance and 0.45 world units. Motion fades near the
-viewer and at the edge of the current shared view. This edge fade follows
-the head even while the next selection is pending. The unsorted flight
-mesh also uses the current head position and has independent flight bounds.
-Neither path drives the camera.
+The field starts from the current shared eye. It limits each displacement
+to 9 percent of the current distance and 0.45 world units before reprojection.
+The resulting ray meets a sphere centered on the eye that sorted this list.
+Its radius is the original point's distance from that sorting eye. This
+keeps the radial key while the next selection is pending. For a presorted
+transition the key belongs to the captured eye.
+
+At the same head pose and beat, replacing an order can still slightly
+change stereo disparity. Lighting uses the live surface before this depth
+correction. It stays in place through a sort handoff. Motion fades near
+the viewer and at the edge of the shared view. If the two eyes used for
+the live pose and the order differ by 30 to 40 percent of a point's current
+distance, the field also fades the displacement for that point. Larger
+jumps suppress it until a sufficiently recent order arrives. Color remains
+active. The unsorted flight mesh uses the current head position and has
+independent bounds. Neither path drives the camera.
 
 The shared order remains an approximation for each individual eye. Smooth
 waves and the vortex transform local axes. Piecewise motion and spatial

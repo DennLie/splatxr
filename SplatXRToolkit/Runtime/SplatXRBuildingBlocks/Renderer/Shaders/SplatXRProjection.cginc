@@ -895,9 +895,15 @@ v2f vert (appdata v)
     o.vertex.xy = warped * (clipCenter.w * 2.0) / _SplatScanRaster.zw;
     #endif
 
+    float3 lightCenter = worldCenter.xyz;
+    #if defined(SPLATXR_FIELD_ACTIVE)
+    // Keep shading at the live surface. The shared sort can temporarily
+    // change the depth along the ray, especially through a shadow rim.
+    lightCenter += mul((float3x3)localToWorld, field.lightDelta);
+    #endif
     #if defined(SPLATXR_DIRECTIONAL_ACTIVE)
     UNITY_BRANCH if (splatIndex < _SplatOriginalCount)
-        color = SplatRayColor(splatIndex, worldCenter.xyz);
+        color = SplatRayColor(splatIndex, lightCenter);
     #endif
 #if defined(SPLATXR_BLEND_LOD)
     UNITY_BRANCH if (_SplatProxyFade0.z != 0.0 && splatIndex >= _SplatOriginalCount)
@@ -951,7 +957,7 @@ v2f vert (appdata v)
         float4 accent = float4(a * _SplatHitTint.xyz, a);
 #endif
 #if defined(SPLATXR_FIELD_ACTIVE)
-        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent, field.ink);
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, lightCenter, centerPos * _ScaleFactor, accent, field.ink);
 #else
         o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent);
 #endif
@@ -962,7 +968,7 @@ v2f vert (appdata v)
 #endif
     #endif
     #if defined(SPLATXR_SPHERE_ACTIVE)
-    o.colorOpacity.rgb *= SplatShadowFactor(worldCenter.xyz);
+    o.colorOpacity.rgb *= SplatShadowFactor(lightCenter);
     #endif
 
     return o;

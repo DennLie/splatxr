@@ -300,6 +300,39 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void MusicRayUsesBothTransformsInTheCurrentScanUnits()
+        {
+            var field = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, Vector3.up, 3, Vector3.one, .75f);
+            var prior = Matrix4x4.TRS(new Vector3(3, -2, 1), Quaternion.Euler(12, -30, 8), new Vector3(-2, 2, 2));
+            var now = Matrix4x4.TRS(new Vector3(4, -1, 0), Quaternion.Euler(-8, 24, 42), Vector3.one * .75f);
+            var sortedEye = new Vector3(.3f, .8f, -.2f);
+            var liveEye = new Vector3(.4f, .55f, -.5f);
+            foreach (float oldScale in new[] { -.5f, .5f, 4f })
+            foreach (float scale in new[] { .25f, 1f, -2f })
+            {
+                var oldMatrix = prior * Matrix4x4.Scale(Vector3.one * oldScale);
+                var newMatrix = now * Matrix4x4.Scale(Vector3.one * scale);
+                Assert.IsTrue(field.TryFrameEyes(newMatrix, liveEye, oldMatrix, sortedEye, scale,
+                    out var live, out var shift));
+                Assert.AreEqual(.75f, live.w, 1e-5f);
+                Assert.AreEqual(((Vector3)shift).sqrMagnitude, shift.w, 1e-5f);
+                Assert.Less(Vector3.Distance(now.MultiplyPoint3x4(live), liveEye), 1e-5f);
+                var previous = ((Vector3)live - (Vector3)shift) * (oldScale / scale);
+                Assert.Less(Vector3.Distance(prior.MultiplyPoint3x4(previous), sortedEye), 2e-5f);
+                Assert.IsTrue(field.TryFrameEyes(newMatrix, liveEye, newMatrix, liveEye, scale,
+                    out _, out var current));
+                Assert.AreEqual(Vector4.zero, current);
+            }
+            var invalid = Matrix4x4.Scale(new Vector3(1, 2, 1));
+            Assert.IsFalse(field.TryFrameEyes(invalid, liveEye, prior, sortedEye, 1, out _, out _));
+            Assert.IsFalse(field.TryFrameEyes(now, liveEye, invalid, sortedEye, 1, out _, out _));
+            var far = Vector3.right * 1.1e19f;
+            Assert.IsFalse(field.TryFrameEyes(Matrix4x4.identity, far, Matrix4x4.identity, -far, 1,
+                out _, out var overflow));
+            Assert.AreEqual(Vector4.zero, overflow);
+        }
+
+        [Test]
         public void PublishedEyeIsConvertedThroughTheActualSortBasis()
         {
             var field = QuestSplatField.Sample(QuestFieldPattern.Shockwave, Vector3.one, 4, Vector3.one, 0);

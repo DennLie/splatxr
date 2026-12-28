@@ -105,8 +105,23 @@ namespace SplatXR
             return new QuestSplatField(this, Clamp(cool), Clamp(mid), Clamp(warm), HasEmitter);
         }
 
-        // Use the eye that built the visible list. Uniform scale preserves a local
-        // sphere under the recorded world transform, even after an object moves.
+        // Both views are expressed in the same scan coordinates. A published order
+        // can still be in use after the viewer or the scan itself moved.
+        internal bool TryFrameEyes(in Matrix4x4 current, Vector3 eye,
+            in Matrix4x4 order, Vector3 sortedEye, float materialScale,
+            out Vector4 live, out Vector4 shift)
+        {
+            shift = default;
+            if (!TryOrderEye(current, eye, materialScale, out live) ||
+                !TryOrderEye(order, sortedEye, materialScale, out var prior)) return false;
+            Vector3 offset = (Vector3)live - (Vector3)prior;
+            float square = offset.sqrMagnitude;
+            if (!float.IsFinite(square)) return false;
+            shift = new Vector4(offset.x, offset.y, offset.z, square);
+            return true;
+        }
+
+        // Uniform scale preserves a local sphere under the recorded world transform.
         internal bool TryOrderEye(in Matrix4x4 order, Vector3 eye, float materialScale, out Vector4 result)
         {
             result = default;

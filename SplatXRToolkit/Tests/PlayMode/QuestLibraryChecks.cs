@@ -821,6 +821,40 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator FastTurnUsesTheCapturedEyeForPresortedMusic()
+        {
+            AddViews(red, red, true, true, 5f);
+            library.preSortDetailTransitions = true;
+            EnableViews();
+            yield return WaitFor(() => library.UsingPreparedDetailView);
+            var active = library.Current;
+            var field = QuestSplatField.Sample(QuestFieldPattern.Crystal, Vector3.forward * 2,
+                1.36, new Vector3(.9f, .8f, .7f), .95f);
+            var block = (MaterialPropertyBlock)typeof(QuestSplatRenderer).GetField("properties",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(active);
+            void Submit(float x, float yaw, float pixels, float expectedShift)
+            {
+                camera.transform.SetPositionAndRotation(x * Vector3.right, Quaternion.Euler(0, yaw, 0));
+                active.Render(camera, material, scene.transform, 0, 0, false,
+                    default, default, default, 1, 0, trimEdges: true, denseProxies: true,
+                    preciseDistance: true, gameColor: default(QuestSplatColor).WithField(field));
+                Assert.IsTrue(active.UsingDetailView);
+                Assert.AreEqual(pixels, active.EstimatedPixels);
+                Assert.AreEqual(QuestFieldPattern.Crystal, active.LastSubmission.GameField);
+                Vector4 shift = block.GetVector("_SplatFieldShift");
+                Assert.AreEqual(x, block.GetVector("_SplatFieldEye").x, 1e-6f);
+                Assert.AreEqual(expectedShift, shift.x, 1e-6f);
+                Assert.AreEqual(expectedShift * expectedShift, shift.w, 1e-6f);
+            }
+            Submit(.02f, 6, 2000, .02f);
+            FinishSelection(active);
+            Submit(.02f, 6, 2000, 0f);
+            Submit(-.02f, 0, 1000, -.02f);
+            FinishSelection(active);
+            Submit(-.02f, 0, 1000, 0f);
+        }
+
+        [UnityTest]
         public IEnumerator PresortedTurnDoesNotBridgeLargeTranslations()
         {
             AddViews(red, red, true, true, 5f);
@@ -2700,11 +2734,57 @@ namespace SplatXR.Tests
         [TestCase(true)]
         public void PublishingAnOrderAfterYawKeepsEdgeMotionContinuous(bool project)
         {
+            CheckOrderContinuity(project, new Vector3(1.03217f, 0, 2), new Vector3(0, 0, -.05f),
+                new[] { new Vector3(0, -2.5f, 0), new Vector3(0, -1, 0), Vector3.zero }, turn: true);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PublishingAnOrderAfterWalkingKeepsTheSameMusicRay(bool project)
+        {
+            CheckOrderContinuity(project, Vector3.forward * 2, new Vector3(0, 0, -.05f),
+                new[] { new Vector3(.024f, 0, 0), new Vector3(.024f, 0, .04f),
+                    new Vector3(.01f, .036f, .052f), Vector3.zero });
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PublishingAnOrderAfterASideStepKeepsNearbyMusicContinuous(bool project)
+        {
+            CheckOrderContinuity(project, Vector3.forward * 1.15f, new Vector3(0, 0, -.05f),
+                new[] { Vector3.right * .26f, Vector3.zero, Vector3.left * .30f, Vector3.zero });
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PublishingAnOrderAfterScalingKeepsMusicContinuous(bool project)
+        {
+            material.SetFloat("_ScaleFactor", 2f);
+            CheckOrderContinuity(project, new Vector3(0, .75f, 1.5f), Vector3.up * .75f, new[] { Vector3.zero });
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OldMusicOrderSuppressesGeometryAcrossATeleport(bool project)
+        {
+            CheckOrderContinuity(project, Vector3.forward * 1.15f, new Vector3(0, 0, -.05f),
+                new[] { Vector3.right * .55f }, teleport: true);
+        }
+
+        [Test]
+        public void PublishingAnOrderKeepsTheRimOfAMovingShadowContinuous()
+        {
+            CheckOrderContinuity(false, Vector3.forward * 2, new Vector3(0, 0, -.05f),
+                new[] { new Vector3(.024f, 0, 0) }, shadow: true);
+        }
+
+        private void CheckOrderContinuity(bool project, Vector3 position, Vector3 start, Vector3[] steps,
+            bool turn = false, bool shadow = false, bool teleport = false)
+        {
             if (QualitySettings.activeColorSpace != ColorSpace.Linear)
                 Assert.Ignore("The display-space composite requires a linear project.");
             if (project && !ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
             using var gpu = new QuestSplatRenderer(material, 1, true, null);
-            var position = new Vector3(1.03217f, 0, 2);
             var source = new Vector3(-position.x, position.y, position.z);
             Assert.IsTrue(gpu.Prepare(default, new[] { source }, new[] { Vector3.right },
                 new[] { 1f }, new[] { new Vector3(.000225f, 0, 0) },
@@ -2722,7 +2802,8 @@ namespace SplatXR.Tests
             void Submit() => gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
                 0, 0, trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 482,
                 gameColor: default(QuestSplatColor).WithField(field));
-            Vector2 Center()
+            var caster = shadow ? camera.gameObject.AddComponent<SphereCollider>() : null;
+            (Vector2 center, float intensity) Measure()
             {
                 Assert.AreEqual(project, gpu.LastSubmission.PreparedProjection);
                 Assert.AreEqual(QuestFieldPattern.Crystal, gpu.LastSubmission.GameField);
@@ -2732,16 +2813,17 @@ namespace SplatXR.Tests
                 checker.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
                 RenderTexture.active = prior;
                 var data = checker.GetPixels32();
-                int alpha = 0;
+                int alpha = 0, light = 0;
                 long x = 0, y = 0;
                 for (int i = 0; i < data.Length; ++i)
                 {
                     alpha += data[i].a;
+                    light += data[i].r + data[i].g + data[i].b;
                     x += data[i].a * (i % w);
                     y += data[i].a * (i / w);
                 }
                 Assert.Greater(alpha, 200);
-                return new Vector2((float)x / alpha, (float)y / alpha);
+                return (new Vector2((float)x / alpha, (float)y / alpha), (float)light / alpha);
             }
             camera.enabled = false;
             camera.backgroundColor = Color.clear;
@@ -2752,25 +2834,51 @@ namespace SplatXR.Tests
                 camera.targetTexture = image;
                 Assert.IsTrue(image.Create());
                 camera.fieldOfView = 60;
-                camera.transform.position = new Vector3(0, 0, -.05f);
+                camera.transform.position = start;
                 Submit();
                 FinishSelection(gpu);
                 Submit();
                 int order = gpu.LastSubmission.Order;
                 // Both draws have the same head pose, one ID and a frozen beat.
                 // Only the asynchronous visibility result changes between them.
-                foreach (float yaw in new[] { -2.5f, -1f, 0f })
+                material.SetFloat("_ScaleFactor", 1f);
+                foreach (Vector3 step in steps)
                 {
-                    camera.transform.rotation = Quaternion.Euler(0, yaw, 0);
+                    if (turn) camera.transform.rotation = Quaternion.Euler(step);
+                    else camera.transform.position = start + step;
+                    if (shadow)
+                    {
+                        // Graze the thin penumbra of a 5 cm sphere on the foot of the crystal.
+                        caster.radius = .05f;
+                        caster.center = new Vector3(-.1129603f, .1173904f, 1.9505905f) - camera.transform.position;
+                        gpu.SetSphereShadow(caster, Vector3.down, 1f, .8f);
+                    }
                     Submit();
                     Assert.AreEqual(order, gpu.LastSubmission.Order);
-                    Vector2 held = Center();
+                    var held = Measure();
+                    Assert.AreEqual(shadow, gpu.UsingSphereShadow);
                     FinishSelection(gpu);
                     Submit();
                     Assert.AreNotEqual(order, gpu.LastSubmission.Order);
                     order = gpu.LastSubmission.Order;
-                    Vector2 fresh = Center();
-                    Assert.Less(Vector2.Distance(held, fresh), .15f, $"Yaw {yaw}, {held} -> {fresh}");
+                    var fresh = Measure();
+                    if (teleport)
+                    {
+                        // When the order is too old for a safe ray intersection, the
+                        // field still colors the surface, and motion waits for a new key.
+                        var rest = (Vector2)camera.WorldToScreenPoint(position) - Vector2.one * .5f;
+                        Assert.Less(Vector2.Distance(held.center, rest), .15f, "Stale geometry at a teleport");
+                        Assert.Greater(Vector2.Distance(fresh.center, rest), 5f, "Missing motion at the new pose");
+                    }
+                    else
+                        Assert.Less(Vector2.Distance(held.center, fresh.center), .15f, $"Pose {step}, {held} -> {fresh}");
+                    if (shadow)
+                    {
+                        Assert.AreEqual(held.intensity, fresh.intensity, .02f, "Changing the order moved the shadow");
+                        gpu.SetSphereShadow(null, Vector3.down, 1f, .8f);
+                        Submit();
+                        Assert.Greater(Measure().intensity, fresh.intensity * 1.1f, "Expected visible shading");
+                    }
                 }
             }
             finally

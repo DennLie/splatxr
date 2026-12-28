@@ -48,7 +48,7 @@ namespace SplatXR
             Shader.PropertyToID("_SplatFieldOrigin"), Shader.PropertyToID("_SplatFieldEye"),
             Shader.PropertyToID("_SplatFieldClock"), Shader.PropertyToID("_SplatFieldSignal"),
             Shader.PropertyToID("_SplatFieldCool"), Shader.PropertyToID("_SplatFieldMid"),
-            Shader.PropertyToID("_SplatFieldWarm")
+            Shader.PropertyToID("_SplatFieldWarm"), Shader.PropertyToID("_SplatFieldShift")
         };
 
         private readonly GraphicsBuffer[] pages;

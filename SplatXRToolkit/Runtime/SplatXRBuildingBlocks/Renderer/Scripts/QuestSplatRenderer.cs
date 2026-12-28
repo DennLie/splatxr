@@ -116,6 +116,7 @@ namespace SplatXR
         private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
         private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");
         private static readonly int FieldEyeId = Shader.PropertyToID("_SplatFieldEye");
+        private static readonly int FieldShiftId = Shader.PropertyToID("_SplatFieldShift");
         private static readonly int FieldCoolId = Shader.PropertyToID("_SplatFieldCool");
         private static readonly int FieldMidId = Shader.PropertyToID("_SplatFieldMid");
         private static readonly int FieldWarmId = Shader.PropertyToID("_SplatFieldWarm");
@@ -953,9 +954,11 @@ namespace SplatXR
 
         // Field variants have two optional radial hits. Always overwrite their uniforms,
         // including the frame following a two-handed hit, to avoid replaying stale values.
-        private void BindField(in QuestSplatField field, Vector4 eye, float scale, bool first, bool second, in View view)
+        private void BindField(in QuestSplatField field, Vector4 eye, Vector4 shift,
+            float scale, bool first, bool second, in View view)
         {
             SetFieldFrame(properties, field, eye);
+            properties.SetVector(FieldShiftId, shift);
             // Use one current frustum for both eyes. A pending visibility
             // update must not freeze the edge fade and then change the motion
             // when the same IDs arrive. Keep radial distance at the sort eye.
@@ -1546,15 +1549,15 @@ namespace SplatXR
                 submittedSecond = dual ? secondPulse.Sphere : default;
                 submittedTwist = localPulse && twist;
                 bool deform = localPulse && gain != 0f;
-                Vector4 fieldEye = default;
+                Vector4 fieldEye = default, shift = default;
                 bool field = Packed && supportsField && gameColor.Field.Active && !(twist && deform) && !camera.orthographic &&
-                    QuestLocalPulse.Uniform(view.Matrix) &&
-                    gameColor.Field.TryOrderEye(publishedView.Matrix, publishedView.Eye, materialScale, out fieldEye);
+                    gameColor.Field.TryFrameEyes(view.Matrix, view.Eye, publishedView.Matrix, publishedView.Eye,
+                        materialScale, out fieldEye, out shift);
                 if (field)
                 {
-                    BindField(gameColor.Field, fieldEye, materialScale, deform, dual, view);
-                    // The shader limits offsets to 0.45 world units at the recorded scale.
-                    // A unit-sphere projection can amplify this by at most a factor of two.
+                    BindField(gameColor.Field, fieldEye, shift, materialScale, deform, dual, view);
+                    // The live ray is limited to 0.45 world units. The sphere
+                    // intersection stays inside twice that at the guarded offset.
                     float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
                         Mathf.Max(model.GetColumn(1).sqrMagnitude, model.GetColumn(2).sqrMagnitude)));
                     drawPadding += .9f * stretch / fieldEye.w;
@@ -1628,13 +1631,9 @@ namespace SplatXR
                     QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
                 if (pieces != null)
                 {
-                    // Neither flight path uses the sorted IDs. Retain the sort
-                    // eye for scan distances but move the mesh with the current
-                    // head pose, independently of when a new order is ready.
-                    if (!gameColor.Field.TryOrderEye(view.Matrix, view.Eye, materialScale, out var flightEye))
-                        flightEye = fieldEye;
+                    // Flying pieces follow the same live eye, with no order constraint.
                     flightProperties ??= new MaterialPropertyBlock();
-                    SetFieldFrame(flightProperties, gameColor.Field, flightEye);
+                    SetFieldFrame(flightProperties, gameColor.Field, fieldEye);
                     flightProperties.SetMatrix(MatrixId, model);
                     pieces.Bind(flightProperties, materialScale, gameColor.Field.Pattern, opacity, gameColor.Field.HasEmitter);
                     var bounds = renderParams.worldBounds;
@@ -1781,6 +1780,10 @@ namespace SplatXR
         {
             TemporaryCoverage = coarse != null;
             publishedView = finished;
+            // A bridge was sorted at the capture, before the current head
+            // pose was known. Keep that key until the live worker publishes.
+            if (transition != null)
+                publishedView.Eye = finished.Matrix.MultiplyPoint3x4(finished.Detail.Position);
             orderCount = count;
             AppliedSplatBudget = finished.Lod.SplatBudget;
             AppliedPixelBudget = finished.Lod.PixelBudget;

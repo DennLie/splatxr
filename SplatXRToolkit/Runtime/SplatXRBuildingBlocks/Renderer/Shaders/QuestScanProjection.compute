@@ -19,6 +19,9 @@
 #define SPLATXR_DENSE_PROXIES
 #define SPLATXR_SCAN_FOCUS
 #include "SplatXRProjection.cginc"
+// The conditional include in SplatXRProjection is invisible to the Unity
+// importer on kernels without a field keyword. Track this dependency too.
+#include "SplatXRField.cginc"
 
 Texture2DArray<float4> _SplatEyeColumns;
 RWStructuredBuffer<uint4> _SplatProjected;
@@ -146,6 +149,8 @@ void ProjectScan(uint i)
     }
     float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
 #if defined(SPLATXR_FIELD_ACTIVE)
+    // The live ray is shared by the two projections. _SplatFieldShift
+    // restores the radial key used by this order, even during a step.
     SplatField field = EvaluateField(center);
     center += field.offset;
 #endif

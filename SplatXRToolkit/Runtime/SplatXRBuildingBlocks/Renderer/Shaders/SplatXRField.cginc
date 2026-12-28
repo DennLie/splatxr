@@ -4,13 +4,14 @@
 #define SPLATXR_FIELD_INCLUDED
 
 float4 _SplatFieldOrigin; // Scan-local origin after material scale, inverse length scale
-float4 _SplatFieldEye;    // Same-space origin of the published order, world units per local unit
+float4 _SplatFieldEye;    // Current cyclopean eye in scan space, world units per local unit
 float4 _SplatFieldClock;  // Continuous beats, program within family, mix, inverse squared mask radius
 float4 _SplatFieldSignal; // Bass, middle, high, onset
 float4 _SplatFieldCool;
 float4 _SplatFieldMid;
 float4 _SplatFieldWarm;
 float4x4 _SplatFieldClip;
+float4 _SplatFieldShift;  // Current minus sorting eye, squared length in w. Zero for a fresh order.
 
 // Compact periodic oscillator and its exact derivative, in cycles.
 float FieldSin(float cycles)
@@ -398,7 +399,8 @@ FieldSample FieldProgram(float3 q)
 struct SplatField
 {
     float3 offset;
-    float3 sourceUnit, movedUnit;
+    float3 sourceSlope, movedUnit, sphereSlope;
+    float3 lightDelta; // From the depth constrained by the sort to the live lighting sample.
     float ratio;
     float3 dx, dy, dz;
     float shrink;
@@ -411,7 +413,8 @@ SplatField EvaluateField(float3 p)
     float3 rel = p - _SplatFieldOrigin.xyz;
     float mask = saturate(1.0 - dot(rel, rel) * _SplatFieldClock.w);
     float3 ray = p - _SplatFieldEye.xyz;
-    float dist = sqrt(max(dot(ray, ray), 1.0e-12));
+    float distance2 = max(dot(ray, ray), 1.0e-12);
+    float dist = sqrt(distance2);
     float metres = dist * _SplatFieldEye.w;
     float nearFade = smoothstep(.70, 1.5, metres);
     float4 clip = mul(_SplatFieldClip, float4(p, 1));
@@ -429,6 +432,9 @@ SplatField EvaluateField(float3 p)
         float energy = saturate(dot(music, float4(.42, .37, .25, .48)));
         float response = amount * sqrt(energy);
         f.ink = float3(response, shape.hue, shape.glow);
+        // Suppress geometry if a teleport leaves the sorting eye outside
+        // the safe intersection region. Color still follows the live view.
+        border *= 1.0 - smoothstep(.09, .16, _SplatFieldShift.w / distance2);
         UNITY_BRANCH if (border > 0.0 && clip.w > 0.0)
         {
             float level = response * border * (.75 + .25 * max(music.x, music.w));
@@ -439,9 +445,19 @@ SplatField EvaluateField(float3 p)
             float gain = level * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
             float3 v = ray + gain * d;
             float invLength = rsqrt(max(dot(v, v), 1.0e-12));
-            f.sourceUnit = ray / dist;
             f.movedUnit = v * invLength;
-            f.ratio = dist * invLength;
+            // Keep the intended ray at the live eye. Its positive intersection
+            // with the sphere |p - sortingEye| fixes only the distance along it.
+            // Here |shift| < .4 * dist, so b^2 is at least .2 * distance2.
+            float3 shift = _SplatFieldShift.xyz;
+            float along = dot(shift, f.movedUnit);
+            float b = sqrt(max(distance2 + 2.0 * dot(shift, ray) + along * along, 1.0e-12));
+            float travel = b - along;
+            float invB = rcp(b);
+            f.sourceSlope = (ray + shift) * invB;
+            f.sphereSlope = (shift + f.movedUnit * travel) * invB;
+            f.ratio = travel * invLength;
+            f.lightDelta = (dist - travel) * f.movedUnit;
             // Subtract the unnormalized ray without losing precision for small displacements.
             f.offset = d * (gain * f.ratio) + ray * (f.ratio - 1.0);
             f.dx = shape.dx * gain;
@@ -459,9 +475,11 @@ SplatField EvaluateField(float3 p)
 float3 FieldJacobian(float3 row, SplatField f)
 {
     float z = dot(row, f.movedUnit);
-    float3 g = (row - f.movedUnit * z) * f.ratio;
+    // Differentiate the sphere constraint along the live ray. Both
+    // slopes are divided by dot(final - sortingEye, movedUnit).
+    float3 g = (row - f.sphereSlope * z) * f.ratio;
     float3 adjusted = g + g.x * f.dx + g.y * f.dy + g.z * f.dz;
-    return (adjusted + f.sourceUnit * z) * (1.0 - f.shrink);
+    return (adjusted + f.sourceSlope * z) * (1.0 - f.shrink);
 }
 
 float3 FieldRow(float3 row, SplatField f)
