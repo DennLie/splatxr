@@ -102,7 +102,7 @@ namespace SplatXR
         public bool InFrame(int frame) => Passes > 0 && Frame == frame;
     }
 
-    internal sealed class QuestSplatRenderer : IDisposable
+    internal sealed partial class QuestSplatRenderer : IDisposable
     {
         private static readonly int DataId = Shader.PropertyToID("_SplatData");
         private static readonly int Page1Id = Shader.PropertyToID("_SplatPage1");
@@ -1475,7 +1475,7 @@ namespace SplatXR
             // Keep the order for the next visible frame, even when paused at zero.
             hideOrder = motion.Kind == Effect.Rain &&
                 (publishedView.Motion.Kind != Effect.Rain || source.GetFloat(EffectTimeId) <= 0f);
-            if (!submit || SubmittedCount == 0)
+            if (!submit || (SubmittedCount == 0 && (groupSlot == null || !HasOrder || hideOrder)))
             {
                 scanPass?.Detach();
                 portalCommands?.Detach();
@@ -1593,7 +1593,9 @@ namespace SplatXR
                 bool deform = localPulse && gain != 0f;
                 Vector4 fieldEye = default, shift = default;
                 bool field = Packed && supportsField && gameColor.Field.Active && !(twist && deform) && !camera.orthographic &&
-                    gameColor.Field.TryFrameEyes(view.Matrix, view.Eye, publishedView.Matrix, publishedView.Eye,
+                    gameColor.Field.TryFrameEyes(view.Matrix, view.Eye,
+                        groupSlot == null ? publishedView.Matrix : view.Matrix,
+                        groupSlot == null ? publishedView.Eye : view.Eye,
                         materialScale, out fieldEye, out shift);
                 if (!field && gameColor.Field.QuietRadius > 0f)
                 {
@@ -1616,7 +1618,7 @@ namespace SplatXR
                 var painting = QuestFieldPattern.Off;
                 if (supportsPaint || paintLayer != null)
                 {
-                    GraphicsBuffer painted = field && supportsPaint && gameColor.Field.Painting != QuestFieldPattern.Off
+                    GraphicsBuffer painted = SubmittedCount > 0 && field && supportsPaint && gameColor.Field.Painting != QuestFieldPattern.Off
                         ? paintLayer?.Prepare(gameColor.Field, properties, materialScale, drawOrder) : null;
                     if (painted != null)
                     {
@@ -1726,6 +1728,28 @@ namespace SplatXR
                 var warmup = Fragments?.TakeWarmup();
                 if (warmup != null && (gameColor.Field.Active || !supportsField || view.Crop ||
                     TemporaryCoverage || camera.orthographic)) warmup = null;
+                if (groupSlot != null)
+                {
+                    // A group cannot safely fall back to a partial draw. A
+                    // zero-count selection still participates in the barrier.
+                    if (!baseShader || !Packed || pair || backdropStart > 0f || !preciseDistance ||
+                        !trimEdges || !denseProxies || filterThinSplats || correctSplatShape || view.Crop ||
+                        TemporaryCoverage || directional || shadow || deform || dual || wave || colorOnly ||
+                        gameColor.Tint.w > 0f || (gameColor.Field.Active && !field))
+                    {
+                        groupSlot.Group.Reject(QuestScanGroupStatus.Unsupported);
+                        return;
+                    }
+                    if (warmup != null || !supportsField || gameColor.Active || gamePulse.Armed || secondPulse.Armed)
+                        probe = null;
+                    groupSlot.Offer(camera, renderParams.layer, view.Matrix, view.Eye,
+                        scanComposite, isolatedScanSide, drawOrder, field ? gameColor.Field.Family : -1,
+                        field ? gameColor.Field.Pattern : QuestFieldPattern.Off, painting,
+                        field && gameColor.Field.IsPassage ? gameColor.Field.Clock.z : -1f,
+                        weights, blendPose, activeGroups, localPulse, probe, warmup == null ? pieces : Fragments,
+                        warmup ?? flightProperties, warmup != null);
+                    return;
+                }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
@@ -1810,6 +1834,7 @@ namespace SplatXR
             }
             ForgetBlend();
             mixEnabled = false;
+            if (HasOrder && extra != 0) groupSlot?.Publish(mixedIds, false);
         }
 
         private int BindBlend(in QuestLodBlend.Packet weights)
@@ -1890,6 +1915,7 @@ namespace SplatXR
                 }
             }
             else ForgetBlend();
+            groupSlot?.Publish(order, transition == null && coarse == null && saved.Ids == null);
         }
 
         private void UploadOrder(int[] order, int count)
@@ -2006,6 +2032,7 @@ namespace SplatXR
         {
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
+            groupSlot?.Group.Dispose();
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
             paintLayer?.Dispose();

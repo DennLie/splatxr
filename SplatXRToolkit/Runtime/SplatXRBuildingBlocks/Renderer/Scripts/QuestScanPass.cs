@@ -96,7 +96,7 @@ namespace SplatXR
         }
 
         // Keep authored color operations on the original linear path.
-        private static bool Neutral(Material material) =>
+        internal static bool Neutral(Material material) =>
             material.GetColor(Tint) == Color.white && material.GetFloat(Brightness) == 1f &&
             material.GetFloat(Contrast) == 1f && material.GetFloat(Saturation) == 1f &&
             material.GetFloat(Temperature) == 0f && material.GetFloat(Cdl) <= .5f;
@@ -105,7 +105,7 @@ namespace SplatXR
             MaterialPropertyBlock properties, int instances, QuestScanProbe probe,
             int isolatedScanSide = 0, QuestFieldFragments pieces = null,
             MaterialPropertyBlock flight = null, bool warmup = false, QuestScanProjection projection = null,
-            GraphicsBuffer order = null, int fieldFamily = -1)
+            GraphicsBuffer order = null, int fieldFamily = -1, QuestScanGroup group = null)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -130,6 +130,7 @@ namespace SplatXR
                 shader.keywordSpace.FindKeyword(FocusKeyword).isValid &&
                 material.shader.keywordSpace.FindKeyword(FocusKeyword).isValid &&
                 SystemInfo.IsFormatSupported(GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormatUsage.Linear);
+            if (group != null && !isolated) return false;
             var layerDesc = desc;
             if (isolated)
             {
@@ -153,8 +154,14 @@ namespace SplatXR
             bool prepared = pieces != null && pieces.PrepareFlight(commands, flight);
             // Never route an idle request through the visible vertex fallback.
             if (warmup && !prepared) pieces = null;
-            bool projected = isolated && projection != null && projection.Record(commands, camera, desc,
-                material, properties, order, fieldFamily);
+            bool projected = isolated && projection != null && (group == null
+                ? projection.Record(commands, camera, desc, material, properties, order, fieldFamily)
+                : group.Record(commands, camera, desc, raster));
+            if (group != null && !projected)
+            {
+                commands.Clear();
+                return false;
+            }
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
@@ -187,10 +194,10 @@ namespace SplatXR
             PreparedFlight = prepared;
             PreparedProjection = projected;
             Warmup = hidden;
-            fallback = projected || hidden.SharedProjection ? (layer, mesh, material, properties, instances, isolatedScanSide,
+            fallback = group == null && (projected || hidden.SharedProjection) ? (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
             frame = Time.frameCount;
-            layerMask = 1 << layer;
+            layerMask = group?.LayerMask ?? (1 << layer);
             destination = camera.targetTexture;
             width = desc.width;
             height = desc.height;
@@ -202,7 +209,7 @@ namespace SplatXR
             // A command buffer outlives its submission. A camera may be
             // reused by another view between Update and the render callback.
             if (frame != Time.frameCount || !attached ||
-                (camera == attached && ((camera.cullingMask & layerMask) == 0 ||
+                (camera == attached && ((camera.cullingMask & layerMask) != layerMask ||
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();

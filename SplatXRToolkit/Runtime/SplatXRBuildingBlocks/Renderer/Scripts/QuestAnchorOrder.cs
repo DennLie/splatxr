@@ -28,6 +28,11 @@ namespace SplatXR
         private Matrix4x4 last;
         private bool hasOrder;
 
+        // Only between joining and rescheduling the matching sort.
+        internal QuestScanOrder.Result CaptureGroup(QuestScanOrder list, QuestScanOrder.Source target,
+            ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye) =>
+            list.CaptureScatter(target, gpuIds, ids, scratch.Keys, scratch.Buckets, version, matrix, eye);
+
         public int[] Order { get; }
         public int Count { get; private set; }
         public bool Reused { get; private set; }

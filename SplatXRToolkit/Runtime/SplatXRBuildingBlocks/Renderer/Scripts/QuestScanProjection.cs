@@ -20,6 +20,7 @@ namespace SplatXR
         private const GraphicsFormat EyeFormat = GraphicsFormat.R32G32B32A32_SFloat;
         private const string EyeShader = "Hidden/SplatXR/QuestScanEyes";
         private const string PairShader = "Hidden/SplatXR/QuestScanPrepared";
+        private static readonly int TargetId = Shader.PropertyToID("_SplatTargetStart");
         private static readonly int EyeId = Shader.PropertyToID("_SplatEyeColumns");
         private static readonly int EyeCountId = Shader.PropertyToID("_SplatProjectionEyes");
         private static readonly int BufferId = Shader.PropertyToID("_SplatProjected");
@@ -77,19 +78,8 @@ namespace SplatXR
                 !SystemInfo.IsFormatSupported(EyeFormat, GraphicsFormatUsage.Render) ||
                 !SystemInfo.IsFormatSupported(EyeFormat, GraphicsFormatUsage.Sample)) return null;
 
-            var families = QuestSplatField.Families;
-            int[] kernels = new int[1 + families.Length];
-            for (int i = 0; i < kernels.Length; ++i)
-            {
-                string group = i == 0 ? "Base" : families[i - 1];
-                string name = "SplatXRProjectV3" + group + (pages.Length == 1 ? "" : "Paged");
-                if (!projection.HasKernel(name)) return null;
-                int kernel = projection.FindKernel(name);
-                if (kernel < 0 || !projection.IsSupported(kernel)) return null;
-                projection.GetKernelThreadGroupSizes(kernel, out uint x, out uint y, out uint z);
-                if (x != Threads || y != 1 || z != 1) return null;
-                kernels[i] = kernel;
-            }
+            int[] kernels = FindKernels(projection, pages);
+            if (kernels == null) return null;
             var result = new QuestScanProjection(projection, kernels, pages, maxEntries);
             try
             {
@@ -146,21 +136,52 @@ namespace SplatXR
                 FixedDepth(camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right))
             : FixedDepth(camera.projectionMatrix);
 
+        private static int[] FindKernels(ComputeShader projection, GraphicsBuffer[] pages)
+        {
+            var families = QuestSplatField.Families;
+            int[] kernels = new int[1 + families.Length];
+            for (int i = 0; i < kernels.Length; ++i)
+            {
+                string group = i == 0 ? "Base" : families[i - 1];
+                string name = "SplatXRProjectV3" + group + (pages.Length == 1 ? "" : "Paged");
+                if (!projection.HasKernel(name)) return null;
+                int kernel = projection.FindKernel(name);
+                if (kernel < 0 || !projection.IsSupported(kernel)) return null;
+                projection.GetKernelThreadGroupSizes(kernel, out uint x, out uint y, out uint z);
+                if (x != Threads || y != 1 || z != 1) return null;
+                kernels[i] = kernel;
+            }
+            return kernels;
+        }
+
+        internal bool CanGroup(int entries) => Enabled && capacity >= entries && project && capture && Draw &&
+            buffer != null && buffer.IsValid() && project.HasKernel("SplatXRGroupLayoutV1");
+
+        internal int[] GroupKernels(GraphicsBuffer[] source)
+        {
+            if (source.Length == pages.Length) return kernels;
+            if (SystemInfo.maxComputeBufferInputsCompute < (source.Length == 1 ? 3 : 5)) return null;
+            return FindKernels(project, source);
+        }
+
+        internal bool UploadTargets(QuestScanGroup.Four[] rows, int count, int maxTotal)
+        {
+            int n = (count + 3) / 4;
+            if (count < 1 || count > maxTotal || rows.Length < n || buffer == null ||
+                !buffer.IsValid() || 4 * maxTotal + n > buffer.count) return false;
+            buffer.SetData(rows, 0, 4 * maxTotal, n);
+            return true;
+        }
+
         internal bool Record(CommandBuffer commands, Camera camera, RenderTextureDescriptor desc, Material material,
             MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily)
         {
-            if (!Enabled || !capture || !Draw || !project || buffer == null || !buffer.IsValid() ||
-                order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily >= kernels.Length - 1) return false;
-            int count = properties.GetInteger(OrderCountId);
-            if (count < 1 || count > capacity || count > order.count) return false;
-            int paintOffset = properties.GetInteger(QuestPaintLayer.OffsetId);
-            if (paintOffset != 0 && (!supportsPaint || paintOffset != count || count > order.count / 3)) return false;
-            bool stereo = camera.stereoEnabled;
-            if (!Compatible(camera)) return false;
-            for (int i = 0; i < pages.Length; ++i)
-                if (pages[i] == null || !pages[i].IsValid()) return false;
-            int kernel = kernels[fieldFamily + 1];
+            return Dispatch(commands, camera, material, properties, order, fieldFamily, pages, kernels, 0, desc);
+        }
 
+        internal void BeginEyes(CommandBuffer commands, Camera camera, RenderTextureDescriptor desc)
+        {
+            bool stereo = camera.stereoEnabled;
             // Capture the active matrices in the same camera command stream.
             // A thumbnail/test view writes slice zero of the same array layout.
             desc.width = 9;
@@ -174,6 +195,31 @@ namespace SplatXR
             commands.DrawProcedural(Matrix4x4.identity, capture, 0, MeshTopology.Triangles, 54, 1);
             commands.SetRenderTarget(new RenderTargetIdentifier(BuiltinRenderTextureType.CameraTarget, 0,
                 CubemapFace.Unknown, stereo ? RenderTargetIdentifier.AllDepthSlices : 0));
+        }
+
+        internal void EndEyes(CommandBuffer commands) => commands.ReleaseTemporaryRT(EyeId);
+
+        internal bool Dispatch(CommandBuffer commands, Camera camera, Material material,
+            MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily,
+            GraphicsBuffer[] pages, int[] kernels, int targetStart, RenderTextureDescriptor desc = default)
+        {
+            if (!Enabled || !capture || !Draw || !project || buffer == null || !buffer.IsValid() ||
+                order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily >= kernels.Length - 1) return false;
+            int count = properties.GetInteger(OrderCountId);
+            if (count < 1 || count > capacity || count > order.count) return false;
+            int paintOffset = properties.GetInteger(QuestPaintLayer.OffsetId);
+            if (paintOffset != 0 && (!supportsPaint || paintOffset != count || count > order.count / 3)) return false;
+            bool stereo = camera.stereoEnabled;
+            for (int i = 0; i < pages.Length; ++i)
+                if (pages[i] == null || !pages[i].IsValid()) return false;
+            int kernel = kernels[fieldFamily + 1];
+
+            if (targetStart != 0) commands.SetComputeIntParam(project, TargetId, targetStart);
+            else
+            {
+                if (!Compatible(camera)) return false;
+                BeginEyes(commands, camera, desc);
+            }
             commands.SetComputeTextureParam(project, kernel, EyeId, new RenderTargetIdentifier(EyeId));
             commands.SetComputeIntParam(project, EyeCountId, stereo ? 2 : 1);
             commands.SetComputeBufferParam(project, kernel, BufferId, buffer);
@@ -203,7 +249,8 @@ namespace SplatXR
                     commands.SetComputeVectorParam(project, id, properties.GetVector(id));
             }
             commands.DispatchCompute(project, kernel, 1 + (count - 1) / Threads, 1, 1);
-            commands.ReleaseTemporaryRT(EyeId);
+            if (targetStart != 0) commands.SetComputeIntParam(project, TargetId, 0);
+            else EndEyes(commands);
             return true;
         }
 

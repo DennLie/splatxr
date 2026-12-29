@@ -6,7 +6,8 @@ does not play audio or open an input device. Feed it the levels from an
 existing game or the [optional band meter](README.md). For independent
 motion, pigment, light and hand controls see [Mixing](Mixing.md).
 See [Scan transitions and shader warmup](Passages.md) for beat-driven
-scene changes and preparing a field during loading.
+scene changes and preparing a field during loading. See [Drawing a room
+and movable scans together](Grouping.md) for a shared stereo pass.
 
 ## One call per frame
 

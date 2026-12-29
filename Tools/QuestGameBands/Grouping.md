@@ -1,0 +1,72 @@
+# Drawing a room and movable scans together
+
+Use one `QuestSceneLibrary`, base renderer and transform for each scan.
+Bind them to one `QuestScanGroup` before the renderer updates. Its first
+member supplies the shared eye data, projection buffer, isolated scan
+and composite pass. Every member keeps its own selection, colour,
+LoD blend, field and object transform. Set local budgets before binding.
+
+For example, to move a 24,000-splat prop around a 200,000-entry room
+view, reserve 24,000 of the 200,000 entries for the prop. Start with the
+prop hidden. Load both archives and select packed splats, precise room
+sorting, trim edges and dense proxies. Use a linear built-in forward
+camera with MSAA disabled. Prepare shared projection on the room before
+the first draw.
+
+```csharp
+const int maxTotal = 400000, budget = 200000, propCount = 24000;
+int capacity = QuestScanGroup.RequiredEntries(maxTotal);
+bool ready = room.PrepareScanProjection(eyes, project, prepared, capacity);
+if (ready)
+{
+    room.UseScanProjection = true;
+    roomRenderer.questScanComposite = composite;
+    roomRenderer.questIsolatedScanSide = 592;
+    roomRenderer.questSplatBudget = budget - propCount;
+    propRenderer.questSplatBudget = propCount;
+    if (QuestScanGroup.TryCreate(room, maxTotal, out var group, prop))
+    {
+        group.Limit = budget;
+        activeGroup = group;
+        propMesh.enabled = true;
+    }
+    else roomRenderer.questSplatBudget = budget;
+}
+```
+
+The example assumes a new projection. If the room already has a
+projection prepared at the required capacity, reuse it. For additional
+props, pass their libraries in the same order on each bind. Subtract
+each reservation from the room. Keep the member instances enabled and
+retain the group for the duration of the shared view. Use a transform
+whose pivot is on the object's base for placement on a support plane.
+A scan group supplies drawing only. The host still owns interaction,
+colliders, tracking, anchors and placement constraints.
+
+## Visibility and cost
+
+* After all renderers have updated, inspect `QueuedInFrame(Time.frameCount)`,
+  `Count` and `Status`. A queued pass can still be rejected if the
+  camera changes before execution. Per-renderer counters remain local.
+* All sources supply their latest accepted lists. On first bind the
+  group may wait for a new selection. An active prop outside the view
+  can submit an empty list. A missing participant cannot substitute an
+  empty list. A partial composite would give the wrong depth order.
+* Decrease the local budgets first and wait for accepted counts before
+  reducing `Limit`. Over-capacity frames suppress the whole group. If
+  setup fails, disable the prop mesh, dispose the group and restore the
+  original room budget. Follow the same sequence before replacing an
+  archive or leaving grouped rendering.
+* A common 16-bit radial key orders splats across sources, then member
+  order and local traversal break ties. This is a shared stereo
+  approximation. The two eyes retain separate projected positions and
+  ellipses. Moving the head or a model can require a new order. At
+  400,000 entries, the GPU target map needs another 1,600,000 bytes
+  in the projection buffer. The extra CPU buffers and the prop's own
+  resident data also need space. Measure both CPU and GPU time.
+
+The first member alone can submit flying fragments. To use a combined
+motion and painting, prepare the local paint layer on each participating
+scan that needs it. Return to ordinary rendering for portals, directional
+colour, a sphere shadow, radial hit effects, temporary coverage and other
+incompatible settings. Release the group before a [passage](Passages.md).

@@ -1,0 +1,162 @@
+using System;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace SplatXR
+{
+    // Kept next to the submission path, separate from the public group API.
+    internal sealed partial class QuestSplatRenderer
+    {
+        private GroupSlot groupSlot;
+
+        internal GroupSlot CreateSlot(QuestScanProjection writer, int capacity, int slot)
+        {
+            if (groupSlot != null || !Ready || !Packed || !baseShader || !LodActive ||
+                !selection.CanBlend || !material || !quads) return null;
+            int[] kernels = writer.GroupKernels(pages);
+            return kernels == null ? null : new GroupSlot(this, kernels, capacity, slot);
+        }
+
+        internal sealed class GroupSlot
+        {
+            internal readonly int Index;
+            internal readonly QuestScanOrder.Source Source;
+            internal Vector3 Eye;
+            internal QuestScanGroup Group { get; private set; }
+            private readonly QuestSplatRenderer owner;
+            private readonly int[] kernels;
+            private QuestScanOrder.Result publication = QuestScanOrder.Result.Stale;
+            private QuestLodBlend.Packet weights;
+            private QuestLodBlend.Pose pose;
+            private int activeGroups, layer, side, family;
+            private bool warmup, pulse;
+            private QuestFieldPattern pattern, painting;
+            private float passage;
+            private Shader composite;
+            private GraphicsBuffer order;
+            private QuestFieldFragments pieces;
+            private MaterialPropertyBlock flight;
+            private QuestScanProbe probe;
+
+            internal GroupSlot(QuestSplatRenderer owner, int[] kernels, int capacity, int slot)
+            {
+                this.owner = owner;
+                this.kernels = kernels;
+                Index = slot;
+                int n = owner.selection.Originals;
+                Source = new QuestScanOrder.Source(owner.selection.Centers, n, Math.Min(n, capacity), true);
+            }
+
+            internal void Attach(QuestScanGroup group)
+            {
+                Group = group;
+                owner.groupSlot = this;
+                DetachPass();
+                owner.portalCommands?.Detach();
+                // Existing selector scratch may already be owned by a worker.
+                // Require a new accepted publication before the first group draw.
+                owner.hasView = false;
+            }
+
+            internal void Remove()
+            {
+                if (owner.groupSlot == this) owner.groupSlot = null;
+                Group = null;
+            }
+
+            internal void DetachPass() => owner.scanPass?.Detach();
+            internal bool Current => owner.groupSlot == this && publication == QuestScanOrder.Result.Ok &&
+                owner.HasOrder && owner.SubmittedCount == Source.Count &&
+                Source.Matches(owner.orderVersion, weights.Count == 0 ? default : weights);
+            internal QuestScanGroupStatus Failure => publication == QuestScanOrder.Result.Capacity
+                ? QuestScanGroupStatus.Capacity : publication == QuestScanOrder.Result.Stale
+                ? QuestScanGroupStatus.Waiting : QuestScanGroupStatus.InvalidOrder;
+
+            // Called on the main thread, after acceptance and before another
+            // job may mutate Order. Never read a worker's arrays from Offer.
+            internal void Publish(int[] ids, bool joined)
+            {
+                var list = Group.Order;
+                int count = owner.orderCount;
+                int version = owner.orderVersion;
+                var view = owner.publishedView;
+                var packet = owner.mixEnabled ? owner.blend.Weights(Time.frameCount) : default;
+                var local = count == 0 ? ReadOnlySpan<int>.Empty : ids.AsSpan(0, count);
+                publication = QuestScanOrder.Result.Stale;
+                if (joined && count > 0 && view.PreciseDistance && packet.Count == 0)
+                {
+                    if (view.Detail == null && ids == owner.selection.Order)
+                        publication = owner.selection.CaptureGroup(list, Source, local, version, view.Matrix, view.Eye);
+                    else if (view.Detail != null && ids == owner.detailOrder?.Order)
+                        publication = owner.detailOrder.CaptureGroup(list, Source, local, version, view.Matrix, view.Eye);
+                }
+                // Also covers a compacted end of a fade, a retained fallback,
+                // a coarse list or a transition sorted at the capture point.
+                if (publication != QuestScanOrder.Result.Ok)
+                    publication = list.Capture(Source, local, version, packet.Count == 0 ? default : packet);
+            }
+
+            internal void Offer(Camera view, int layer, Matrix4x4 matrix, Vector3 eye,
+                Shader composite, int side, GraphicsBuffer order, int family, QuestFieldPattern pattern,
+                QuestFieldPattern painting, float passage, QuestLodBlend.Packet weights,
+                QuestLodBlend.Pose pose, int groups, bool pulse, QuestScanProbe probe,
+                QuestFieldFragments pieces, MaterialPropertyBlock flight, bool warmup)
+            {
+                if (!QuestScanPass.Neutral(owner.material) ||
+                    (Index == 0 ? !composite || side <= 0 : pieces != null))
+                {
+                    Group.Reject(QuestScanGroupStatus.Unsupported);
+                    return;
+                }
+                this.layer = layer;
+                this.composite = composite;
+                this.side = side;
+                this.order = order;
+                this.family = family;
+                this.pattern = pattern;
+                this.painting = painting;
+                this.passage = passage;
+                this.weights = weights;
+                this.pose = pose;
+                this.pulse = pulse;
+                activeGroups = groups;
+                this.probe = probe;
+                this.pieces = pieces;
+                this.flight = flight;
+                this.warmup = warmup;
+                Group.Offer(this, view, layer, matrix, eye);
+            }
+
+            internal bool Queue(Camera camera, int count)
+            {
+                owner.scanPass ??= new QuestScanPass();
+                var display = Group.Display;
+                display.SetInteger(OrderCountId, count);
+                display.SetInteger(BatchSizeId, owner.batchSize);
+                return owner.scanPass.Queue(camera, composite, layer, owner.quads, owner.material, display,
+                    1 + (count - 1) / owner.batchSize, probe, side, pieces, flight, warmup,
+                    Group.Projection, group: Group);
+            }
+
+            internal bool Project(CommandBuffer commands, Camera view, Vector4 raster, int targetStart)
+            {
+                owner.properties.SetVector("_SplatScanRaster", raster);
+                return Group.Projection.Dispatch(commands, view, owner.material, owner.properties, order,
+                    family, owner.pages, kernels, targetStart);
+            }
+
+            internal void Commit()
+            {
+                if (Source.Count == 0) return;
+                if (owner.mixEnabled) owner.blend.Record(Time.frameCount, weights, pose);
+                owner.BlendingGroups = activeGroups;
+                owner.UsingLocalPulse = pulse;
+                owner.LastSubmission = new QuestSubmission(Time.frameCount, 1, Source.Count,
+                    owner.orderVersion, owner.AppliedSplatBudget, true, family >= 0,
+                    gameField: pattern, fragmentCount: warmup ? 0 : pieces?.Count ?? 0,
+                    preparedFlight: Index == 0 && owner.scanPass.PreparedFlight,
+                    preparedProjection: true, gamePainting: painting, passagePhase: passage);
+            }
+        }
+    }
+}

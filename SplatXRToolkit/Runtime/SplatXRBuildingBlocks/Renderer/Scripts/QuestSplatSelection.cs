@@ -50,6 +50,13 @@ namespace SplatXR
         private ushort[] keys;
         private readonly int[] buckets = new int[1 << 16];
         private readonly QuestLodPlanner planner;
+        internal Vector3[] Centers => centers;
+        internal int Originals => originalCount;
+        // Only between joining and rescheduling the matching sort.
+        internal QuestScanOrder.Result CaptureGroup(QuestScanOrder list, QuestScanOrder.Source target,
+            ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye) =>
+            list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
+
         public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
         internal void SavePulseHistory() => planner?.SavePulseHistory();

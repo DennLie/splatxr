@@ -30,13 +30,13 @@ namespace SplatXR.Tests
 
         private string FileName(string name) => Path.Combine(folder, name);
 
-        private string Raw(int n)
+        private string Raw(int n, float? firstX = null)
         {
             string path = FileName("input.splat");
             using var writer = new BinaryWriter(File.Create(path));
             for (int i = 0; i < n; ++i)
             {
-                writer.Write(1f + (n - 1 - i) % 97);
+                writer.Write(i == 0 && firstX.HasValue ? firstX.Value : 1f + (n - 1 - i) % 97);
                 writer.Write(2f);
                 writer.Write(3f);
                 writer.Write(1f);
@@ -476,8 +476,8 @@ namespace SplatXR.Tests
         public void CatalogRefusesIntactCompanionsFromAnotherScene(string ext)
         {
             CatalogFiles();
-            string other = Raw(2);
-            using (var file = File.OpenWrite(other)) file.Write(BitConverter.GetBytes(2.25f), 0, 4);
+            // Write the alternate scene in one pass. No second exclusive open on the fresh file.
+            string other = Raw(2, firstX: 2.25f);
             Export(other, "other.sxrq");
             File.Copy(FileName("gallery." + ext), FileName("other." + ext));
             var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();

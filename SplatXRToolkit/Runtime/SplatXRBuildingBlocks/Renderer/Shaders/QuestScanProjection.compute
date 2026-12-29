@@ -1,6 +1,7 @@
 // Optional isolated scan path. The probe and the final scan share an XR view.
 // Each kernel uses the same packed records, fade ranges and field functions
 // as its vertex fallback in SplatXRProjection.cginc.
+#pragma kernel SplatXRGroupLayoutV1
 #pragma kernel SplatXRProjectV3Base
 #pragma kernel SplatXRProjectV3Flow SPLATXR_FIELD_FLOW
 #pragma kernel SplatXRProjectV3Cells SPLATXR_FIELD_CELLS
@@ -63,6 +64,11 @@
 Texture2DArray<float4> _SplatEyeColumns;
 RWStructuredBuffer<uint4> _SplatProjected;
 uint _SplatProjectionEyes;
+uint _SplatTargetStart;
+
+// Capability marker for versioned readers. This is never dispatched.
+[numthreads(1, 1, 1)]
+void SplatXRGroupLayoutV1(uint3 thread : SV_DispatchThreadID) { }
 
 struct Footprint
 {
@@ -202,7 +208,15 @@ void SplatXRPaintV1CanvasPaged(uint3 thread : SV_DispatchThreadID) { WriteBrush(
 void ProjectScan(uint i)
 {
     if (i >= _SplatOrderCount) return;
-    uint row = i * 4u;
+    uint destination = i;
+    // The local order and paint planes remain untouched. Read only the
+    // immutable index tail, beyond every writable stereo record.
+    UNITY_BRANCH if (_SplatTargetStart != 0u)
+    {
+        uint word = _SplatTargetStart + i;
+        destination = _SplatProjected[word >> 2u][word & 3u];
+    }
+    uint row = destination * 4u;
     uint id = _SplatOrder[i];
     SplatData splat = loadSplat(id);
     uint opacityBits = splat.blueOpacityL.x >> 16u;
