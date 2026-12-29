@@ -28,6 +28,10 @@ namespace SplatXR
         private static readonly int Knobs = Shader.PropertyToID("_SxrWingKnobs");
         private static readonly int Raster = Shader.PropertyToID("_SxrWingRaster");
         private static readonly int Range = Shader.PropertyToID("_SxrWingRange");
+        private static readonly int Texel = Shader.PropertyToID("_SxrWingTexel");
+        internal const int EnvelopeSide = 88;
+        private const int EnvelopeCount = 6144;
+        internal enum CoverPass { Solid, Envelope, Translucent }
         private static readonly int Origin = Shader.PropertyToID("_SxrWingOrigin");
         private static readonly int Influence = Shader.PropertyToID("_SxrWingInfluence");
         private static readonly int Samples = Shader.PropertyToID("_SxrWingHistory");
@@ -46,7 +50,15 @@ namespace SplatXR
         private readonly int count;
         private GraphicsBuffer anchors, blocks;
         private bool failed;
-        private bool supportsLinear;
+        private bool supportsLinear, supportsEnvelope;
+        /// <summary>
+        /// Let real foreground samples partially obscure room sparks and silk.
+        /// Single subjects, folded cells and older shaders retain their depth test.
+        /// </summary>
+        public bool SoftOcclusion { get; set; } = true;
+        internal bool WantsSoftOcclusion =>
+            SoftOcclusion && supportsEnvelope && pivot.w < 0f && layer > 0 && Prepared;
+
         /// <summary>Use camera-resolution attachments with a separate depth target.</summary>
         public bool FullResolution { get; set; }
         internal bool WantsFullResolution => supportsLinear && FullResolution;
@@ -81,7 +93,7 @@ namespace SplatXR
         internal static QuestWingLayer Create(Shader shader, QuestBrushSet data, GraphicsBuffer source,
             bool solo, Vector3 center, float span)
         {
-            if (!shader || shader.name != Name || !shader.isSupported || shader.passCount != 2 ||
+            if (!shader || shader.name != Name || !shader.isSupported || (shader.passCount != 2 && shader.passCount != 4) ||
                 data == null || source == null || !source.IsValid() || source.count != data.Count ||
                 !float.IsFinite(center.sqrMagnitude) || !float.IsFinite(span * span) || span < .0001f)
                 return null;
@@ -116,6 +128,9 @@ namespace SplatXR
                 }
                 instance.supportsLinear = instance.materials[0].GetTag(
                     "SplatXRWingTarget", false) == "PrivateD16Linear";
+                instance.supportsEnvelope = shader.passCount == 4 &&
+                    instance.materials[0].FindPass("SxrWingEnvelope") == 2 &&
+                    instance.materials[0].FindPass("SxrWingTranslucent") == 3;
                 success = true;
                 return instance;
             }
@@ -224,10 +239,12 @@ namespace SplatXR
             Mathf.LinearToGammaSpace(color.z), 0);
 
         internal int Record(CommandBuffer commands, Mesh quads, Material material,
-            MaterialPropertyBlock scan, Vector4 raster, in QuestSplatField field)
+            MaterialPropertyBlock scan, Vector4 raster, in QuestSplatField field,
+            CoverPass pass = CoverPass.Solid)
         {
             int n = VisibleLimit;
-            if (n <= 0 || layer != Program(field.Pattern) || field.QuietRadius < 2f ||
+            if (n <= 0 || (pass != CoverPass.Solid && !WantsSoftOcclusion) ||
+                layer != Program(field.Pattern) || field.QuietRadius < 2f ||
                 !anchors.IsValid() || (layer == 0 && !blocks.IsValid())) return 0;
             var draw = materials[layer];
             if (!draw || !draw.shader || !draw.shader.isSupported || !shapes[layer]) return 0;
@@ -254,11 +271,17 @@ namespace SplatXR
                 block.SetVectorArray(Samples, history.Signals);
                 block.SetVectorArray(Phases, history.Ticks);
                 block.SetVectorArray(Nodes, nodes);
-                // Only real scan samples write the isolated depth attachment.
-                int cover = Math.Min(16384, count);
-                block.SetVector(Range, new Vector4(count, cover, batch, 0));
-                block.SetBuffer(Points, anchors);
-                commands.DrawMeshInstancedProcedural(quads, 0, draw, 0, 1 + (cover - 1) / batch, block);
+                if (pass != CoverPass.Translucent)
+                {
+                    bool envelope = pass == CoverPass.Envelope;
+                    int cover = Math.Min(envelope ? EnvelopeCount : 16384, count);
+                    block.SetVector(Range, new Vector4(count, cover, batch, 0));
+                    block.SetBuffer(Points, anchors);
+                    commands.DrawMeshInstancedProcedural(quads, 0, draw, envelope ? 2 : 0,
+                        1 + (cover - 1) / batch, block);
+                    if (envelope) return n;
+                }
+                else block.SetFloat(Texel, 1f / EnvelopeSide);
                 int capacity = layer == 0 ? CellCount : count;
                 colors[0] = Encoded(field.Cool);
                 colors[1] = Encoded(field.Mid);
@@ -266,7 +289,8 @@ namespace SplatXR
                 block.SetVectorArray(Tints, colors);
                 block.SetVector(Range, new Vector4(capacity, n, Batch, field.CustomPalette ? 1f : 0f));
                 block.SetBuffer(Points, layer == 0 ? blocks : anchors);
-                commands.DrawMeshInstancedProcedural(shapes[layer], 0, draw, 1, 1 + (n - 1) / Batch, block);
+                commands.DrawMeshInstancedProcedural(shapes[layer], 0, draw,
+                    pass == CoverPass.Translucent ? 3 : 1, 1 + (n - 1) / Batch, block);
                 return n;
             }
             catch (Exception e) when (Recoverable(e))

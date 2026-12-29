@@ -156,12 +156,21 @@ SxrWingOutput SxrWingCoverVertex(SxrWingInput v)
     SxrWingAnchor a = _SxrWingAnchors[i];
     if ((a.words.x >> 24u) < 36u || a.pointSize.w <= 0.) return o;
     SxrWingBase b = SxrWingAttach(a.pointSize.xyz, 2.7 * a.pointSize.w);
+    #if defined(SXR_WING_ENVELOPE)
+    // The log depth is interpolated as a constant over each quad. An R8 max
+    // blend selects the nearest support and is invariant to the draw order.
+    float4 c = SxrWingPosition(a.pointSize.xyz + b.offset);
+    if (c.w <= .06 || c.w > 500.) return o;
+    float r = min(c.w * .115, a.pointSize.w * abs(_SxrWingKnobs.x) * _SplatFieldEye.w * 7.5);
+    o.color.xy = float2(.75 - .08 * log2(c.w), (a.words.x >> 24u) * (1. / 255.));
+    #else
     // Offset away from the head on the view ray. A conservative depth shell
     // hides distant pieces without cutting holes into their own attachment.
     float3 p = a.pointSize.xyz + b.offset;
     float4 c = SxrWingPosition(p + (b.ray + b.offset) * .035);
     if (c.w <= .06 || c.w > 500.) return o;
     float r = min(c.w * .028, a.pointSize.w * abs(_SxrWingKnobs.x) * _SplatFieldEye.w * 1.55);
+    #endif
     c.xy += v.vertex.xy * r * float2(UNITY_MATRIX_P._m00, UNITY_MATRIX_P._m11);
     o.vertex = SxrWingFocus(c);
     o.coord.xy = v.vertex.xy;
@@ -170,8 +179,15 @@ SxrWingOutput SxrWingCoverVertex(SxrWingInput v)
 
 float4 SxrWingCoverFragment(SxrWingOutput i) : SV_Target
 {
+    #if defined(SXR_WING_ENVELOPE)
+    float r = dot(i.coord.xy, i.coord.xy);
+    float extent = .76 + .24 * i.color.y;
+    float layer = i.color.x - (.32 * (1. - i.color.y) + .28 * r) * .08;
+    return float4(saturate(layer) * smoothstep(0., .28 * extent, extent - r), 0., 0., 1.);
+    #else
     clip(1. - dot(i.coord.xy, i.coord.xy));
     return 0.;
+    #endif
 }
 #else
 
@@ -193,6 +209,16 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     uint slot;
     uint i = SxrWingIndex(v, slot);
     UNITY_BRANCH if (i >= (uint)_SxrWingRange.x) return o;
+#if defined(SXR_WING_FIRE)
+    bool roomShow = _SplatWingRoot.w < 0. && _SxrWingKnobs.w <= .5;
+    UNITY_BRANCH if (roomShow)
+    {
+        uint count = min(320u, ((uint)_SxrWingRange.y + 15u) >> 4u);
+        uint group = slot >> 3u;
+        if (group >= count) return o;
+        i = min((uint)_SxrWingRange.x - 1u, (uint)((group + .5) * _SxrWingRange.x / float(count)));
+    }
+#endif
     SxrWingAnchor a = _SxrWingAnchors[i];
     float3 p = a.pointSize.xyz;
     o.linearTarget = SxrWingDirect() ? 1. : 0.;
@@ -222,6 +248,93 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     float edge = v.vertex.x;
     float4 rgb = SxrWingBytes(a.words.x);
     float3 seed = SxrWingBytes(a.words.w).xyz;
+#if defined(SXR_WING_FIRE)
+    UNITY_BRANCH if (roomShow)
+    {
+        float lane;
+        float4 seat = WingNode(p, lane);
+        int arm = (int)(slot & 7u);
+        float clockNow = beat, gain0 = b.gain, spare = b.room, sign0 = edge;
+        float4 audio = music;
+        float3 fibre = SxrWingBytes(a.words.z).xyz * 2. - 1.;
+        float3 originate = b.offset;
+        // Neighbouring anchors feed a moving front. Their sparks leave in
+        // succession and ride a shared gust, then turn over under gravity.
+        float3 patch0 = (p - seat.xyz) / max(.001, seat.w);
+        float shellDistance = length(patch0);
+        float zone = 1. - smoothstep(.96, 2.22, shellDistance);
+        float detail0 = smoothstep(1536., 6400., _SxrWingRange.y);
+        float rank0 = float(arm);
+        float slip = frac((rank0 + 1.31) * (.3678 * rank0 + seed.y + .137));
+        float fleck = frac((rank0 + .27) * (.8707 * rank0 + seed.z + .267));
+        float body = arm == 0 ? 1. : (arm == 4 ? .46 + .21 * detail0 : .044 * fleck);
+        if (arm == 1) body += .41 * detail0;
+        float wave0 = dot(patch0, float3(.061, .041, -.029)) + .055 * shellDistance;
+        float lag = wave0 + .076 * seed.x + .101 * slip + (arm >= 4 ? .144 : 0.);
+        float t = frac(.25 * clockNow - lane * .158 - lag);
+        float age = t / (.694 + .046 * fleck + .05 * seed.y);
+        float awake = smoothstep(.005, .165, age) * (1. - smoothstep(.62, 1., age));
+        float drive = gain0 * silkDrive(audio);
+        float pulse = zone * awake * drive;
+        if (pulse < .018) return o;
+
+        float3 front0 = -silkUnit(p);
+        float3 up0 = float3(0., 1., 0.);
+        float3 east = cross(front0, up0);
+        east = dot(east, east) < .001 ? float3(1., 0., 0.) : silkUnit(east);
+        float launch = clockNow - 4. * (t + lag);
+        float gust = .7853981634 * launch + .76 * lane + .27 * seed.y;
+        float wind = .19 + .92 * sin(gust);
+        float roll = .41 * wind + .06 * fibre.x;
+        float curl = .78 * seed.x + .53 * lane + gust + .79 * slip;
+        float length0 = .006 + (.199 + .162 * detail0) * body + .011 * seed.z;
+        float head = age * (.89 + .12 * seed.x + .065 * body);
+        float u = head - f * min(.90 * head, length0);
+        float turn = 10.6 + 1.15 * seed.z + .73 * fleck;
+        float phase = turn * u + curl;
+        float2 wheel = float2(cos(phase), sin(phase));
+        float3 radial = east * wheel.x + (up0 * .94 + front0 * .51) * wheel.y;
+        float3 orbital = (up0 * .94 + front0 * .51) * wheel.x - east * wheel.y;
+        float lift = .62 + .22 * seed.z + .07 * body - .11 * slip;
+        float drift0 = 1.14 * wind + .27 * (fleck - .5) + .14 * fibre.x;
+        float3 initial = up0 * (4.12 * lift) + east * drift0 + front0 * (.27 + .23 * seed.z);
+        float3 gravity = up0 * (-4.46 * lift - .52) + east * roll;
+        float3 gather = (seat.xyz - p) / unit;
+        gather -= front0 * dot(gather, front0);
+        gather *= min(.60, .75 * rsqrt(dot(gather, gather) + 1.e-5));
+        float3 spin0 = radial * (.255 + .074 * fleck) + front0 * (.53 + .11 * seed.y) + gather;
+        float arch = 4. * u * (1. - u);
+        float3 delta = u * (initial + u * gravity) + arch * spin0;
+        float3 tangent0 = initial + 2. * u * gravity + (4. - 8. * u) * spin0
+            + arch * turn * (.255 + .074 * fleck) * orbital;
+        float3 flank = cross(tangent0, front0);
+        flank *= rsqrt(dot(flank, flank) + .22);
+        // The rapidly changing band envelope controls radiance. Keep the time of
+        // flight independent from it so a snare cannot teleport a falling ember.
+        float travel0 = .54 * gain0 + .42 * drive;
+        float3 shift0 = originate + delta * (unit * travel0);
+        float3 centre = p + shift0 * min(1., spare * rsqrt(dot(shift0, shift0) + 1.e-10));
+        float fall = smoothstep(.51, .95, age);
+        float tip = 1. - smoothstep(.0, .35, f);
+        float flare = 1. - smoothstep(.08, 1., f);
+        float mote = 1. - smoothstep(.08, .36, body);
+        float bulb = 4. * f * (1. - f);
+        float width0 = (.024 + .003 * fleck + .005 * body) * lerp(.18 + .63 * flare + .19 * tip, .21 + .79 * bulb, mote);
+        width0 *= (.27 + .73 * smoothstep(.02, .41, pulse)) * (1. - .29 * fall);
+        float3 vertex0 = centre + flank * (sign0 * width0 * unit);
+        float heat = .36 + .25 * seed.y + .12 * fleck + .22 * tip - .46 * f - .31 * fall + .255 * mote;
+        float3 coal = lerp(float3(.65,.012,.17), float3(1.,.209,.018), smoothstep(.19,.53,heat));
+        coal = lerp(coal, float3(1.,.87,.32), smoothstep(.58,.93,heat));
+        coal = SxrWingTint(coal, silkSat(heat));
+        float3 tone = lerp(rgb.rgb, coal, (.67 + .33 * smoothstep(.005,.15,age)) * (1. - fall));
+        float plume = 1.02 + (.17 * flare + .12 * tip) * (1. - fall);
+        float density0 = (pulse - .018) * (.8 + .2 * rgb.a) * (.11 + 1.63 * flare + .47 * tip + .81 * bulb * mote);
+        o.color = float4(tone * plume, density0 * _SxrWingKnobs.z);
+        o.vertex = SxrWingFocus(SxrWingPosition(vertex0));
+        o.coord = float3(edge, f, 1.);
+        return o;
+    }
+#endif
     float3 correct = b.offset - WingRootOffset(SXR_WING_ID, p, b.room, b.gain);
     float opacity, shine;
 #if defined(SXR_WING_SILK)
@@ -239,6 +352,12 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     o.view = b.ray + (pt - p);
     o.extra = float3(seed.x + seed.y + seed.z, tint, shine);
     o.coord = float3(edge, f, 0.);
+    if (_SplatWingRoot.w < 0.)
+    {
+        o.coord.y = .071 + .929 * f;
+        o.color.rgb = lerp(o.color.rgb, rgb.rgb, .41);
+        o.color.a *= .64;
+    }
 #else
     float lane;
     float4 seat = WingNode(p, lane);
@@ -289,6 +408,12 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     float crossing = 4. * hinge * (1. - hinge);
     float alpha = gain * (.19 + .81 * lift) * smoothstep(.007, .31, hinge) *
         (.13 + .32 * ridge + .77 * crossing);
+    if(_SplatWingRoot.w < 0.){
+        // Favour supported patches of the ridge over sparse isolated flecks.
+        float support=smoothstep(.535,.72,pigment.w);
+        alpha=gain*.34*smoothstep(.54,.84,hinge)*support;
+        alpha*=smoothstep(.82,1.35,b.room*abs(_SxrWingKnobs.x)*_SplatFieldEye.w);
+    }
     if (alpha < .005) return o;
     int face = (int)v.vertex.y;
     int c = (int)v.vertex.x;
@@ -299,10 +424,13 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     float3 axis = face < 2 ? float3(0,0,s) : (face < 4 ? float3(s,0,0) : float3(0,s,0));
     float2 rotation = spin * gain;
     float3 normal = silkHinge(axis, rotation);
+    if(_SplatWingRoot.w < 0.)normal=silkPlate(p,normal);
     float3 view = -silkUnit(b.ray + b.offset);
     if (dot(normal, view) <= 0.) return o;
     float3 ratio = float3(.98,.89,.34 + .43 * pigment.w);
+    if(_SplatWingRoot.w < 0.)ratio=float3(.81,1.70,.086);
     float3 cell = silkHinge(corner * ratio, rotation) * h * (.40 + .085 * hinge) * smoothstep(0.,.32,alpha);
+    if(_SplatWingRoot.w < 0.)cell=silkPlate(p,cell);
     o.vertex = SxrWingFocus(SxrWingPosition(p + b.offset + cell));
     o.coord = corner;
     float3 light = normalize(float3(-.43,.78,-.46));
@@ -313,6 +441,7 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     float3 core = lerp(float3(.029,.16,.29), float3(.078,.78,.70), ridge);
     float3 brass = lerp(float3(.48,.131,.035), float3(1.,.654,.16), ridge);
     float copper = smoothstep(.20,.78,.17 + .69*hinge + .19*sin(4.*q.x-3.*q.y+beat*.78539816)-.35);
+    if(_SplatWingRoot.w < 0.)copper=.14+.74*ridge;
     float3 alloy = SxrWingTint(lerp(core, brass, copper), ridge);
     pigment.rgb = SxrWingTint(pigment.rgb, tone);
     float3 toneFace = face < 2 ? pigment.rgb * .97 + alloy * .17 :
@@ -321,6 +450,11 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
         .24 * rim * rim * alloy;
     o.color = float4(value, alpha * (.54 + .43 * pigment.w) * _SxrWingKnobs.z);
     o.extra = alloy * (.22 + .48 * ridge) + .12 + specular * .32;
+    if(_SplatWingRoot.w < 0.){
+        float3 crest=SxrWingTint(lerp(float3(.19,1.,.9),float3(1.,.73,.19),ridge),ridge);
+        o.color.rgb=lerp(pigment.rgb,crest,.31+.29*diffuse);
+        o.extra=.18*o.color.rgb;
+    }
 #endif
     return o;
 }
@@ -384,9 +518,46 @@ float4 SxrWingToLinear(float4 layer)
     return float4(decoded * layer.a, layer.a);
 }
 
+#if defined(SXR_WING_SOFT)
+// A private, single-sample, linear R8 for each eye. Clamp the taps even
+// when a reused temporary target still has its original wrap mode.
+#if defined(UNITY_STEREO_INSTANCING_ENABLED) || defined(UNITY_STEREO_MULTIVIEW_ENABLED)
+Texture2DArray<float4> _SxrWingEnvelope;
+#else
+Texture2D<float4> _SxrWingEnvelope;
+#endif
+SamplerState sampler_SxrWingEnvelope;
+float _SxrWingTexel;
+
+float SxrWingThrough(float2 uv, float limit)
+{
+    uv = clamp(uv, .5 * _SxrWingTexel, 1. - .5 * _SxrWingTexel);
+    #if defined(UNITY_STEREO_INSTANCING_ENABLED) || defined(UNITY_STEREO_MULTIVIEW_ENABLED)
+    float front = _SxrWingEnvelope.SampleLevel(sampler_SxrWingEnvelope, float3(uv, unity_StereoEyeIndex), 0).r;
+    #else
+    float front = _SxrWingEnvelope.SampleLevel(sampler_SxrWingEnvelope, uv, 0).r;
+    #endif
+    return smoothstep(-.012, .012, limit - front);
+}
+
+float SxrWingVisibility(float4 pixel)
+{
+    float2 uv = pixel.xy / _SxrWingRaster.zw;
+    float2 d = float2(.78, .78) * _SxrWingTexel;
+    float limit = .754 + .08 * log2(max(pixel.w, 1.e-6));
+    return .2 * (SxrWingThrough(uv, limit) + SxrWingThrough(uv + d, limit) +
+        SxrWingThrough(uv - d, limit) + SxrWingThrough(uv + float2(d.x, -d.y), limit) +
+        SxrWingThrough(uv + float2(-d.x, d.y), limit));
+}
+#endif
+
 float4 SxrWingFragment(SxrWingOutput i) : SV_Target
 {
     float4 display = SxrWingDisplay(i);
+    #if defined(SXR_WING_SOFT)
+    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+    display *= SxrWingVisibility(i.vertex);
+    #endif
     if (i.linearTarget < .5) return display;
     return SxrWingToLinear(display);
 }

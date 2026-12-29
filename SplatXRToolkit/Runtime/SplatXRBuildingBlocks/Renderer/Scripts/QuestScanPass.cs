@@ -36,6 +36,12 @@ namespace SplatXR
         internal bool PreparedFlight { get; private set; }
         internal bool PreparedProjection { get; private set; }
         private static readonly int WingDepthId = Shader.PropertyToID("_SxrWingOwnDepth");
+        private static readonly int EnvelopeId = Shader.PropertyToID("_SxrWingEnvelope");
+        internal static bool SupportsEnvelope =>
+            SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Render) &&
+            SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Blend) &&
+            SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Sample) &&
+            SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Linear);
         private int wingCount;
         internal int SubmittedWingCount => frame == Time.frameCount && attached ? wingCount : 0;
         private int brushCount;
@@ -145,8 +151,11 @@ namespace SplatXR
             // route for old materials and callers that did not opt in.
             bool directWings = ready && wings.WantsFullResolution;
             bool surface = ready && !directWings;
+            bool soft = ready && wings.WantsSoftOcclusion && SupportsEnvelope;
+            bool privateDepth = directWings && !soft;
+            bool layerDepth = surface && !soft;
             var layerDesc = desc;
-            if (surface) layerDesc.depthStencilFormat = GraphicsFormat.D16_UNorm;
+            if (layerDepth) layerDesc.depthStencilFormat = GraphicsFormat.D16_UNorm;
             if (isolated)
             {
                 // Only an explicitly isolated scan can forgo camera depth.
@@ -177,10 +186,29 @@ namespace SplatXR
                 commands.Clear();
                 return false;
             }
+            // Project the same bounded anchors in the coordinate system of
+            // the eventual surface. Neither the camera depth nor the RGB scan
+            // is used as scratch space. XR keeps a separate slice per eye.
+            var wingRaster = directWings
+                ? new Vector4(desc.width, desc.height, desc.width, desc.height) : raster;
+            var wingPass = soft ? QuestWingLayer.CoverPass.Translucent : QuestWingLayer.CoverPass.Solid;
+            if (soft)
+            {
+                var envelope = desc;
+                envelope.width = envelope.height = QuestWingLayer.EnvelopeSide;
+                envelope.graphicsFormat = GraphicsFormat.R8_UNorm;
+                commands.GetTemporaryRT(EnvelopeId, envelope, FilterMode.Bilinear);
+                var mask = new RenderTargetIdentifier(EnvelopeId, 0, CubemapFace.Unknown, slice);
+                commands.SetRenderTarget(mask);
+                commands.ClearRenderTarget(false, true, Color.clear);
+                if (wings.Record(commands, mesh, material, properties, wingRaster, brushField,
+                    QuestWingLayer.CoverPass.Envelope) == 0)
+                    surface = directWings = false;
+            }
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
-            commands.ClearRenderTarget(surface, true, Color.clear);
+            commands.ClearRenderTarget(layerDepth, true, Color.clear);
             properties.SetFloat(EncodedId, 1f);
             try
             {
@@ -190,8 +218,9 @@ namespace SplatXR
             finally { properties.SetFloat(EncodedId, 0f); }
             int marks = isolated && group == null && brush != null
                 ? brush.Record(commands, camera, mesh, material, properties, raster, brushField) : 0;
-            int shapes = surface ? wings.Record(commands, mesh, material, properties, raster, brushField) : 0;
-            if (directWings)
+            int shapes = surface ? wings.Record(commands, mesh, material, properties,
+                wingRaster, brushField, wingPass) : 0;
+            if (privateDepth)
             {
                 // desc already matches the full XR array or mono target, 1x MSAA.
                 // Do not use the downsampled layerDesc or the camera depth.
@@ -209,14 +238,13 @@ namespace SplatXR
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
             if (directWings)
+                shapes = wings.Record(commands, mesh, material, properties, wingRaster, brushField, wingPass);
+            if (privateDepth)
             {
-                // The scan was composited once. Its real anchor discs now
-                // write depth only, the surfaces blend only covered samples.
-                var fullRaster = new Vector4(desc.width, desc.height, desc.width, desc.height);
-                shapes = wings.Record(commands, mesh, material, properties, fullRaster, brushField);
                 commands.SetRenderTarget(target);
                 commands.ReleaseTemporaryRT(WingDepthId);
             }
+            if (soft) commands.ReleaseTemporaryRT(EnvelopeId);
             // A late camera target change must discard both draws.
             pieces?.Queue(commands, flight, prepared);
             var hidden = probe?.Record(commands, camera, layerDesc, LayerId, scan, target, mesh,

@@ -5654,19 +5654,30 @@ namespace SplatXR.Tests
             // and an entirely disarmed renderer are different states.
             var hit = new Vector3(0, -.2f, 2);
             renderer.QuestPulse = QuestLocalPulse.Twist(hit, .5f, 0);
+            // A valid reserve can serve the first armed frame while the exact
+            // live sort is still pending. Start measuring once it is published.
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var pending = typeof(QuestSplatRenderer).GetField("pending", flags);
+            var reserve = typeof(QuestSplatRenderer).GetField("reserve", flags);
             yield return WaitFor(() => !library.UsingPreparedDetailView && renderer.QuestPulseReady &&
-                                       !library.UsingTemporaryCoverage && gpu.ProxyCount == 1);
-            yield return null;
+                                       !library.UsingTemporaryCoverage && gpu.ProxyCount == 1 &&
+                                       pending.GetValue(gpu) == null && reserve.GetValue(gpu) == null);
             int order = gpu.LastSubmission.Order;
             foreach (float strength in new[] { 1f, 0f, -.7f, 0f, 1f })
             {
                 renderer.QuestPulse = QuestLocalPulse.Twist(hit, .5f, strength);
-                yield return null;
-                yield return null;
-                Assert.IsTrue(renderer.QuestPulseReady);
-                Assert.IsFalse(library.UsingPreparedDetailView);
-                Assert.AreEqual(1, gpu.ProxyCount);
-                Assert.AreEqual(order, gpu.LastSubmission.Order);
+                for (int frame = 0; frame < 2; ++frame)
+                {
+                    yield return null;
+                    Assert.IsTrue(renderer.QuestPulseReady);
+                    Assert.IsFalse(library.UsingPreparedDetailView);
+                    Assert.IsFalse(library.UsingTemporaryCoverage);
+                    Assert.AreEqual(1, gpu.ProxyCount);
+                    Assert.AreEqual(order, gpu.LastSubmission.Order);
+                    Assert.IsNull(pending.GetValue(gpu), "Strength scheduled a new selection");
+                    Assert.IsNull(reserve.GetValue(gpu), "Strength scheduled a new reserve");
+                }
             }
             renderer.QuestPulse = default;
             yield return WaitFor(() => library.UsingPreparedDetailView);

@@ -9,7 +9,7 @@ namespace SplatXR.Tests
 {
     public sealed class QuestWingLayerTests
     {
-        private static QuestBrushSet Sample(float distance)
+        private static QuestBrushSet Sample(float distance, bool foreground = false)
         {
             var rows = new QuestBrushAnchor[120];
             var bits = MemoryMarshal.Cast<QuestBrushAnchor, int>(rows);
@@ -18,10 +18,15 @@ namespace SplatXR.Tests
                 int group = i / 4;
                 float x = ((group % 6) - 2.5f) * .2f + .035f + ((i % 2) - .5f) * .008f;
                 float y = ((group / 6) - 1.5f) * .2f + .035f + ((i % 4) / 2 - .5f) * .008f;
+                // The normal fixture is a single plane. A few foreground
+                // samples in the quiet zone distinguish partial coverage from
+                // a binary depth test without emitting a second moving wave.
+                bool near = foreground && i % 4 == 0;
+                if (near) { x *= .31f; y *= .31f; }
                 bits[i * 8] = System.BitConverter.SingleToInt32Bits(x);
                 bits[i * 8 + 1] = System.BitConverter.SingleToInt32Bits(y);
-                bits[i * 8 + 2] = System.BitConverter.SingleToInt32Bits(distance + .03f);
-                bits[i * 8 + 3] = System.BitConverter.SingleToInt32Bits(.025f);
+                bits[i * 8 + 2] = System.BitConverter.SingleToInt32Bits(near ? 1.18f : distance + .03f);
+                bits[i * 8 + 3] = System.BitConverter.SingleToInt32Bits(near ? .006f : .025f);
                 bits[i * 8 + 4] = unchecked((int)0xfa2e3af5);
                 bits[i * 8 + 5] = 0x00483abd;
                 bits[i * 8 + 6] = 0x7f7f7fff;
@@ -110,7 +115,15 @@ namespace SplatXR.Tests
         public IEnumerator FullResolutionPreservesTheCylinderAndCameraContract() =>
             CaptureWings(true);
 
-        private static IEnumerator CaptureWings(bool fullResolution)
+        [UnityTest]
+        public IEnumerator MovingRoomUsesSoftOcclusionInTheScanLayer() =>
+            CaptureWings(false, true);
+
+        [UnityTest]
+        public IEnumerator MovingRoomUsesSoftOcclusionAfterFocusResolve() =>
+            CaptureWings(true, true);
+
+        private static IEnumerator CaptureWings(bool fullResolution, bool room = false)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
                 QualitySettings.activeColorSpace != ColorSpace.Linear ||
@@ -170,20 +183,22 @@ namespace SplatXR.Tests
                 Assert.IsTrue(gpu.Prepare(default, new[] { center, center + .2f * Vector3.right,
                         center + .2f * Vector3.up }, new[] { Vector3.right, Vector3.up, Vector3.forward },
                     new[] { .75f, .8f, .65f }, new[] { a, a, a }, new[] { b, b, b }, 0));
-                var data = Sample(distance);
+                if (room) Assert.IsTrue(QuestScanPass.SupportsEnvelope, "R8 rendering, blending and sampling");
+                var data = Sample(distance, room);
                 Assert.IsTrue(gpu.PrepareBrushLayer(shader, data, true));
                 var layer = gpu.BrushLayer;
                 var tool = Shader.Find("Hidden/SplatXR/QuestScanWings");
                 Assert.IsNotNull(tool);
                 Assert.IsFalse(layer.PrepareWings(shader, true, center, 1.3f));
                 Assert.IsFalse(layer.PrepareWings(tool, false, center, float.NaN));
-                Assert.IsTrue(layer.PrepareWings(tool, true, center, 1.3f));
+                Assert.IsTrue(layer.PrepareWings(tool, !room, center, 1.3f));
                 Assert.IsFalse(layer.PrepareWings(tool, true, center, 1.3f));
                 var wing = layer.Wings;
                 Assert.IsFalse(wing.FullResolution);
                 wing.FullResolution = fullResolution;
                 Assert.AreEqual(fullResolution, wing.WantsFullResolution);
-                Assert.AreEqual(30, wing.CellCount);
+                if (!room) Assert.AreEqual(30, wing.CellCount);
+                Assert.IsTrue(wing.SoftOcclusion);
                 for (int i = 0; i < 100; ++i)
                 {
                     Submit(default);
@@ -195,7 +210,7 @@ namespace SplatXR.Tests
                 var project = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
                 Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"), project,
                     Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 3));
-                foreach (int id in new[] { 7, 22, 121 })
+                foreach (int id in room ? new[] { 22, 121 } : new[] { 7, 22, 121 })
                 {
                     wing.Enabled = true;
                     wing.Reset();
@@ -210,7 +225,7 @@ namespace SplatXR.Tests
                     Submit(quiet);
                     Assert.Zero(Differences(still, Capture()), "Quiet " + id);
                     wing.Reset();
-                    int maximum = 0, tint = 0, placed = 0;
+                    int maximum = 0, tint = 0, placed = 0, mask = 0;
                     for (int step = 0; step < 13; ++step)
                     {
                         yield return null;
@@ -240,6 +255,19 @@ namespace SplatXR.Tests
                         Assert.Zero(gpu.SubmittedBrushCount);
                         Assert.AreEqual(gpu.Projection.Enabled, gpu.LastSubmission.PreparedProjection);
                         maximum = Mathf.Max(maximum, Differences(baseImage, decorated));
+                        Assert.AreEqual(room, wing.WantsSoftOcclusion, "Active scene cover " + id);
+                        if (room)
+                        {
+                            // Switch both ways on this frame. A stale sampler or a retained
+                            // depth attachment would make the restored result differ.
+                            wing.SoftOcclusion = false;
+                            Submit(field);
+                            Assert.IsFalse(wing.WantsSoftOcclusion);
+                            mask = Mathf.Max(mask, Differences(decorated, Capture()));
+                            wing.SoftOcclusion = true;
+                            Submit(field);
+                            Assert.Zero(Differences(decorated, Capture()), "Restore " + id);
+                        }
                         if (step % 4 == 2)
                         {
                             Submit(field.WithPalette(Vector3.up, Vector3.up));
@@ -252,6 +280,7 @@ namespace SplatXR.Tests
                         }
                     }
                     Assert.Greater(maximum, 32, "Visible " + id);
+                    if (room) Assert.Greater(mask, 2, "Mask affected output " + id + " of " + maximum);
                     Assert.Greater(tint, 16, "Palette " + id);
                     if (QuestFieldFragments.Supports((QuestFieldPattern)id))
                         Assert.Greater(placed, 1, "Placement " + id);
@@ -267,7 +296,8 @@ namespace SplatXR.Tests
                 }
                 wing.Enabled = true;
                 Submit(Motion(7, 6.2));
-                Assert.AreEqual(30, gpu.SubmittedWingCount);
+                Assert.AreEqual(room ? wing.CellCount : 30, gpu.SubmittedWingCount);
+                Assert.IsFalse(wing.WantsSoftOcclusion, "Folding cells use the solid cover");
                 var lens = camera.projectionMatrix;
                 lens.m20 = .01f;
                 camera.projectionMatrix = lens;

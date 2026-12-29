@@ -2,7 +2,10 @@
 
 The optional surface layer uses the same [SXRB anchors](BrushMarks.md)
 as the brush renderer. The field moves the scan itself. Three programs
-also draw geometry sampled from that scan.
+also draw geometry sampled from that scan. In rooms, neighbouring samples
+coordinate their motion. Cells unfold in pairs, sparks travel in staggered
+waves and fans carry a travelling crest along the surface. Isolated objects
+retain their own choreography.
 
 | Pattern | Shape | Initial limit |
 | --- | --- | ---: |
@@ -60,9 +63,9 @@ the music loop to avoid allocation and shader setup during playback.
   emitter directs a subset of launches toward the chosen start point.
 * Use `field.WithSurfaceOpacity(0.35f)` to draw fainter patches for one
   sample. The renderer multiplies the value by `Wings.Opacity` and the
-  material transparency. Zero skips the surface and its private depth
-  attachment. The scan keeps moving. [Game mixes](Mixing.md) can retain
-  three levels independently.
+  material transparency. Zero skips the surface and its
+  occlusion pass. The scan keeps moving. [Game mixes](Mixing.md) can retain three levels
+  independently.
 * The wing layer starts enabled. Brush visibility is independent. Use
   `Wings.Reset()` after explicit seeks and track changes. The history
   samples the previous 375 ms. Reset it on a hard mute and omit that
@@ -76,17 +79,24 @@ the music loop to avoid allocation and shader setup during playback.
 * The extra draw needs the isolated single-scan path, a compatible forward
   camera and a renderable D16 depth buffer. With an active surface field
   and no compatible depth target the new base motion can still run alone.
-  The cover pass estimates occlusion from a subset of scan samples.
+  Both occlusion modes estimate depth from a subset of scan samples.
   Thin edges can show gaps. Attachments have no separate colliders,
   selection targets or shadow casters. Groups can use the surface field
   on a scan but omit attachments and legacy pieces for these three modes.
+* `Wings.SoftOcclusion` defaults to true. For room sparks and fans, up to
+  6,144 surface samples build an 88 by 88 R8 depth estimate per eye.
+  Five filtered lookups soften occlusion around silhouettes. This can
+  attenuate a visible spark or leave a trace beyond an object edge.
+  Set the flag to false to compare against hard D16 occlusion. Cells,
+  isolated objects, older materials and devices without the required R8
+  rendering, blending and filtering support use the D16 path.
 * `Wings.FullResolution` defaults to false. For wide translucent fans, set
   it to true to project their triangles directly in the final eye raster.
   This avoids interpolating a straight edge across the nonlinear focus
-  transition. It uses a private, full-sized D16 depth target for this draw
-  and linear-light blending on the camera colour target. The original
-  camera depth buffer is left intact. Compare the extra depth coverage and
-  GPU cost before enabling it for a scene. Older surface shaders without
+  transition. The final draw blends in linear light on the camera colour
+  target. Hard occlusion uses a private full-sized D16 target. Soft
+  occlusion keeps the small R8 estimate. Neither path writes to camera
+  depth. Compare coverage and GPU cost at each focus level. Shaders without
   the matching target tag retain the isolated path.
 * Read `library.SubmittedWingCount` and `library.SubmittedBrushCount` in
   the camera callback. Both counts precede GPU visibility tests. Compare

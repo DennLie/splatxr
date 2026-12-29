@@ -42,32 +42,66 @@ float3 silkVector(float3 q){
     return silkUnit(d);
 }
 void silkFold(float3 q,float4 a,float beat,out float3 local,out float3 target,out float2 spin,out float hinge,out float pose){
-    // A diagonal break travels over columns. Lift and a second counter-rotation
-    // are shared by all points in a column. The scan forms the visible faces.
-    const float cells=13.;
-    float3 k=floor(q*cells);
-    float3 c=(k+.5)/cells;
-    local=q-c;
-    float row=floor(.55*k.x+.38*k.z);
-    float rail=floor(.72*k.y+.3*k.z);
-    float t=frac(.125*beat-.014*row+.010*rail+.025*cos(.31*rail+.27*row));
-    float stage=silkEase((t-.038)/.225)-silkEase((t-.50)/.46);
-    float turn=silkEase((t-.09)/.30)-silkEase((t-.47)/.41);
-    float side=(2.*frac(.5*row))<.5?-1.:1.;
-    float flare=sin(3.14159265*stage);
-    float ridge=.5+.5*cos(.83*row-.5*rail+.78539816*beat);
-    float chord=stage*(.40+.60*ridge);
-    float3 n=silkUnit(float3(.57*sin(.63*row+.4*rail),.96,-.55-.35*cos(.6*rail)));
-    float strength=.67+.19*a.x+.14*a.y;
-    target=c+n*((.21*chord+.12*flare)*strength);
-    target.x+=side*(.051*turn+.032*flare);
-    target.z-=.095*turn*ridge+.044*flare;
-    target.xy=silkTurn(target.xy,.28*turn*sin(.255*rail+.155*row));
-    spin=float2(side*(1.46*turn+.25*flare),.58*stage*sin(.63*row+.1*rail));
-    hinge=stage;
-    pose=silkSat(.72*flare+.42*chord+.14*ridge*turn);
+    if(_SplatWingRoot.w < 0.){
+        // Two linked leaves share one rounded spine in registered scan space.
+        float spoke=q.x+.13*q.y+.21*q.z;
+        float throat=sqrt(spoke*spoke+.21);
+        float side=spoke/throat;
+        float run=.24*throat-.161*q.y+.056*q.z;
+        float w=2.*frac(.25*beat-run+.18)-1.;
+        float t=abs(w);
+        float r=min(t,1.-t);
+        float bevel=max(0.,1.-8.*r);
+        float fold=(t<.5?1.:-1.)*(1.-2.*r-.125*bevel*bevel);
+        float tilt=sign(w)*(1.-bevel);
+        // The return stroke passes under the ridge instead of stopping flat.
+        float roll=4.*w*(1.-t);
+        float drive=.92+.05*a.x+.03*a.y;
+        float3 lift=float3(.28*side,.462,-.175)*fold;
+        float3 returnArc=float3(-.17,.085*side,.205*side)*roll;
+        local=float3(0.,0.,0.);
+        target=q+(lift+returnArc)*drive;
+        spin=float2(-.21*tilt-.135*fold,.39*side*tilt)*drive;
+        hinge=abs(fold);
+        pose=.5+.56*fold;
+    }else{
+        // A diagonal break travels over columns. Lift and a second counter-rotation
+        // are shared by all points in a column. The scan forms the visible faces.
+        const float cells=13.;
+        float3 k=floor(q*cells);
+        float3 c=(k+.5)/cells;
+        local=q-c;
+        float row=floor(.55*k.x+.38*k.z);
+        float rail=floor(.72*k.y+.3*k.z);
+        float t=frac(.125*beat-.014*row+.010*rail+.025*cos(.31*rail+.27*row));
+        float stage=silkEase((t-.038)/.225)-silkEase((t-.50)/.46);
+        float turn=silkEase((t-.09)/.30)-silkEase((t-.47)/.41);
+        float side=(2.*frac(.5*row))<.5?-1.:1.;
+        float flare=sin(3.14159265*stage);
+        float ridge=.5+.5*cos(.83*row-.5*rail+.78539816*beat);
+        float chord=stage*(.40+.60*ridge);
+        float3 n=silkUnit(float3(.57*sin(.63*row+.4*rail),.96,-.55-.35*cos(.6*rail)));
+        float strength=.67+.19*a.x+.14*a.y;
+        target=c+n*((.21*chord+.12*flare)*strength);
+        target.x+=side*(.051*turn+.032*flare);
+        target.z-=.095*turn*ridge+.044*flare;
+        target.xy=silkTurn(target.xy,.28*turn*sin(.255*rail+.155*row));
+        spin=float2(side*(1.46*turn+.25*flare),.58*stage*sin(.63*row+.1*rail));
+        hinge=stage;
+        pose=silkSat(.72*flare+.42*chord+.14*ridge*turn);
+    }
 }
 float3 silkHinge(float3 v,float2 spin){v.yz=silkTurn(v.yz,spin.x);v.xy=silkTurn(v.xy,spin.y);return v;}
+float3 silkPlate(float3 p,float3 v){
+    float3 n=dot(p,p)>1.e-8?silkUnit(p):float3(0.,0.,1.);
+    float3 q=(p-_SplatWingRoot.xyz)/silkSpan(p);
+    float spoke=q.x+.13*q.y+.21*q.z;
+    float side=spoke*rsqrt(spoke*spoke+.21);
+    float3 axis=float3(.24*side,.0312*side-.161,.0504*side+.056);
+    float3 y=cross(n,axis);
+    y=silkUnit(dot(y,y)>.0001?y:cross(n,float3(0.,1.,0.)));
+    return cross(y,n)*v.x+y*v.y+n*v.z;
+}
 float3 silkBend(int id,float3 q,float4 a,float beat,out float4 detail){
     float3 d=0.0;
     if(id==121){
@@ -88,8 +122,15 @@ float3 silkBend(int id,float3 q,float4 a,float beat,out float4 detail){
     }else if(id==7){
         float3 local,target;float2 spin;float hinge,edge;
         silkFold(q,a,beat,local,target,spin,hinge,edge);
-        d=target+silkHinge(local,spin)*(1.-.26*hinge)-q;
-        detail=float4(.24*hinge,.17+.69*hinge,.17+.72*edge,hinge);
+        if(_SplatWingRoot.w < 0.){
+            float flare=.16*smoothstep(.32,.83,hinge)+.41*smoothstep(.61,.838,hinge);
+            flare+=.43*smoothstep(.835,.874,hinge);
+            detail=float4(0.,edge,flare,hinge);
+            d=target-q;
+        }else{
+            d=target+silkHinge(local,spin)*(1.-.26*hinge)-q;
+            detail=float4(.24*hinge,.17+.69*hinge,.17+.72*edge,hinge);
+        }
     }else{
         float t=silkBurn(q,beat);
         float arm=silkEase(t/.213)*(1.-silkEase((t-.21)/.094));
@@ -108,7 +149,17 @@ float3 silkBend(int id,float3 q,float4 a,float beat,out float4 detail){
     }
     return d;
 }
-float silkDrive(float4 a){return smoothstep(.004,.20,silkHeat(a))*(.60+.40*silkHeat(a));}
+float silkDrive(float4 a){
+    float drive=smoothstep(.004,.20,silkHeat(a))*(.60+.40*silkHeat(a));
+#if defined(SPLATXR_FIELD_CELLS) || (defined(SXR_WING_DRAW) && !defined(SXR_WING_FIRE) && !defined(SXR_WING_SILK))
+    if(_SplatWingRoot.w<0.){
+        // Sustained colour opens the leaves. An onset alone gives a small nudge.
+        float sustain=dot(a,float4(.265,.67,.81,.033));
+        drive=smoothstep(.004,.247,sustain)*(.78+.22*sqrt(silkHeat(a)));
+    }
+#endif
+    return drive;
+}
 float3 silkOffset(int id,float3 p,float4 a,float beat,float mag,float room,out float4 mat){
     float unit=silkSpan(p);
     float3 q=(p-_SplatWingRoot.xyz)/unit;
@@ -129,6 +180,15 @@ float3 silkPigment(int id, float3 base, float4 mat, float strength){
     }else{
         float3 ink=lerp(float3(.045,.15,.29),float3(.55,.28,.136),mat.y);
         c=base*(.44+.48*hot)+ink*(.18+1.1*l)*hot;
+        if(id==7 && _SplatWingRoot.w < 0.){
+            // Heat lives on the two physical creases. The open faces retain scan colour.
+            float ridge=smoothstep(.28,.72,mat.y);
+            float3 rim=lerp(float3(.12,.07,1.),float3(1.,.012,.195),ridge);
+            float3 core=lerp(float3(.08,.95,1.),float3(1.,.54,.065),ridge);
+            float3 arc=lerp(rim,core,smoothstep(.31,.77,hot));
+            arc+=float3(.56,.48,.31)*smoothstep(.82,.99,hot);
+            c=base*(1.-.64*hot)+arc*(hot*(.80+.20*l));
+        }
     }
     return lerp(base,clamp(c,0.,1.),silkSat(strength));
 }
