@@ -246,6 +246,29 @@ namespace SplatXR
             return true;
         }
 
+        /// <summary>
+        /// Submit one complete mix, replacing previous bands, tint, field, wave
+        /// and hand overrides. Two radial hits share the displacement limit.
+        /// A twist is rejected without replacing the current frame.
+        /// </summary>
+        public bool SetMixFrame(in QuestMixFrame frame, QuestLocalPulse first = default,
+            QuestLocalPulse second = default)
+        {
+            if (!AcceptInput() || !QuestLocalPulse.MixPair(ref first, ref second, frame.HandGain))
+                return false;
+            envelope = default;
+            field = frame.Field;
+            light = frame.Wave;
+            if (!field.Active && (light.Active || first.Armed))
+                field = QuestSplatField.Guard(frame.Quiet);
+            fieldFrame = lightFrame = pulseFrame = Time.frameCount;
+            hasPulseFrame = true;
+            firstHit = first;
+            secondHit = second;
+            BindToPose();
+            return true;
+        }
+
         private bool AcceptInput()
         {
             if (!isActiveAndEnabled || !scan || paused) return false;

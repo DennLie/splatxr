@@ -7,6 +7,7 @@ Shader "SplatXR/SplatShader"
     {
 
         _ScaleFactor ("Scale Factor", Float) = 1.0
+        [HideInInspector] _SplatPaintOffset ("Shared paint order", Integer) = 0
         [HideInInspector] _SplatProxyFade0 ("LoD transition 0", Vector) = (0,0,0,0)
         [HideInInspector] _SplatProxyFade1 ("LoD transition 1", Vector) = (0,0,0,0)
         [HideInInspector] _SplatProxyFade2 ("LoD transition 2", Vector) = (0,0,0,0)

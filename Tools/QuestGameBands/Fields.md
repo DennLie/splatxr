@@ -3,7 +3,8 @@
 A field moves splats or paints their surfaces in three dimensions. Programs
 use one song clock and one set of band values for both eyes. The component
 does not play audio or open an input device. Feed it the levels from an
-existing game or the [optional band meter](README.md).
+existing game or the [optional band meter](README.md). For independent
+motion, pigment, light and hand controls see [Mixing](Mixing.md).
 
 ## One call per frame
 
@@ -32,7 +33,7 @@ The sample protects a two-metre horizontal radius around the current
 viewer, even while walking or turning away. `WithQuietZone(metres)` uses
 world up, so the floor directly beneath the player stays still even in
 a rotated scan. It also checks the footprint of each resting Gaussian
-and the full swept segment of each flying piece. Inside this zone the
+and the full swept segment of each flying piece. Inside this zone
 only a small, slow color wash may vary with time. The next 1.35 metres
 ease into the full motion. The separate influence sphere still sets
 the outer limit. This control acts on the packed music field and its

@@ -110,6 +110,15 @@ namespace SplatXR
         internal int? OriginalCount => sourceIds?.Length;
 
         /// <summary>
+        /// Enable a secondary painting on a moving scan, using QuestScanProjection.compute.
+        /// Prepare once after loading. The scene owns 12 bytes per selected entry,
+        /// including LoD fades. Oversized orders keep motion without the secondary
+        /// painting. A single paint style needs no preparation. See GamePainting.
+        /// </summary>
+        public bool PreparePaintLayer(ComputeShader shader, int maxEntries) =>
+            !IsLoading && Current != null && Current.PreparePaintLayer(shader, maxEntries);
+
+        /// <summary>
         /// Opt into shared projection for this loaded scene's isolated, focused scan.
         /// Call once after sceneChanged with QuestScanEyes, QuestScanProjection and
         /// QuestScanPrepared. Allocates 64 bytes per entry. Allow room for LoD fades.

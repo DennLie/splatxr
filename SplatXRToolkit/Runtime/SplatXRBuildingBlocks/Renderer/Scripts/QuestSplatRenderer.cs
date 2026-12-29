@@ -53,6 +53,8 @@ namespace SplatXR
         public readonly bool GameWave;
         /// <summary>The room field bound for this submission, or Off on a fallback path.</summary>
         public readonly QuestFieldPattern GameField;
+        /// <summary>The actual painting, including a standalone style. Off if no paint was drawn.</summary>
+        public readonly QuestFieldPattern GamePainting;
         /// <summary>Separate fragment mesh pieces submitted per pass, before culling and flight envelopes.</summary>
         public readonly int FragmentCount;
         /// <summary>A shared GPU calculation for the flying pieces was queued before the scan.</summary>
@@ -70,7 +72,8 @@ namespace SplatXR
         internal QuestSubmission(int frame, int passes, int splats, int order, int budget, bool scanPass,
             bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
             bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0,
-            bool preparedFlight = false, bool preparedProjection = false)
+            bool preparedFlight = false, bool preparedProjection = false,
+            QuestFieldPattern gamePainting = QuestFieldPattern.Off)
         {
             Frame = frame;
             Passes = passes;
@@ -81,6 +84,7 @@ namespace SplatXR
             GameColor = gameColor;
             GameWave = gameWave;
             GameField = gameField;
+            GamePainting = QuestSplatField.IsPainting(gameField) ? gameField : gamePainting;
             FragmentCount = fragmentCount;
             PreparedProjection = scanPass && preparedProjection;
             PreparedFlight = preparedFlight && scanPass && fragmentCount > 0;
@@ -275,6 +279,16 @@ namespace SplatXR
         }
         internal string DirectionalColorWarning => harmonicBuffer?.Warning;
         private QuestScanPass scanPass;
+        private QuestPaintLayer paintLayer;
+        private bool supportsPaint;
+
+        internal bool PreparePaintLayer(ComputeShader shader, int maxEntries)
+        {
+            if (!Ready || !Packed || paintLayer != null) return false;
+            paintLayer = QuestPaintLayer.Create(shader, pages, maxEntries);
+            return paintLayer != null;
+        }
+
         internal QuestScanProjection Projection { get; private set; }
 
         internal bool PrepareScanProjection(Shader eyes, ComputeShader project, Shader display, int maxEntries)
@@ -356,6 +370,7 @@ namespace SplatXR
             if (supportsField)
                 foreach (string key in FieldKeywords)
                     supportsField &= shader.keywordSpace.FindKeyword(key).isValid;
+            supportsPaint = supportsField && material.HasProperty(QuestPaintLayer.OffsetId);
             supportsHitColor = baseShader && shader && material.HasProperty(HitTintId) && material.HasProperty(SecondTintId);
             detailEffect = detailViews != null && !baseShader && SupportsShader(shader) ? shader : null;
         }
@@ -1556,6 +1571,14 @@ namespace SplatXR
                 bool field = Packed && supportsField && gameColor.Field.Active && !(twist && deform) && !camera.orthographic &&
                     gameColor.Field.TryFrameEyes(view.Matrix, view.Eye, publishedView.Matrix, publishedView.Eye,
                         materialScale, out fieldEye, out shift);
+                if (!field && gameColor.Field.QuietRadius > 0f)
+                {
+                    // Without a trustworthy eye transform no local hit, light or
+                    // grade may bypass an explicitly requested safety cylinder.
+                    deform = localPulse = dual = submittedTwist = false;
+                    submittedSphere = submittedSecond = default;
+                    gameColor = default;
+                }
                 if (field)
                 {
                     BindField(gameColor.Field, fieldEye, shift, materialScale, deform, dual, view);
@@ -1564,6 +1587,21 @@ namespace SplatXR
                     float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
                         Mathf.Max(model.GetColumn(1).sqrMagnitude, model.GetColumn(2).sqrMagnitude)));
                     drawPadding += .9f * stretch / fieldEye.w;
+                }
+                GraphicsBuffer drawOrder = orders[front];
+                var painting = QuestFieldPattern.Off;
+                if (supportsPaint || paintLayer != null)
+                {
+                    GraphicsBuffer painted = field && supportsPaint && gameColor.Field.Painting != QuestFieldPattern.Off
+                        ? paintLayer?.Prepare(gameColor.Field, properties, materialScale, drawOrder) : null;
+                    if (painted != null)
+                    {
+                        painting = gameColor.Field.Painting;
+                        drawOrder = painted;
+                    }
+                    // Restore the ordinary buffer even if the order has not changed.
+                    properties.SetInteger(QuestPaintLayer.OffsetId, painted != null ? orderCount : 0);
+                    if (paintLayer != null) properties.SetBuffer(OrderId, drawOrder);
                 }
                 // Color alone must use the original projection arithmetic. Even
                 // a zero-strength displacement can change edge coverage by a bit.
@@ -1656,7 +1694,7 @@ namespace SplatXR
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                         AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave,
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0,
-                        scanPass && this.scanPass.PreparedFlight, scanPass && this.scanPass.PreparedProjection);
+                        scanPass && this.scanPass.PreparedFlight, scanPass && this.scanPass.PreparedProjection, painting);
                 }
                 // Consume on the next submission, even if a live field or a fallback
                 // path supersedes the request. Never change the scan's own uniforms.
@@ -1674,7 +1712,7 @@ namespace SplatXR
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
                         instances, isolatedScanSide, warmup == null ? pieces : Fragments,
                         warmup ?? flightProperties, warmup != null,
-                        projection, orders[front], field ? gameColor.Field.Family : -1))
+                        projection, drawOrder, field ? gameColor.Field.Family : -1))
                     {
                         Record(1, true);
                         return;
@@ -1942,6 +1980,7 @@ namespace SplatXR
             // without blocking the main thread or writing to a replacement renderer.
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
+            paintLayer?.Dispose();
             Projection?.Dispose();
             Projection = null;
             portalCommands?.Dispose();

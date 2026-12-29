@@ -598,9 +598,7 @@ v2f vert (appdata v)
     float3 localCenter = centerPos * _ScaleFactor;
     float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
     SplatField field = EvaluateField(localCenter, FieldExtent(L, _ScaleFactor));
-#if defined(SPLATXR_PAINT_ACTIVE)
-    float4 pigment = ApplyPaint(localCenter, color, field.quiet, field.clearance, L);
-#endif
+    float4 pigment = ResolvePaint(orderIndex, localCenter, color, field, L);
     // Both eyes and all vertices share the same two optional hit slots.
     // Avoid radial influence, shape and tint math when only the field is bound.
     float3 radial = 0, radialB = 0;
@@ -938,7 +936,7 @@ v2f vert (appdata v)
         o.colorOpacity.a *= fade;
     }
 #endif
-    #if defined(SPLATXR_PAINT_ACTIVE)
+    #if defined(SPLATXR_FIELD_ACTIVE)
     color = lerp(color, pigment.rgb, pigment.a);
     #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);

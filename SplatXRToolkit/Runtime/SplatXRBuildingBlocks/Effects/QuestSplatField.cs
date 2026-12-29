@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace SplatXR
 {
-    /// <summary>Stable program IDs. Off has exactly the same behavior as an unbound field.</summary>
+    /// <summary>Stable program IDs. Off requests no motion or paint program.</summary>
     public enum QuestFieldPattern
     {
         Off = 0,
@@ -91,7 +91,52 @@ namespace SplatXR
         public QuestFieldPattern Pattern { get; }
         /// <summary>Some prepared pieces will launch at the field origin.</summary>
         public bool HasEmitter { get; }
-        public bool Active => Pattern != QuestFieldPattern.Off;
+        /// <summary>A second pigment layer, requested only for a motion program.</summary>
+        public QuestFieldPattern Painting { get; }
+        public bool Active => Pattern != QuestFieldPattern.Off || QuietRadius > 0;
+        internal readonly Vector4 PaintSignal;
+        internal readonly float PaintAmount;
+
+        // A light or a pair of hand hits still needs the safety cylinder on
+        // a silent frame. A zero clock gain skips the motion program.
+        internal static QuestSplatField Guard(float metres) =>
+            metres >= 0f && metres <= 10f ? new QuestSplatField(metres) : default;
+
+        private QuestSplatField(float quiet)
+        {
+            this = default;
+            QuietRadius = quiet;
+            Origin = new Vector4(0, 0, 0, 1);
+        }
+
+        /// <summary>
+        /// Add a painting to a motion program without changing its spatial
+        /// mask or song time. The selected style has independent band levels
+        /// and strength. Off, zero or invalid paint input removes that layer.
+        /// PreparePaintLayer must succeed on this scene before the two can mix.
+        /// </summary>
+        public QuestSplatField WithPainting(QuestFieldPattern painting, Vector3 bands, float onset,
+            float amount = 1f)
+        {
+            if (Pattern == QuestFieldPattern.Off || IsPainting(Pattern)) return this;
+            bool apply = IsPainting(painting) && float.IsFinite(bands.sqrMagnitude) &&
+                float.IsFinite(onset) && float.IsFinite(amount) && amount > 0f;
+            Vector4 signal = apply ? new Vector4(Mathf.Clamp01(bands.x), Mathf.Clamp01(bands.y),
+                Mathf.Clamp01(bands.z), Mathf.Clamp01(onset)) : default;
+            return new QuestSplatField(this, apply ? painting : QuestFieldPattern.Off,
+                signal, apply ? Mathf.Min(amount, 1f) : 0f);
+        }
+
+        private QuestSplatField(in QuestSplatField source, QuestFieldPattern painting, Vector4 signal,
+            float amount)
+        {
+            this = source;
+            Painting = painting;
+            PaintSignal = signal;
+            PaintAmount = amount;
+        }
+
+        internal Vector4 PaintClock => new Vector4(Clock.x, Slot(Painting), PaintAmount, Clock.w);
         /// <summary>Horizontal radius, in world metres, around the current viewer.</summary>
         public float QuietRadius { get; }
 
@@ -122,7 +167,8 @@ namespace SplatXR
 
         // Keep the existing six-program layout for all legacy families and
         // use ten slots for the studio, canvas and eight later families.
-        internal int Family => (int)Pattern <= 60 ? ((int)Pattern - 1) / 6 : 10 + ((int)Pattern - 61) / 10;
+        internal int Family => Pattern == QuestFieldPattern.Off ? 0 :
+            (int)Pattern <= 60 ? ((int)Pattern - 1) / 6 : 10 + ((int)Pattern - 61) / 10;
         private static int Slot(QuestFieldPattern pattern) =>
             (int)pattern <= 60 ? ((int)pattern - 1) % 6 : ((int)pattern - 61) % 10;
 
@@ -159,6 +205,9 @@ namespace SplatXR
         private QuestSplatField(QuestFieldPattern pattern, Vector3 origin, double beats,
             Vector4 input, float amount, float size, float radius)
         {
+            Painting = QuestFieldPattern.Off;
+            PaintSignal = default;
+            PaintAmount = 0f;
             Pattern = pattern;
             HasEmitter = false;
             QuietRadius = 0f;
@@ -202,6 +251,9 @@ namespace SplatXR
         private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm,
             bool emitter, Vector4 influence, float quiet = -1f)
         {
+            Painting = source.Painting;
+            PaintSignal = source.PaintSignal;
+            PaintAmount = source.PaintAmount;
             Pattern = source.Pattern;
             QuietRadius = quiet < 0f ? source.QuietRadius : quiet;
             HasEmitter = emitter;

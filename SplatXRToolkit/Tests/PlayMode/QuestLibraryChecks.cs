@@ -2399,6 +2399,200 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator MixedHandsAndLightCannotBypassAnUnavailableSafetyField()
+        {
+            library.initialFile = red;
+            var response = scene.AddComponent<SplatAudioResponse>();
+            response.motion = 0f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var preset = QuestEffectMix.Create();
+            preset.Lighting = QuestMixLight.Shell;
+            Assert.IsTrue(preset.TrySample(Vector3.forward, 2, Vector3.one, 1, out var mix));
+            var hit = new QuestLocalPulse(Vector3.forward * 2f, .17f, .3f, Vector3.one, 1f);
+            Assert.IsTrue(response.SetMixFrame(mix, hit, hit));
+            Assert.IsTrue(response.CurrentPulse.Armed && response.CurrentSecondPulse.Armed);
+            var color = renderer.QuestColor;
+            Assert.AreEqual(2f, color.Field.QuietRadius);
+            Assert.AreEqual(QuestFieldPattern.Off, color.Field.Pattern);
+            Assert.IsTrue(color.Wave.Active && color.Field.Active);
+            camera.orthographic = true;
+            camera.orthographicSize = 1;
+            var gpu = library.Current;
+            renderer.DrawQuest(gpu, camera, material, null, null);
+            var draw = gpu.LastSubmission;
+            Assert.AreEqual(Time.frameCount, draw.Frame);
+            Assert.IsFalse(draw.GameWave || draw.GameColor);
+            Assert.AreEqual(0, draw.GameMotionGain);
+            Assert.AreEqual(0, draw.GameMotionGain2);
+            yield return null;
+            response.BindToPose();
+            Assert.IsFalse(renderer.QuestColor.Active || response.CurrentPulse.Armed || response.CurrentSecondPulse.Armed);
+        }
+
+        [Test]
+        public void MixedWriterUsesThePublishedOrderAndRejectsOversize()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No compute backend for mixed paint.");
+            var compute = LoadProjectionShader();
+            var origin = new Vector3(.5f, .2f, 4f);
+            var field = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, origin, 3.25, Vector3.one, .8f)
+                .WithPainting(QuestFieldPattern.Oil, Vector3.one, 1f)
+                .WithInfluence(origin, .5f).WithQuietZone();
+            var properties = new MaterialPropertyBlock();
+            properties.SetVector("_SplatFieldOrigin", field.Origin);
+            properties.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+            properties.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 2));
+            properties.SetInteger("_SplatOrderCount", 3);
+            properties.SetInteger("_SplatPageSize", 1);
+            var records = new QuestPackedSplatData[3];
+            for (int i = 0; i < records.Length; ++i)
+            {
+                records[i] = new QuestPackedSplatData(new QuestSplatData(
+                    new Vector4(origin.x + i, origin.y, origin.z, .8f),
+                    new Vector3(.13f, .84f, .39f), new Vector3(.001f, 0, 0), new Vector3(.002f, 0, .003f)));
+            }
+            var keys = new[] { 2, 0, 1 };
+            using var order = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, 4);
+            order.SetData(keys);
+            uint[] previous = null;
+            foreach (int pageCount in new[] { 1, 3 })
+            {
+                var pages = new GraphicsBuffer[pageCount];
+                try
+                {
+                    for (int i = 0; i < pageCount; ++i)
+                    {
+                        pages[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                            3 / pageCount, QuestPackedSplatData.Stride);
+                        pages[i].SetData(records, i, 0, 3 / pageCount);
+                    }
+                    using var small = QuestPaintLayer.Create(compute, pages, 2);
+                    Assert.IsNotNull(small);
+                    Assert.IsNull(small.Prepare(field, properties, 1f, order));
+                    using var writer = QuestPaintLayer.Create(compute, pages, 3);
+                    Assert.IsNotNull(writer);
+                    var output = writer.Prepare(field, properties, 1f, order);
+                    Assert.IsNotNull(output);
+                    var words = new uint[9];
+                    output.GetData(words);
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        Assert.AreEqual(keys[i], words[i]);
+                        Assert.AreEqual(i == 1 ? 255 : 0, words[i + 3] >> 24);
+                        if (i != 1) Assert.AreEqual(0, words[i + 6] >> 16);
+                    }
+                    if (previous != null) CollectionAssert.AreEqual(previous, words);
+                    previous = words;
+                    var canvas = field.WithPainting(QuestFieldPattern.Fauve, Vector3.one, .1f, .5f);
+                    var other = new uint[9];
+                    writer.Prepare(canvas, properties, 1f, order).GetData(other);
+                    Assert.AreEqual(128, other[4] >> 24);
+                    Assert.AreNotEqual(words[4] & 0xFFFFFFu, other[4] & 0xFFFFFFu);
+                    properties.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 6));
+                    writer.Prepare(canvas, properties, 1f, order).GetData(other);
+                    Assert.AreEqual(0, other[7] >> 16);
+                    properties.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 2));
+                }
+                finally
+                {
+                    foreach (var page in pages) page?.Dispose();
+                }
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator MixedPaintMatchesBothRenderPathsAndClearsWithoutAnOrderChange()
+        {
+            if (!ProjectionBackend || QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("A linear project with a projection backend is required.");
+            var compute = LoadProjectionShader();
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsFalse(library.PreparePaintLayer(compute, 2));
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var gpu = library.Current;
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            Assert.IsTrue(library.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                compute, Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 2));
+            Assert.IsFalse(library.PreparePaintLayer(null, 2));
+            Assert.IsFalse(library.PreparePaintLayer(LoadFlightShader(), 2));
+            Assert.IsFalse(library.PreparePaintLayer(compute, 0));
+            Assert.IsFalse(library.PreparePaintLayer(compute, int.MaxValue));
+            const int w = 488;
+            var wide = new RenderTexture(w, w, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(w, w, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            Color32[] Draw(QuestSplatField field, bool shared, QuestFieldPattern wantPaint)
+            {
+                library.UseScanProjection = shared;
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 400,
+                    gameColor: default(QuestSplatColor).WithField(field));
+                var draw = gpu.LastSubmission;
+                Assert.AreEqual(shared, draw.PreparedProjection);
+                Assert.AreEqual(field.Pattern, draw.GameField);
+                Assert.AreEqual(wantPaint, draw.GamePainting);
+                camera.Render();
+                RenderTexture.active = wide;
+                checker.ReadPixels(new Rect(0, 0, w, w), 0, 0, false);
+                RenderTexture.active = prior;
+                return checker.GetPixels32();
+            }
+            try
+            {
+                camera.targetTexture = wide;
+                Assert.IsTrue(wide.Create());
+                var motion = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, Vector3.forward * 2,
+                    1.36, new Vector3(.9f, .8f, .7f), .95f).WithQuietZone(.1f);
+                var oil = motion.WithPainting(QuestFieldPattern.Oil, Vector3.one, .5f);
+                var baseline = Draw(motion, true, QuestFieldPattern.Off);
+                Assert.IsTrue(System.Array.Exists(baseline, p => p.a > 32));
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(baseline, Draw(oil, true, QuestFieldPattern.Off)));
+                Assert.IsTrue(library.PreparePaintLayer(compute, 2));
+                Assert.IsFalse(library.PreparePaintLayer(compute, 2));
+                int order = gpu.LastSubmission.Order;
+                for (int id = 61; id <= 80; ++id)
+                {
+                    var style = (QuestFieldPattern)id;
+                    var both = motion.WithPainting(style, Vector3.one, .5f);
+                    var direct = Draw(both, false, style);
+                    var shared = Draw(both, true, style);
+                    long delta = 0, change = 0;
+                    for (int i = 0; i < shared.Length; ++i)
+                    {
+                        Color32 a = direct[i], b = shared[i], c = baseline[i];
+                        delta += Mathf.Abs(a.r - b.r) + Mathf.Abs(a.g - b.g) +
+                            Mathf.Abs(a.b - b.b) + Mathf.Abs(a.a - b.a);
+                        change += Mathf.Abs(b.r - c.r) + Mathf.Abs(b.g - c.g) + Mathf.Abs(b.b - c.b);
+                    }
+                    Assert.Greater(change, 1000, "missing pigment " + id);
+                    Assert.Less(delta / (4.0 * shared.Length), .05, "direct versus shared " + id);
+                }
+                Assert.IsTrue(System.Linq.Enumerable.SequenceEqual(baseline, Draw(motion, true, QuestFieldPattern.Off)));
+                Assert.AreEqual(order, gpu.LastSubmission.Order);
+                Draw(QuestSplatField.Sample(QuestFieldPattern.Oil, Vector3.forward * 2, 2, default, 0),
+                    true, QuestFieldPattern.Oil);
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                wide.Release();
+                Object.Destroy(wide);
+                Object.Destroy(checker);
+            }
+            camera.enabled = true;
+            library.LoadScene(green);
+            yield return WaitFor(() => !library.IsLoading && library.Current != null && library.Current != gpu);
+            Assert.IsTrue(library.PreparePaintLayer(compute, 2));
+        }
+
+        [UnityTest]
         public IEnumerator PreparedScanMatchesAllFieldsAndReturnsToVertexDrawing()
         {
             if (QualitySettings.activeColorSpace != ColorSpace.Linear)

@@ -43,6 +43,10 @@
 #pragma kernel SplatXRProjectV3CityPaged SPLATXR_FIELD_CITY SPLATXR_PAGED
 #pragma kernel SplatXRProjectV3Physics SPLATXR_FIELD_PHYSICS
 #pragma kernel SplatXRProjectV3PhysicsPaged SPLATXR_FIELD_PHYSICS SPLATXR_PAGED
+#pragma kernel SplatXRPaintV1Studio SPLATXR_FIELD_STUDIO SPLATXR_PAINT_WRITER
+#pragma kernel SplatXRPaintV1StudioPaged SPLATXR_FIELD_STUDIO SPLATXR_PAINT_WRITER SPLATXR_PAGED
+#pragma kernel SplatXRPaintV1Canvas SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER
+#pragma kernel SplatXRPaintV1CanvasPaged SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER SPLATXR_PAGED
 
 #define SPLATXR_BASE_PROJECTION
 #define SPLATXR_BUFFERED
@@ -161,6 +165,40 @@ void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, f
     result.state = state;
 }
 
+#if defined(SPLATXR_PAINT_WRITER)
+RWStructuredBuffer<uint> _SplatPaintOrder;
+
+void WriteBrush(uint i)
+{
+    if (i >= _SplatOrderCount) return;
+    uint id = _SplatOrder[i];
+    SplatData splat = loadSplat(id);
+    float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
+    float3x3 factor = unpackCholesky(splat.blueOpacityL.yzw);
+    float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16u, splat.blueOpacityL.x));
+    SplatField field = EvaluateField(center, FieldExtent(factor, _ScaleFactor));
+    float3 axis;
+    float grow, tighten;
+    float4 pigment = EvaluateBrush(center, color, field.quiet, factor, axis, grow, tighten);
+    if (dot(axis, axis) < 1.0e-8) grow = tighten = 0.0;
+    axis *= (axis.z < 0.0 ? -1.0 : 1.0) / max(dot(abs(axis), float3(1.0, 1.0, 1.0)), 1.0e-8);
+    uint4 rgba = (uint4)round(saturate(pigment) * 255.0);
+    uint4 shape = (uint4)round(saturate(float4(.5 + .5 * axis.xy, grow / 1.1, tighten / .42)) * 255.0);
+    _SplatPaintOrder[i] = id;
+    _SplatPaintOrder[i + _SplatOrderCount] = rgba.x | (rgba.y << 8u) | (rgba.z << 16u) | (rgba.w << 24u);
+    _SplatPaintOrder[i + 2u * _SplatOrderCount] = shape.x | (shape.y << 8u) | (shape.z << 16u) | (shape.w << 24u);
+}
+
+[numthreads(64, 1, 1)]
+void SplatXRPaintV1Studio(uint3 thread : SV_DispatchThreadID) { WriteBrush(thread.x); }
+[numthreads(64, 1, 1)]
+void SplatXRPaintV1StudioPaged(uint3 thread : SV_DispatchThreadID) { WriteBrush(thread.x); }
+[numthreads(64, 1, 1)]
+void SplatXRPaintV1Canvas(uint3 thread : SV_DispatchThreadID) { WriteBrush(thread.x); }
+[numthreads(64, 1, 1)]
+void SplatXRPaintV1CanvasPaged(uint3 thread : SV_DispatchThreadID) { WriteBrush(thread.x); }
+#endif
+
 void ProjectScan(uint i)
 {
     if (i >= _SplatOrderCount) return;
@@ -182,10 +220,8 @@ void ProjectScan(uint i)
     // The live ray is shared by the two projections. _SplatFieldShift
     // restores the radial key used by this order, even during a step.
     SplatField field = EvaluateField(center, FieldExtent(factor, _ScaleFactor));
-    #if defined(SPLATXR_PAINT_ACTIVE)
     float3 restColor = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
-    float4 pigment = ApplyPaint(center, restColor, field.quiet, field.clearance, factor);
-    #endif
+    float4 pigment = ResolvePaint(i, center, restColor, field, factor);
     center += field.offset;
 #endif
     float4 world = mul(_SplatLocalToWorld, float4(center, 1.0));
@@ -215,10 +251,8 @@ void ProjectScan(uint i)
         alpha *= abs(fade) + 0.5 * saturate(alpha) * oldWeight * (1.0 - oldWeight);
     }
     float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
-#if defined(SPLATXR_PAINT_ACTIVE)
-    color = lerp(color, pigment.rgb, pigment.a);
-#endif
 #if defined(SPLATXR_FIELD_ACTIVE)
+    color = lerp(color, pigment.rgb, pigment.a);
     UNITY_BRANCH if (field.ink.x > 0.0 || field.quiet > 0.0)
     {
         float guard, y;

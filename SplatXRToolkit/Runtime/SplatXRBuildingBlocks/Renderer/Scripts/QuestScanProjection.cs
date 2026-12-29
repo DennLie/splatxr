@@ -16,6 +16,7 @@ namespace SplatXR
     {
         private const int Threads = 64;
         private const int RecordBytes = 64;
+        private readonly bool supportsPaint;
         private const GraphicsFormat EyeFormat = GraphicsFormat.R32G32B32A32_SFloat;
         private const string EyeShader = "Hidden/SplatXR/QuestScanEyes";
         private const string PairShader = "Hidden/SplatXR/QuestScanPrepared";
@@ -117,6 +118,7 @@ namespace SplatXR
         private QuestScanProjection(ComputeShader project, int[] kernels, GraphicsBuffer[] pages, int capacity)
         {
             this.project = project;
+            supportsPaint = project.HasKernel("SplatXRPaintV1Studio");
             this.kernels = kernels;
             this.pages = pages;
             this.capacity = capacity;
@@ -145,6 +147,8 @@ namespace SplatXR
                 order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily >= kernels.Length - 1) return false;
             int count = properties.GetInteger(OrderCountId);
             if (count < 1 || count > capacity || count > order.count) return false;
+            int paintOffset = properties.GetInteger(QuestPaintLayer.OffsetId);
+            if (paintOffset != 0 && (!supportsPaint || paintOffset != count || count > order.count / 3)) return false;
             bool stereo = camera.stereoEnabled;
             if (!Compatible(camera)) return false;
             for (int i = 0; i < pages.Length; ++i)
@@ -169,6 +173,7 @@ namespace SplatXR
             commands.SetComputeBufferParam(project, kernel, BufferId, buffer);
             commands.SetComputeBufferParam(project, kernel, OrderId, order);
             commands.SetComputeIntParam(project, OrderCountId, count);
+            if (supportsPaint) commands.SetComputeIntParam(project, QuestPaintLayer.OffsetId, paintOffset);
             commands.SetComputeIntParam(project, OriginalCountId, properties.GetInteger(OriginalCountId));
             commands.SetComputeBufferParam(project, kernel, PageIds[0], pages[0]);
             if (pages.Length > 1)

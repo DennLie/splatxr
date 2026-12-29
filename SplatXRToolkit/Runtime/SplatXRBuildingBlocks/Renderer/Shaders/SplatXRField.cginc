@@ -126,7 +126,8 @@ struct PaintSample
 #include "SplatXRFieldPhysics.cginc"
 
 #if defined(SPLATXR_PAINT_ACTIVE)
-float4 ApplyPaint(float3 position, float3 color, float quiet, float clearance, inout float3x3 factor)
+float4 EvaluateBrush(float3 position, float3 color, float quiet, float3x3 factor,
+    out float3 axis, out float grow, out float tighten)
 {
     float3 relative = position - _SplatFieldOrigin.xyz;
     float3 q = relative * _SplatFieldOrigin.w;
@@ -141,14 +142,10 @@ float4 ApplyPaint(float3 position, float3 color, float quiet, float clearance, i
 
     // L L^T times the brush direction suppresses the normal of a thin
     // surface. Limit length gain before a stroke can reach the quiet zone.
-    float3 axis = mul(factor, mul(paint.brush, factor));
+    axis = mul(factor, mul(paint.brush, factor));
     axis *= rsqrt(max(dot(axis, axis), 1.0e-24));
-    float grow = clamp(paint.lengthGain, 0.0, 1.1) * (amount * motion);
-    float tighten = clamp(paint.narrow, 0.0, .42) * (amount * motion);
-    if (_SplatQuietZone.w > 0.0)
-        grow = min(grow, clearance / max(FieldExtent(factor, _ScaleFactor), 1.0e-6));
-    float3 stroke = mul(axis, factor) * (grow + tighten);
-    factor = factor * (1.0 - tighten) + float3x3(axis.x * stroke, axis.y * stroke, axis.z * stroke);
+    grow = clamp(paint.lengthGain, 0.0, 1.1) * (amount * motion);
+    tighten = clamp(paint.narrow, 0.0, .42) * (amount * motion);
     return float4(LinearToGammaSpace(saturate(paint.rgb)), amount);
 }
 #endif
@@ -572,6 +569,47 @@ SplatField EvaluateField(float3 p, float extent)
 #endif
     return f;
 }
+
+#if defined(SPLATXR_FIELD_ACTIVE)
+// The shared paint writer packs display-space RGBA, then a hemisphere
+// direction (octahedral), growth and narrowing. The brush has no handedness.
+uint _SplatPaintOffset;
+
+float4 ResolvePaint(uint index, float3 position, float3 color, inout SplatField field, inout float3x3 factor)
+{
+    float4 pigment = 0.0;
+#if !defined(SPLATXR_PAINT_ACTIVE)
+    UNITY_BRANCH if (_SplatPaintOffset != 0u)
+#endif
+    {
+        float3 axis;
+        float grow, tighten;
+#if defined(SPLATXR_PAINT_ACTIVE)
+        pigment = EvaluateBrush(position, color, field.quiet, factor, axis, grow, tighten);
+#else
+        uint rgba = _SplatOrder[index + _SplatPaintOffset];
+        uint shape = _SplatOrder[index + 2u * _SplatPaintOffset];
+        pigment = float4(uint4(rgba, rgba >> 8u, rgba >> 16u, rgba >> 24u) & 255u) * (1.0 / 255.0);
+        float2 xy = float2(uint2(shape, shape >> 8u) & 255u) * (2.0 / 255.0) - 1.0;
+        axis = normalize(float3(xy, max(0.0, 1.0 - abs(xy.x) - abs(xy.y))));
+        grow = float((shape >> 16u) & 255u) * (1.1 / 255.0);
+        tighten = float(shape >> 24u) * (.42 / 255.0);
+        // Retain a trace of the motion palette without hiding the picture.
+        field.ink.x *= 1.0 - .78 * pigment.a;
+#endif
+        if (_SplatQuietZone.w > 0.0)
+        {
+            float extent = max(FieldExtent(factor, _ScaleFactor), 1.0e-6);
+            float free = max(0.0, field.clearance - length(field.offset) * _SplatFieldEye.w);
+            grow = min(grow, free / extent);
+            field.clearance = max(0.0, field.clearance - grow * extent);
+        }
+        float3 stroke = mul(axis, factor) * (grow + tighten);
+        factor = factor * (1.0 - tighten) + float3x3(axis.x * stroke, axis.y * stroke, axis.z * stroke);
+    }
+    return pigment;
+}
+#endif
 
 // Apply the transpose Jacobian of the spherical reprojection. The local
 // gain and masks are constant within an individual Gaussian. Rigid cells

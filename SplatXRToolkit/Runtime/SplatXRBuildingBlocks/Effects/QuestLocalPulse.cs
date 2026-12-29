@@ -108,6 +108,31 @@ namespace SplatXR
             return weight * weight * (3f - 2f * weight);
         }
 
+        private QuestLocalPulse(in QuestLocalPulse source, float multiplier)
+        {
+            Sphere = source.Sphere;
+            Gain = source.Gain * multiplier;
+            Tint = new Vector4(source.Tint.x, source.Tint.y, source.Tint.z, source.Tint.w * multiplier);
+            IsTwist = false;
+        }
+
+        // Unlike the direct pulse API the mixer owns both hands. Reduce the
+        // pair symmetrically before submission, keeping the relative gains.
+        internal static bool MixPair(ref QuestLocalPulse a, ref QuestLocalPulse b, float mix)
+        {
+            if (a.IsTwist || b.IsTwist || !(mix >= 0f && mix <= 1f)) return false;
+            if (mix == 0f) { a = b = default; return true; }
+            if (a.Gain != 0f && b.Gain != 0f)
+            {
+                float x = Mathf.Abs(a.Gain), y = Mathf.Abs(b.Gain);
+                float travel = x / Mathf.Sqrt(a.Sphere.w) + y / Mathf.Sqrt(b.Sphere.w);
+                mix /= Mathf.Max(1f, Mathf.Max(5f * (x + y), 10f * travel));
+            }
+            a = new QuestLocalPulse(a, mix);
+            b = new QuestLocalPulse(b, mix);
+            return TryPair(ref a, ref b);
+        }
+
         // Both deformations use the original center and share the existing
         // sort and culling envelope. Bound stretch and travel independently.
         // Never reduce the first hit when a second target appears.
