@@ -33,8 +33,7 @@ FieldSample Accent31(float3 q, float t, float4 music)
 }
 
 // 32. Fern
-// Ferns unfurl from root to tip. Alternate pinnae fold toward a bowed
-// midrib while a glint travels out along each of their smaller veins.
+// Each staggered frond unwraps from stem to tip. Opposite leaves peel in pairs.
 FieldSample Accent32(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
@@ -55,10 +54,14 @@ FieldSample Accent32(float3 q, float t, float4 music)
     float frond = max(rib, leaf);
     float vein = max(rib, leaf * FieldBand(5.5 * row));
     float glint = .5 + .5 * FieldSin(.25 * t + seed.z - .71 * h - 1.58 * d);
-    float sway = (.055 + .04 * music.x) * FieldSin(.0625 * t + seed.y - .12 * h);
+    float curl = .5 + .5 * FieldSin(.1875 * t + seed.z - .39 * h - .64 * d);
+    float plume = fade * saturate(1.0 - 5.2 * u * u);
+    float sway = (.089 + .075 * music.x) * FieldSin(.125 * t + seed.y - .19 * h);
     float fold = leaf * (1.0 - spread);
-    f.offset = float3(sway * frond + side * (.14 * spread - .07) * leaf,
-                      .06 * music.x * frond + .10 * fold, (.12 + .04 * music.w) * fold - .03 * leaf);
+    float peel = (.31 + .12 * music.y) * (spread - .39) * leaf;
+    float turn = (.28 + .095 * music.w) * (curl - .54);
+    f.offset = float3(sway * plume + side * peel, turn * leaf + .095 * fold + .057 * music.x * frond,
+                      (.18 + .09 * music.w) * fold - .11 * leaf + .19 * (spread - .5) * plume);
     f.shrink = .20 * fold;
     f.hue = .12 + .35 * frond + vein * (.18 + .28 * glint);
     f.glow = .44 * frond + vein * (.21 + glint * (.16 + .14 * music.z));
@@ -163,8 +166,7 @@ FieldSample Accent35(float3 q, float t, float4 music)
 }
 
 // 36. Veins
-// Golden sap lifts dark bark along a twisting root and its tapered forks.
-// The same travel time feeds both sides of each junction.
+// A pressure pulse travels along the vein. The two sides of the stem part as it passes.
 FieldSample Accent36(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
@@ -185,11 +187,17 @@ FieldSample Accent36(float3 q, float t, float4 music)
     float root = stem * stem + (1.0 - stem * stem) * fork * fork;
     float3 dr = -144.0 * u * stem * (1.0 - fork * fork) * du
               - (1.0 - stem * stem) * fork * (128.0 * u * r * twig * du + 232.0 * v * tip * dv);
-    float phase = frac(.1875 * t) - (.56 * d + .85 * r);
+    float phase = frac(.3125 * t) - (.79 * d + 1.21 * r);
     float sap = .5 + .5 * FieldSin(phase);
-    float swell = .24 + .16 * music.y + .60 * sap;
-    float3 ds = -.30 * FieldSlope(phase) * (.56 * run + 1.70 * u * du);
-    FieldShear(f, float3(.36, .80, -.48) * (.085 + .065 * music.x), root * swell, dr * swell + root * ds);
+    float swell = (1.51 * sap - .51) * (.78 + .22 * music.w);
+    float3 dir = float3(.36, .80, -.48);
+    float3 edge = float3(.8, 0.0, .6);
+    float3 cap = dir * (.25 + .125 * music.y);
+    float cuff = (2.08 + .51 * music.x) * u * stem;
+    float3 ds = -.755 * (.78 + .22 * music.w) * FieldSlope(phase) * (.79 * run + 2.42 * u * du);
+    float3 dc = (2.08 + .51 * music.x) * (stem - 72.0 * r * step(0.0, 1.0 - 36.0 * r)) * du;
+    FieldShear(f, cap, root * swell, dr * swell + root * ds);
+    FieldShear(f, edge, cuff * swell, dc * swell + cuff * ds);
     f.hue = .038 + root * (.485 + .45 * sap);
     f.glow = .04 + root * (.26 + .58 * sap + .115 * music.z);
     return f;

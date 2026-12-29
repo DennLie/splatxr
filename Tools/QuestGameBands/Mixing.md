@@ -132,3 +132,24 @@ The optional paint writer requires Vulkan or D3D11 and compute support.
 The shared stereo projection has further restrictions. Contacts and
 lighting can select the regular vertex path. Measure each intended mix
 at the actual target resolution on the target device.
+
+## Recognising motion in a mix
+
+Start with paint, light and hand input at zero. Keep a fixed origin while
+the beat advances. A fixed camera helps separate the response of the
+scan from parallax. Use a hard edge on a prop or a wall as a landmark.
+
+| ID | Motion | What to look for |
+| --- | --- | --- |
+| 027 | Zipper | A moving slider parts staggered teeth on the two sides of each seam. |
+| 032 | Fern | Pairs of leaves peel away from a stem at different times. |
+| 036 | Veins | A pulse travels along the branches and pushes the sides apart. |
+| 046 | Embers | Successive curling fronts lift points with small vertical tongues of flame. |
+| 048 | Spotlight | Two swinging cones carry material in different directions. |
+| 053 | WaveTrain | Two crossing wave trains lift the surface and push the flanks sideways. |
+| 128 | Vinyl | Adjacent grooves slide in opposite directions beneath a travelling stylus. |
+
+These programs operate on the scan itself. They require no prepared
+surface layer. The same saved IDs and input channels now produce stronger
+travel. Check the motion gain of older presets before playing a show.
+Keep the quiet zone enabled when testing in a headset.

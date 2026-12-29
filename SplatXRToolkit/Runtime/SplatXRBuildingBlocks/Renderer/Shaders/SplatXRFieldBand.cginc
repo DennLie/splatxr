@@ -202,8 +202,7 @@ FieldSample Accent127(float3 q, float t, float4 music)
 }
 
 // 128. Vinyl
-// The stylus advances on a shallow spiral across broad concentric grooves.
-// A soft mound rides under the tip and pushes the next groove up ahead of it.
+// Adjacent record grooves scrub in opposite directions while the travelling stylus presses inward.
 FieldSample Accent128(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
@@ -230,6 +229,15 @@ FieldSample Accent128(float3 q, float t, float4 music)
     float lip = gain * (.63 + .37 * ride);
     float ripple = 1.125 * lip * FieldSlope(groove) - .0578125 * gain * FieldSlope(turn) * FieldSin(groove);
     FieldShear(f, normal, lip * FieldSin(groove), ripple * radial);
+    float3 tangent = cross(normal, radial);
+    float scratch = .3125 * t + .115 * FieldSin(.5 * t) - .46 * r;
+    float amount = .177 + .105 * music.x;
+    float slip = amount * FieldSin(scratch);
+    FieldShear(f, tangent, slip, (-.46 * amount * FieldSlope(scratch)) * radial);
+    float a = slip * inv;
+    f.dx += a * (float3(0, -.8, -.6) - tangent.x * radial);
+    f.dy += a * (float3(.8, 0, 0) - tangent.y * radial);
+    f.dz += a * (float3(.6, 0, 0) - tangent.z * radial);
     f.hue = .25 + .20 * FieldSin(groove) + .52 * tip;
     f.glow = .34 + .17 * FieldSin(groove + .18) + .09 * ride + .37 * tip;
     return f;

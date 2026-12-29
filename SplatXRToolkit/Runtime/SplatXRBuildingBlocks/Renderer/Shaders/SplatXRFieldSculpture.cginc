@@ -112,32 +112,26 @@ FieldSample Accent52(float3 q, float t, float4 music)
 }
 
 // 53. WaveTrain
-// A train of soft throats draws material in from both flanks as it travels.
-// Bass packs the length of the tube while mids and highs pinch its cross section.
+// Two wave trains meet on an oblique grid. The crossing swells and sends the flanks sideways.
 FieldSample Accent53(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 axis = float3(.8, 0, .6);
-    float3 side = float3(-.6, 0, .8);
-    float3 up = float3(0, 1, 0);
-    float d = 2.0 * frac(.20 * dot(q, axis) - frac(.25 * t) + .5) - 1.0;
-    float shoulder = 1.0 - d * d;
-    float throat = shoulder * shoulder;
-    float3 slope = (-1.6 * d * shoulder) * axis;
-    float pull = .48 + .26 * music.x + .06 * music.w;
-    FieldShear(f, axis, -pull * d * throat, -pull * (.40 * throat * axis + d * slope));
-
-    float2 r = float2(dot(q, side), q.y);
-    float invRadius = rsqrt(.81 + dot(r, r));
-    float2 n = r * invRadius;
-    float k = throat * invRadius;
-    float3 g = slope - k * (n.x * side + n.y * up);
-    float width = .09 + .16 * music.y;
-    float height = .12 + .08 * music.y + .05 * music.z;
-    FieldShear(f, side, -width * throat * n.x, -width * (n.x * g + k * side));
-    FieldShear(f, up, -height * throat * n.y, -height * (n.y * g + k * up));
-    f.hue = .06 + throat * (.79 + .43 * d + .10 * music.z);
-    f.glow = .13 + throat * (.63 + .22 * music.z);
+    float3 a = float3(.37, .16, .085), b = float3(-.19, .29, -.17);
+    float u = dot(a, q) - .3125 * t;
+    float v = dot(b, q) + .1875 * t;
+    float x = FieldSin(u), y = FieldSin(v);
+    float crest = x * y;
+    float l = (.29 + .14 * music.x);
+    float k = (.13 + .08 * music.y);
+    float3 lift = float3(.26, .86, -.44) * l;
+    float3 drag = float3(.84, -.32, -.18) * k;
+    float3 deep = float3(.18, .24, .84) * (.092 + .105 * music.z);
+    float3 dx = FieldSlope(u) * a, dy = FieldSlope(v) * b;
+    FieldShear(f, lift, crest, dx * y + x * dy);
+    FieldShear(f, drag, x * x - y * y, 2.0 * (x * dx - y * dy));
+    FieldShear(f, deep, x + y, dx + dy);
+    f.hue = .46 + .41 * crest + .10 * (x - y);
+    f.glow = .12 + .72 * abs(crest) + .15 * music.z;
     return f;
 }
 

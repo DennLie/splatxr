@@ -64,8 +64,7 @@ FieldSample Accent26(float3 q, float t, float4 music)
 }
 
 // 27. Zipper
-// An amber slider separates interlocking teeth along a luminous, scalloped seam.
-// Each half-pitch row latches to its own tooth center and releases in reverse.
+// Each tooth peels back as the slider passes. A lifting tab pulls the two sides in opposite directions.
 FieldSample Accent27(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
@@ -78,12 +77,15 @@ FieldSample Accent27(float3 q, float t, float4 music)
     float side = across < 0.0 ? -1.0 : 1.0;
     float tooth = .5 - .5 * side * scallop;
     float center = floor(row + .5 + .25 * side) - .25 * side;
-    float head = (5.8 + .42 * music.y) * FieldSin(.0625 * t + .125 * lane) + .32 * music.w;
-    float opened = smoothstep(-.72, .72, head - lerp(row, center, tooth));
-    float seam = FieldBand(1.05 * across) * saturate(6.0 - abs(row));
-    float slider = seam * FieldBand(1.8 * across) * FieldBand(.66 * (row - head));
-    float pull = side * seam * opened * (.60 + .40 * tooth) * (.16 + .12 * music.x);
-    f.offset = float3(.8 * pull, (.025 + .045 * music.z) * slider, .6 * pull);
+    float head = (5.77 + .53 * music.y) * FieldSin(.125 * t + .1875 * lane) + .36 * music.w;
+    float gap = head - lerp(row, center, tooth);
+    float opened = smoothstep(-1.22, 1.22, gap);
+    float seam = FieldBand(.84 * across) * saturate(6.0 - abs(row));
+    float slider = seam * FieldBand(1.61 * across) * FieldBand(.58 * (row - head));
+    float pull = seam * opened * (.46 + .54 * tooth) * (.315 + .116 * music.x);
+    float tab = .23 * slider + pull * (.36 + .31 * tooth);
+    float tension = .035 + .100 * music.z;
+    f.offset = float3(.8 * side * pull + .6 * tab, tension * (slider - tooth * opened * seam), .6 * side * pull - .8 * tab);
     f.shrink = .19 * seam * opened * (1.0 - .52 * tooth);
     float metal = seam * lerp(tooth, 1.0, FieldBand(5.0 * across));
     f.hue = .08 + .36 * metal + .55 * slider;

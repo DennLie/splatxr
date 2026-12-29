@@ -117,35 +117,45 @@ FieldSample Accent45(float3 q, float t, float4 music)
 }
 
 // 46. Embers
-// A burn advances across the grain. The ash lip curls back in depth,
-// while rising heat draws the upper rim into long golden tongues.
+// A continuous train of windblown embers keeps small subjects inside the fire front.
 FieldSample Accent46(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float r = sqrt(dot(q.xy, q.xy) + .04);
-    float3 n = float3(q.xy / r, 0);
-    float age = frac(.125 * t + .3125);
-    float live = smoothstep(0, .13, age) * (1.0 - smoothstep(.80, 1.0, age));
-    float3 a = float3(.21, .19, -.12), b = float3(-.38, .28, .10);
-    float u = dot(q, a) - .0625 * t, v = dot(q, b) + .125 * t;
-    float d = r - (.62 + 5.8 * age + .19 * music.x) - .23 * FieldSin(u) - .12 * FieldSin(v);
-    float3 slope = n - .23 * FieldSlope(u) * a - .12 * FieldSlope(v) * b;
-    float lip = 1.3 * (d + .17);
+    float r = sqrt(dot(q.xy, q.xy) + .09);
+    float3 n = float3(q.xy / r, 0.0);
+    float3 a = float3(.24, .24, -.09), b = float3(-.44, .31, .12);
+    float u = dot(q, a) - .125 * t, v = dot(q, b) + .1875 * t;
+    float phase = .34 * r + .057 * q.z - .25 * t - .069 * FieldSin(u) - .044 * FieldSin(v);
+    float lip = 2.38 * (frac(phase + .5) - .5);
     float shell = saturate(1.0 - lip * lip);
-    float roll = live * (.12 + .065 * music.y) * shell;
+    float roll = (.185 + .094 * music.y) * shell;
     float curl = roll * shell;
-    float3 bend = -5.2 * lip * roll * slope;
+    float radial = -1.73 * lip * curl;
+    float3 slope = 2.38 * (.34 * n + float3(0, 0, .057) - .069 * FieldSlope(u) * a - .044 * FieldSlope(v) * b);
+    float3 bend = -4.0 * lip * roll * slope;
     FieldShear(f, float3(0, 0, 1), curl, bend);
-    FieldShear(f, n, -1.85 * lip * curl, -1.85 * (lip * bend + 1.3 * curl * slope));
+    FieldShear(f, n, radial, -1.73 * (lip * bend + curl * slope));
+    f.dx += (radial / r) * (float3(1, 0, 0) - n.x * n);
+    f.dy += (radial / r) * (float3(0, 1, 0) - n.y * n);
     float wick = .5 + .5 * FieldSin(.61 * q.x + .14 * q.z + .16 * FieldSin(.22 * q.y - .25 * t));
-    float top = saturate(n.y) * wick * wick;
-    float flame = top * FieldBand(1.25 * (d - .32));
-    float heat = FieldBand((d - (.25 + .20 * music.z) * top) * (2.3 - 1.24 * top));
-    float ash = 1.0 - smoothstep(-.78, -.03, d);
-    f.offset.y += live * (.04 + .06 * music.z) * flame;
-    f.shrink = .36 * live * ash;
-    f.hue = .31 + live * (.66 * heat - .29 * ash);
-    f.glow = live * (.77 * heat + .18 * flame + .05 * shell * shell);
+    float flame = (.36 + .64 * saturate(n.y)) * wick * wick * FieldBand(1.42 * (lip - .28));
+    float heat = FieldBand(2.0 * (lip - (.14 + .14 * music.z) * flame));
+    f.offset.y += (.098 + .133 * music.z) * flame;
+    // The flame lifts the Gaussian centre. Carry its local slope into the basis too.
+    float flicker = .22 * q.y - .25 * t;
+    float tongue = .61 * q.x + .14 * q.z + .16 * FieldSin(flicker);
+    float3 wind = float3(.61, .0352 * FieldSlope(flicker), .14);
+    float3 wickSlope = wick * FieldSlope(tongue) * wind;
+    float face = .36 + .64 * saturate(n.y);
+    float3 faceSlope = (.64 * step(0., n.y) / r) * (float3(0, 1, 0) - n.y * n);
+    float z = 1.42 * (lip - .28);
+    float width = saturate(1.0 - z * z);
+    float3 flameSlope = (faceSlope * (wick * wick) + face * wickSlope) * (width * width)
+                      - (5.68 * z * width * face * wick * wick) * slope;
+    f.dy += (.098 + .133 * music.z) * flameSlope;
+    f.shrink = .24 * shell * (1.0 - heat);
+    f.hue = .15 + .72 * heat + .17 * flame;
+    f.glow = .08 + .69 * heat + .22 * flame + .12 * shell;
     return f;
 }
 
@@ -187,8 +197,7 @@ FieldSample Accent47(float3 q, float t, float4 music)
 }
 
 // 48. Spotlight
-// Two overhead spots sweep through one another. Each lifts the scan
-// gently on its own and their bass-driven lifts add at the crossing.
+// The two beams swing independently. Each carries material up its own diagonal.
 FieldSample Accent48(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
@@ -203,11 +212,15 @@ FieldSample Accent48(float3 q, float t, float4 music)
     float z = .54 * q.z - tilt * h;
     float2 w = saturate((radius2 - z * z - x * x) * inv);
     float power = dot(w, w);
-    float lift = .062 + .085 * music.x;
-    float sum = w.x + w.y;
-    float gy = spread * h * (sum - power) + dot(w * x, sides + pan) + tilt * z * sum;
-    float3 grad = float3(dot(w, x), gy, .54 * z * sum) * (-4.0 * inv * lift);
-    FieldShear(f, float3(0, 1, 0), lift * power, grad);
+    float lift = .145 + .123 * music.x;
+    float swing = .166 + .110 * music.y;
+    float tiltA = .193 * FieldSin(.3125 * t);
+    float arc = .152 * FieldSin(.25 * t + .079);
+    float3 aimA = float3(swing + arc, lift + tiltA, .159);
+    float3 aimB = float3(-swing + arc, lift - tiltA, -.159);
+    float2 gy = spread * h * (1.0 - w) + x * (sides + pan) + tilt * z;
+    FieldShear(f, aimA, w.x * w.x, (-4.0 * inv * w.x) * float3(x.x, gy.x, .54 * z));
+    FieldShear(f, aimB, w.y * w.y, (-4.0 * inv * w.y) * float3(x.y, gy.y, .54 * z));
     float overlap = w.x * w.y;
     f.hue = .5 + .5 * (w.y - w.x);
     f.glow = (.80 * power - .60 * overlap * overlap) * (.93 + .07 * music.w);

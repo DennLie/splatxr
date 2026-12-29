@@ -3003,6 +3003,62 @@ namespace SplatXR.Tests
             Assert.IsEmpty(misses, string.Join(", ", misses));
         }
 
+        // Sample an active patch in each field. Ignore the pigment and the size of the
+        // projected ellipse so a palette change or a pulsing footprint cannot pass as travel.
+        [TestCase(QuestFieldPattern.Zipper, "Mechanics", 3.625f, 6f)]
+        [TestCase(QuestFieldPattern.Fern, "Nature", 5.125f, 6f)]
+        [TestCase(QuestFieldPattern.Veins, "Nature", 5.125f, 3f)]
+        [TestCase(QuestFieldPattern.Embers, "Stage", 5.125f, 4f)]
+        [TestCase(QuestFieldPattern.Spotlight, "Stage", 5.125f, 1.5f)]
+        [TestCase(QuestFieldPattern.WaveTrain, "Sculpture", 5.125f, 15f)]
+        [TestCase(QuestFieldPattern.Vinyl, "Band", 5.125f, 6f)]
+        public void AudioMotionMovesBothCentersWithoutColor(QuestFieldPattern mode, string family,
+            float firstBeat, float minimumPixels)
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3" + family, 1f);
+            var shader = probe.Project;
+            shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+            shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+            shader.SetVector("_SplatFieldShift", Vector4.zero);
+            shader.SetVector("_SplatMotionGrid", Vector4.zero);
+            shader.SetVector("_SplatQuietZone", Vector4.zero);
+            Vector4 Centers(float beat)
+            {
+                var field = QuestSplatField.Sample(mode, new Vector3(-.125f, .125f, 1.25f),
+                    beat, new Vector3(.7f, .45f, .82f), .34f);
+                Assert.IsTrue(field.Active);
+                shader.SetVector("_SplatFieldOrigin", field.Origin);
+                shader.SetVector("_SplatFieldClock", field.Clock);
+                shader.SetVector("_SplatFieldSignal", field.Signal);
+                shader.SetVector("_SplatFieldCool", Vector4.zero);
+                shader.SetVector("_SplatFieldMid", Vector4.zero);
+                shader.SetVector("_SplatFieldWarm", Vector4.zero);
+                return probe.Render()[0];
+            }
+            const int count = 8;
+            var samples = new Vector4[count];
+            var mean = Vector4.zero;
+            for (int i = 0; i < count; ++i)
+            {
+                Vector4 xy = Centers(firstBeat + .125f * i);
+                Assert.AreEqual(xy.y, xy.w, .002f);
+                Assert.Greater(xy.x, xy.z);
+                samples[i] = xy;
+                mean += xy / count;
+            }
+            float left = 0f, right = 0f;
+            foreach (var xy in samples)
+            {
+                Vector4 d = xy - mean;
+                left += d.x * d.x + d.y * d.y;
+                right += d.z * d.z + d.w * d.w;
+            }
+            Assert.Greater(Mathf.Sqrt(left / count), minimumPixels, "Left eye");
+            Assert.Greater(Mathf.Sqrt(right / count), minimumPixels, "Right eye");
+            Assert.Less((Centers(firstBeat + 64f) - samples[0]).magnitude, .002f, "Beat wrap");
+        }
+
         [Test]
         public void AllFamiliesRespectTheQuietCylinderAndPaintSurvivesSilence()
         {
