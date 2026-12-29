@@ -225,7 +225,7 @@ namespace SplatXR.Tests
                     Submit(quiet);
                     Assert.Zero(Differences(still, Capture()), "Quiet " + id);
                     wing.Reset();
-                    int maximum = 0, tint = 0, placed = 0, mask = 0;
+                    int maximum = 0, tint = 0, placed = 0, mask = 0, orbit = 0;
                     for (int step = 0; step < 13; ++step)
                     {
                         yield return null;
@@ -256,6 +256,28 @@ namespace SplatXR.Tests
                         Assert.AreEqual(gpu.Projection.Enabled, gpu.LastSubmission.PreparedProjection);
                         maximum = Mathf.Max(maximum, Differences(baseImage, decorated));
                         Assert.AreEqual(room, wing.WantsSoftOcclusion, "Active scene cover " + id);
+                        if (id == 121 && step % 4 == 2)
+                        {
+                            // Keep source, palette, time, eye and occlusion identical. Only
+                            // the six scan landmarks change. They must steer room surfaces
+                            // while the same single-subject performance stays pixel exact.
+                            var seats = (Vector4[])typeof(QuestWingLayer).GetField("nodes",
+                                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                                .GetValue(wing);
+                            var saved = (Vector4[])seats.Clone();
+                            try
+                            {
+                                for (int i = 0; i < seats.Length; ++i)
+                                    seats[i] += new Vector4(.47f, -.18f, .29f, 0f);
+                                Submit(field);
+                                int changed = Differences(decorated, Capture());
+                                if (room) orbit = Mathf.Max(orbit, changed);
+                                else Assert.Zero(changed, "Solo uses its own tangent frame");
+                            }
+                            finally { saved.CopyTo(seats, 0); }
+                            Submit(field);
+                            Assert.Zero(Differences(decorated, Capture()), "Restore the same scan landmarks");
+                        }
                         if (room)
                         {
                             // Switch both ways on this frame. A stale sampler or a retained
@@ -280,6 +302,7 @@ namespace SplatXR.Tests
                         }
                     }
                     Assert.Greater(maximum, 32, "Visible " + id);
+                    if (room && id == 121) Assert.Greater(orbit, 16, "Room fan must follow scan landmarks");
                     if (room) Assert.Greater(mask, 2, "Mask affected output " + id + " of " + maximum);
                     Assert.Greater(tint, 16, "Palette " + id);
                     if (QuestFieldFragments.Supports((QuestFieldPattern)id))

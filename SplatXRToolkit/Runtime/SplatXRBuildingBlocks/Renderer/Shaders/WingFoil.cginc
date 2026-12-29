@@ -99,39 +99,54 @@ SxrWingFanSection WingFanSection(float3 p, float3 q, float3 noise, float unit,
 
     float phase = silkTau * (.125 * b - .214 * q.x + .086 * q.y + .093 * q.z);
     float chord = silkTau * (.25 * b + .27 * q.y - .12 * q.x);
-    // Neighboring folds share a wave in the fixed scan frame. The recorded
-    // tangent pins the foot and steers a small part of the travel.
+    // Room surfaces share an orbit around their nearest scan landmark.
+    // Single subjects below keep the recorded tangent and their own twist.
     if (_SplatWingRoot.w < 0.)
     {
         float3 ray = silkUnit(p);
         float3 along = float3(ray.z, 0., -ray.x);
         along *= rsqrt(max(.08, dot(along, along)));
         float3 rise = cross(ray, along);
+        // A fixed point on the source supplies the local centre of rotation.
+        // Its orbit follows the head sample, so neighbours open as one vortex.
         float wave = silkTau * (.125 * b - .104 * q.x + .042 * q.y + .05 * q.z);
-        float swell = sin(wave - 3.25 * f);
         float crest = .5 + .5 * cos(wave + 2.8 * q.y - .38 * q.z);
         float4 headMusic = _SxrWingHistory[0];
         float push = silkDrive(headMusic) * gain;
-        float pressure = (.71 + .29 * speed) * lerp(push, drive, .24);
-        float lean = .48 * sin(.5 * wave + .35 * q.y);
+        float pressure = (.83 + .17 * speed) * lerp(push, drive, .19);
+        float fiber = dot(along, strand) * dot(rise, strand);
+        float lane;
+        float3 target = WingNode(p, lane).xyz;
+        float song = silkTau * (.0625 * _SxrWingTicks[0].x + .207 * lane);
+        float hs, hc;
+        sincos(song, hs, hc);
+        float3 hub = (target - p) / unit + float3(.64 * hc, .63 * hs + .26, .58 * hs);
+        float x0 = dot(along, hub), y0 = dot(rise, hub);
+        float spread = 1.21 * rsqrt(.76 + x0 * x0 + y0 * y0);
+        float3 spoke = (x0 * along + y0 * rise) * spread;
+        float3 orbit = (x0 * rise - y0 * along) * spread;
         float unfurl = f * f * (3. - 2. * f);
         float belly = 4. * f * (1. - f);
-        float carry = (.88 + .31 * headMusic.x + .19 * crest) * (.56 * f + .44 * unfurl);
-        float loft = (.11 + .39 * swell + .10 * velocity.y) * f + lean * carry;
-        float roll = .48 * sin(chord - 4. * f);
-        float3 warpAxis = along + .19 * strand * dot(along, strand);
-        float3 fold = warpAxis * carry + rise * loft - ray * (.24 * belly + .25 * unfurl);
-        fold += velocity * (.12 * belly);
-        float3 lateral = rise - along * (.21 * swell + lean);
-        float width = unit * pressure * (.139 + .072 * a.y + .041 * crest) * belly;
+        float roll = sin(chord - 4.2 * f + 2.28 * noise.y);
+        // The undirected major axis steers both signs of a strand identically.
+        float spin = f * (2.23 + .66 * headMusic.x + .93 * hc + .57 * (noise.x - .5) + .87 * fiber);
+        float sn, cs;
+        sincos(spin, sn, cs);
+        float3 inward = spoke * cs - orbit * sn;
+        float3 tangent = orbit * cs + spoke * sn;
+        float radius = 1. - .79 * unfurl + .056 * belly * roll;
+        float3 fold = spoke - radius * inward - ray * (.149 * belly + .112 * unfurl);
+        fold += (velocity * .042 + rise * (.10 * roll)) * belly;
+        float3 lateral = inward * (1. + .17 * roll) - tangent * (.32 * f + .051 * roll);
+        float width = unit * pressure * (.125 + .099 * a.y + .092 * noise.z) * belly * (1.38 - 1.17 * f + .31 * roll);
         float foot = min(.042 * unit, 2.1 * size) * (1. - unfurl);
         section.spine = bend + unit * pressure * fold;
-        section.across = strand * foot + width * (lateral + ray * roll);
+        section.across = strand * foot + width * (lateral + ray * (.68 * roll));
         section.depth = width * (ray - lateral * roll);
         section.camberPhase = wave - 5.5 * f;
-        section.tint = .29 + .23 * cos(.5 * wave + .41 * q.y) + .24 * f + .09 * a.z;
-        section.opacity = drive * (.57 + .43 * speed) * (.018 + .982 * smoothstep(.23, .89, crest));
-        section.highlight = .11 + .33 * crest + .23 * speed + .16 * a.z;
+        section.tint = .255 + .24 * sin(song + .29 * q.y + 2.8 * f) + .25 * f + .11 * a.z;
+        section.opacity = drive * (.57 + .43 * speed) * (.17 + .93 * smoothstep(.12, .87, crest));
+        section.highlight = .10 + .37 * crest + .32 * speed + .27 * a.z;
         return section;
     }
     float veil = .5 + .5 * cos(q.y * 4.0 + q.z * 3.0 + 1.68 * sin(q.x * 4.0 + phase) + chord);

@@ -4,14 +4,27 @@ The optional surface layer uses the same [SXRB anchors](BrushMarks.md)
 as the brush renderer. The field moves the scan itself. Three programs
 also draw geometry sampled from that scan. In rooms, neighbouring samples
 coordinate their motion. Cells unfold in pairs, sparks travel in staggered
-waves and fans carry a travelling crest along the surface. Isolated objects
+waves and fans curl towards shared scan landmarks. Isolated objects
 retain their own choreography.
 
 | Pattern | Shape | Initial limit |
 | --- | --- | ---: |
 | `VoxelWave` (7) | Coloured cells that open along local hinges | 1,792 |
 | `Fireworks` (22) | Separate launches at up to six surface sites with drag and gravity | 1,024 |
-| `Strings` (121) | Translucent fans attached to moving surface samples | 192 |
+| `Strings` (121) | Scan-centred vortices in rooms, translucent fans on single subjects | 192 |
+
+Each room anchor follows the closest of six landmarks sampled from the
+scan. Its starting point stays attached to the displaced splat. The rotation
+axis comes from the projected direction to that landmark. The bass changes
+the sweep, the last 13 music samples shape the trail, and the long axis of
+the source splat turns the fold. Reversing the sign of that axis leaves the
+orbit unchanged. Nearby surfaces breathe together without a new point
+buffer or a per-frame CPU search.
+
+For a single subject the same program follows the original tangent frame.
+Set the room or subject flag when preparing the anchors. Switching the
+palette or the surface opacity does not change this choice. The quiet
+cylinder applies to every corner of the moving surface in both modes.
 
 ## Prepare once per scan
 
