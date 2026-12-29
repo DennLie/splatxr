@@ -33,9 +33,18 @@ if (library.PrepareBrushLayer(brushShader, data, stageWings: true))
 
 Supply a pivot in **unscaled scan coordinates**. For an isolated subject
 use its centre and a positive characteristic half extent. For a room use
-the authored focal point and a positive reference size in scan units.
-The room field also adapts the size to each sample's distance from the scan
-origin. Keep the model upright with uniform scale.
+the authored focal point. For its span pass 0.318 times the distance
+from the **initial** eye to that point, in the same scan units. Keep this
+calibration fixed during travel. The room field also uses each sample's
+distance from the scan origin. Centre imported geometry on the starting
+camera before packing and keep the model upright with uniform scale.
+
+In large rooms the fixed 45 cm displacement cap makes faraway activity
+hard to see. For these three programs its limit increases smoothly beyond
+21 m, up to 4.5% of the distance and at most 3.6 m before projection.
+The adjustment fades out near screen edges with the same head-centred
+projection for both eyes. Check edge coverage separately with asymmetric
+or portal cameras. Isolated objects retain the original limit.
 
 The two-argument brush loader omits the CPU data needed to build these
 attachments. With staging enabled the brush retains the source set until
@@ -49,6 +58,11 @@ the music loop to avoid allocation and shader setup during playback.
   Both eyes share the pose, the music samples and the cylinder about the
   live head position. A custom field palette affects both layers. A field
   emitter directs a subset of launches toward the chosen start point.
+* Use `field.WithSurfaceOpacity(0.35f)` to draw fainter patches for one
+  sample. The renderer multiplies the value by `Wings.Opacity` and the
+  material transparency. Zero skips the surface and its private depth
+  attachment. The scan keeps moving. [Game mixes](Mixing.md) can retain
+  three levels independently.
 * The wing layer starts enabled. Brush visibility is independent. Use
   `Wings.Reset()` after explicit seeks and track changes. The history
   samples the previous 375 ms. Reset it on a hard mute and omit that

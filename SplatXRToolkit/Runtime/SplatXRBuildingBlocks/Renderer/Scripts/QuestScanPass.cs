@@ -138,7 +138,8 @@ namespace SplatXR
                 SystemInfo.IsFormatSupported(GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormatUsage.Linear);
             if (group != null && !isolated) return false;
             var wings = isolated && group == null && brush != null ? brush.Wings : null;
-            bool ready = wings != null && wings.VisibleLimit > 0 && QuestScanProjection.Compatible(camera) &&
+            bool ready = wings != null && brushField.SurfaceOpacity > 0f && wings.VisibleLimit > 0 &&
+                QuestScanProjection.Compatible(camera) &&
                 SystemInfo.IsFormatSupported(GraphicsFormat.D16_UNorm, GraphicsFormatUsage.Render);
             // Use one complete route per frame. Keep the existing isolated
             // route for old materials and callers that did not opt in.

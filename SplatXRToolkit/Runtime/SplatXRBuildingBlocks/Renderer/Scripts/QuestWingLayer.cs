@@ -235,7 +235,7 @@ namespace SplatXR
             {
                 int batch = scan.GetInteger(BatchSize);
                 float scale = material.GetFloat(ModelScale);
-                float alpha = Opacity * Mathf.Clamp01(material.GetFloat(Transparency));
+                float alpha = Opacity * field.SurfaceOpacity * Mathf.Clamp01(material.GetFloat(Transparency));
                 var eye = scan.GetVector(Eye);
                 var quiet = scan.GetVector(Quiet);
                 if (batch < 1 || !(alpha > 0f) || !(eye.w > 0f) || quiet.w < 2f ||

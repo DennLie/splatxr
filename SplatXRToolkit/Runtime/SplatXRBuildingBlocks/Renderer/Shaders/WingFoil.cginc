@@ -85,9 +85,14 @@ SxrWingFanSection WingFanSection(float3 p, float3 q, float3 noise, float unit,
     float drive = silkDrive(a) * gain;
     float db = clamp(.333333 * (_SxrWingTicks[0].x - WingTickAt(4)), 0.0, .22);
     float4 mat, unused;
-    float3 bend = silkOffset(121, p, a, b, drive, room, mat);
-    float3 prior = silkOffset(121, p, a, b - db, drive, room, unused);
-    float3 delta = (bend - prior) / unit;
+    float3 nowBend = silkBend(121, q, a, b, mat) * unit;
+    float3 oldBend = silkBend(121, q, a, b - db, unused) * unit;
+    // Keep the exact root limit. Use a smooth shoulder only for the opening speed.
+    float limit = min(.48 * unit, max(room, 0.));
+    float now2 = dot(nowBend, nowBend), soft2 = limit * limit + 1.e-10;
+    float3 bend = nowBend * min(1., limit * rsqrt(1.e-10 + now2)) * drive;
+    float3 delta = (nowBend * rsqrt(now2 + soft2) - oldBend * rsqrt(dot(oldBend, oldBend) + soft2))
+                 * (1.25 * limit * drive / unit);
     float power = dot(delta, delta);
     float speed = sqrt(power / (power + .00045));
     float3 velocity = delta * rsqrt(power + .0023);
@@ -104,7 +109,10 @@ SxrWingFanSection WingFanSection(float3 p, float3 q, float3 noise, float unit,
     flow = flow * (.73 + .39 * noise.z) + velocity * (.49 - .74 * f);
 
     float3 axis = silkUnit(flow);
-    float3 side = silkUnit(cross(axis, float3(.13, .74, .50)));
+
+    // Taper only the transverse frame as the reference direction becomes parallel.
+    float3 side = cross(axis, float3(.13, .74, .50));
+    side *= rsqrt(max(.04, dot(side, side)));
     float3 normal = cross(axis, side);
     float sn, cs;
     sincos(phase + 1.7 * noise.y + f * (2.25 + 1.1 * noise.x), sn, cs);

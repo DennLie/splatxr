@@ -26,6 +26,17 @@ namespace SplatXR
         public Vector3 LightColor;
         public float Size;
 
+        // Store attenuation so V1 JSON without these optional controls still
+        // draws the whole surface. Game-facing properties are linear opacity.
+        [SerializeField, Range(0, 1)] private float CellFade, SparkFade, FanFade;
+        public float CellOpacity { get => 1f - CellFade; set => CellFade = 1f - value; }
+        public float SparkOpacity { get => 1f - SparkFade; set => SparkFade = 1f - value; }
+        public float FanOpacity { get => 1f - FanFade; set => FanFade = 1f - value; }
+
+        private float SurfaceFade => MotionPattern == QuestFieldPattern.VoxelWave ? CellFade :
+            MotionPattern == QuestFieldPattern.Fireworks ? SparkFade :
+            MotionPattern == QuestFieldPattern.Strings ? FanFade : 0f;
+
         public static QuestEffectMix Create(QuestFieldPattern motion = QuestFieldPattern.Off,
             QuestFieldPattern painting = QuestFieldPattern.Off)
         {
@@ -48,6 +59,7 @@ namespace SplatXR
         public bool Valid =>
             Version == 1 && (Muted & ~QuestMixMute.All) == 0 &&
             Gain(Master) && Gain(Motion) && Gain(Paint) && Gain(Light) && Gain(Hands) &&
+            Gain(CellFade) && Gain(SparkFade) && Gain(FanFade) &&
             Size >= .05f && Size <= 100f &&
             Gain(LightColor.x) && Gain(LightColor.y) && Gain(LightColor.z) &&
             Input(MotionFrom) && Input(PaintFrom) && Input(LightFrom) && Input(HandsFrom) &&
@@ -104,6 +116,8 @@ namespace SplatXR
             Vector4 a = Route(MotionFrom, music), b = Route(PaintFrom, music);
             var active = QuestSplatField.Sample(MotionPattern, anchor, beats, a, a.w,
                 Level(QuestMixMute.Motion, Motion), Size);
+            float fade = SurfaceFade;
+            if (fade > 0f) active = active.WithSurfaceOpacity(1f - fade);
             float paint = Level(QuestMixMute.Paint, Paint);
             if (paint > 0f && PaintPattern != QuestFieldPattern.Off)
             {

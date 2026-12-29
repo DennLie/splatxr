@@ -114,7 +114,8 @@ SxrWingBase SxrWingAttach(float3 p, float extent)
     float free = horizontal * _SplatFieldEye.w - _SplatQuietZone.w - extent * metres;
     b.room = max(0., free) / metres;
     float4 clip = mul(_SxrWingClip, float4(raw, 1));
-    float2 border = 1. - smoothstep(.76, 1.03, abs(clip.xy) / max(clip.w, 1.e-5));
+    float2 ndc = abs(clip.xy) / max(clip.w, 1.e-5);
+    float2 border = 1. - smoothstep(.76, 1.03, ndc);
     float edge = border.x * border.y * (1. - smoothstep(.09, .16, _SplatFieldShift.w / d2));
     float3 delta = raw - _SxrWingOrigin.xyz - _SxrWingInfluence.xyz;
     float mask = saturate(1. - dot(delta, delta) * _SxrWingInfluence.w);
@@ -128,7 +129,7 @@ SxrWingBase SxrWingAttach(float3 p, float extent)
         float3 q = (p - _SplatWingRoot.xyz) / unit;
         float4 state;
         float3 motion = silkBend(SXR_WING_ID, q, music, _SxrWingTicks[0].x, state) * (unit * scale);
-        float limit = min(.09 * d, .45 / _SplatFieldEye.w);
+        float limit = silkLimit(d, _SplatFieldEye.w, scale, ndc);
         float g = b.gain * silkDrive(music) * (.75 + .25 * max(music.x, music.w));
         motion *= g * min(1., limit * rsqrt(max(dot(motion, motion), 1.e-10)));
         float3 v = ray + motion;

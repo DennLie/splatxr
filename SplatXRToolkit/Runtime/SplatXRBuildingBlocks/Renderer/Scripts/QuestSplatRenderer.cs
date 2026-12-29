@@ -1622,11 +1622,13 @@ namespace SplatXR
                         properties.SetFloat(WingPaletteId, gameColor.Field.CustomPalette ? 1f : 0f);
                         properties.SetVector(FieldSignalId, wings.Filtered);
                     }
-                    // The live ray is limited to 0.45 world units. The sphere
-                    // intersection stays inside twice that at the guarded offset.
+                    // The sphere intersection stays within twice the live-ray cap.
+                    // Oversize the distant-room bounds before the shader ramp at
+                    // 3.18 m. Its absolute limit there is 4.5% of 80 m.
                     float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
                         Mathf.Max(model.GetColumn(1).sqrMagnitude, model.GetColumn(2).sqrMagnitude)));
-                    drawPadding += .9f * stretch / fieldEye.w;
+                    bool farWings = surface && -wings.Root.w * Mathf.Abs(materialScale) * fieldEye.w > 3f;
+                    drawPadding += (farWings ? 7.2f : .9f) * stretch / fieldEye.w;
                 }
                 GraphicsBuffer drawOrder = orders[front];
                 var painting = QuestFieldPattern.Off;

@@ -98,9 +98,17 @@ public sealed class MusicMix
   guard cannot be evaluated the renderer suppresses local motion and
   light. Other materials and external transforms remain the host's
   responsibility.
+* Set `CellOpacity` (7), `SparkOpacity` (22) and `FanOpacity` (121)
+  independently from 0 to 1 after [preparing the surface layer](SurfaceMotion.md).
+  The mix applies the selected value to the sampled field. A value of zero
+  hides only the attached geometry. Keep `Motion` above zero to animate
+  the underlying scan.
 * Save `Preset.Save()` when committing a preset, outside the render loop.
   The current format is version 1. `TryLoad` validates the version, IDs,
   levels and supported routing. Keep input JSON local and trusted.
+  Version 1 stores optional `CellFade`, `SparkFade` and `FanFade`
+  as one minus opacity. Existing presets without these fields retain full
+  opacity. Older runtimes ignore the extra fields and draw full surfaces.
 
 The optional paint writer requires Vulkan or D3D11 and compute support.
 The shared stereo projection has further restrictions. Contacts and

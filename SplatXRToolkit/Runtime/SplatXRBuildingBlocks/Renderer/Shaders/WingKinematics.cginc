@@ -14,6 +14,21 @@ float silkHeat(float4 a){return silkSat(dot(a,float4(.74,.53,.34,.23)));}
 float silkSpan(float3 p){
     return _SplatWingRoot.w > 0. ? _SplatWingRoot.w : clamp(.318*length(p),.70,27.);
 }
+// Fade out the fixed 45 cm cap only on distant scenery in large rooms.
+// Negative span is 0.318 times the reference depth, before material scale.
+// Both paths use the same head-centred projection, even in stereo.
+float silkLimit(float d, float eyeScale, float materialScale, float2 ndc)
+{
+    float normal = min(.09 * d, .45 / eyeScale);
+    float met = d * eyeScale;
+    float spanMetres = -_SplatWingRoot.w * abs(materialScale) * eyeScale;
+    float gate = smoothstep(3.18, 7.632, spanMetres);
+    gate *= smoothstep(21., 32., met);
+    gate *= 1. - smoothstep(.67, .84, max(ndc.x, ndc.y));
+    float high = min(.09 * d, (.045 * min(80., met)) / eyeScale);
+    return lerp(normal, max(normal, high), gate);
+}
+
 float silkEase(float t){t=silkSat(t);return t*t*(3.-2.*t);}
 float silkBurn(float3 q,float beat){
     // Left and right groups leave on staggered half bars. Continuous within a flower.

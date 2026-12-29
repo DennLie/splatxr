@@ -220,6 +220,20 @@ namespace SplatXR.Tests
                         Assert.Zero(gpu.SubmittedWingCount);
                         var baseImage = Capture();
                         wing.Opacity = 1;
+                        Submit(field.WithSurfaceOpacity(0f));
+                        Assert.Zero(gpu.SubmittedWingCount);
+                        Assert.Zero(Differences(baseImage, Capture()), "Surface off " + id);
+                        if (step % 4 == 2)
+                        {
+                            wing.Opacity = .25f;
+                            Submit(field);
+                            var dim = Capture();
+                            wing.Opacity = .5f;
+                            Submit(field.WithSurfaceOpacity(.5f));
+                            Assert.AreEqual(id == 7 ? 30 : 120, gpu.SubmittedWingCount);
+                            Assert.Zero(Differences(dim, Capture()), "Multiplied opacity " + id);
+                            wing.Opacity = 1;
+                        }
                         Submit(field);
                         var decorated = Capture();
                         Assert.AreEqual(id == 7 ? 30 : 120, gpu.SubmittedWingCount, "Submit " + id);

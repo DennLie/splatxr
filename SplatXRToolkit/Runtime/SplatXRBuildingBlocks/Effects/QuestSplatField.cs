@@ -91,6 +91,21 @@ namespace SplatXR
         public QuestFieldPattern Pattern { get; }
         /// <summary>Some prepared pieces will launch at the field origin.</summary>
         public bool HasEmitter { get; }
+        /// <summary>Multiplier for optional surface geometry, independent of scan motion.</summary>
+        public float SurfaceOpacity { get; }
+
+        /// <summary>Zero skips the attachment. Invalid values also hide it.</summary>
+        public QuestSplatField WithSurfaceOpacity(float opacity)
+        {
+            if (!(opacity >= 0f && opacity <= 1f)) opacity = 0f;
+            return !Active || opacity == SurfaceOpacity ? this : new QuestSplatField(this, opacity);
+        }
+
+        private QuestSplatField(in QuestSplatField source, float opacity)
+        {
+            this = source;
+            SurfaceOpacity = opacity;
+        }
 
         internal bool CustomPalette
         {
@@ -224,6 +239,7 @@ namespace SplatXR
             PaintAmount = 0f;
             Pattern = pattern;
             HasEmitter = false;
+            SurfaceOpacity = 1f;
             QuietRadius = 0f;
             Origin = new Vector4(origin.x, origin.y, origin.z, 1f / size);
             Signal = input;
@@ -299,6 +315,7 @@ namespace SplatXR
             Pattern = source.Pattern;
             QuietRadius = quiet < 0f ? source.QuietRadius : quiet;
             HasEmitter = emitter;
+            SurfaceOpacity = source.SurfaceOpacity;
             Origin = source.Origin;
             Signal = source.Signal;
             var clock = source.Clock;

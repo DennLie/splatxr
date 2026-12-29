@@ -6,6 +6,66 @@ namespace SplatXR.Tests
     public sealed class QuestMixerTests
     {
         [Test]
+        public void LegacyJsonKeepsAllSurfacesAndNewMixCarriesEachLevel()
+        {
+            const string old = "{\"Version\":1,\"MotionPattern\":121,\"Master\":1,\"Motion\":1,\"Size\":1.2}";
+            Assert.IsTrue(QuestEffectMix.TryLoad(old, out var mix));
+            Assert.AreEqual(1f, mix.CellOpacity);
+            Assert.AreEqual(1f, mix.SparkOpacity);
+            Assert.AreEqual(1f, mix.FanOpacity);
+            string start = old.Substring(0, old.Length - 1);
+            Assert.IsTrue(QuestEffectMix.TryLoad(start +
+                ",\"CellFade\":0.31,\"SparkFade\":0.74,\"FanFade\":0.57}", out mix));
+            Assert.AreEqual(.69f, mix.CellOpacity, 1e-6f);
+            Assert.AreEqual(.26f, mix.SparkOpacity, 1e-6f);
+            Assert.AreEqual(.43f, mix.FanOpacity, 1e-6f);
+            mix.CellOpacity = .5f;
+            mix.SparkOpacity = .75f;
+            mix.FanOpacity = 0f;
+            Assert.IsTrue(QuestEffectMix.TryLoad(mix.Save(), out var copy));
+            Assert.AreEqual(mix, copy);
+            foreach (var name in new[] { "CellFade", "SparkFade", "FanFade" })
+            foreach (var bad in new[] { "-0.01", "1.01" })
+                Assert.IsFalse(QuestEffectMix.TryLoad(start + ",\"" + name + "\":" + bad + "}", out _));
+            copy.CellOpacity = float.NaN;
+            Assert.IsFalse(copy.Valid);
+            mix.FanOpacity = float.PositiveInfinity;
+            Assert.IsFalse(mix.Valid);
+        }
+
+        [TestCase(7, .69f)]
+        [TestCase(22, .26f)]
+        [TestCase(121, 0f)]
+        [TestCase(15, 1f)]
+        public void FadingASurfaceKeepsItsScanItsPaintAndItsProtection(int id, float alpha)
+        {
+            var preset = QuestEffectMix.Create((QuestFieldPattern)id, QuestFieldPattern.Oil);
+            preset.CellOpacity = .69f;
+            preset.SparkOpacity = .26f;
+            preset.FanOpacity = 0;
+            Assert.IsTrue(preset.TrySample(Vector3.forward, 3.5, Vector3.one, .75f, out var sample));
+            var field = sample.Field;
+            Assert.AreEqual(alpha, field.SurfaceOpacity, 1e-6f);
+            Assert.AreEqual((QuestFieldPattern)id, field.Pattern);
+            Assert.AreEqual(1f, field.Clock.z);
+            Assert.AreEqual(2f, field.QuietRadius);
+            var custom = field.WithPalette(Vector3.up, Vector3.down).WithEmitter()
+                .WithInfluence(Vector3.right, 10f).WithQuietZone(2.5f)
+                .WithPainting(QuestFieldPattern.Impression, Vector3.one, .5f);
+            Assert.AreEqual(alpha, custom.SurfaceOpacity, 1e-6f);
+            Assert.AreEqual(2.5f, custom.QuietRadius);
+            Assert.AreEqual(QuestFieldPattern.Impression, custom.Painting);
+            var dim = custom.WithSurfaceOpacity(.25f);
+            Assert.AreEqual(.25f, dim.SurfaceOpacity);
+            Assert.AreEqual(custom.Clock, dim.Clock);
+            Assert.AreEqual(custom.PaintSignal, dim.PaintSignal);
+            Assert.AreEqual(custom.Influence, dim.Influence);
+            Assert.AreEqual(custom.QuietRadius, dim.QuietRadius);
+            Assert.AreEqual(0f, dim.WithSurfaceOpacity(float.NaN).SurfaceOpacity);
+            Assert.AreEqual(0f, dim.WithSurfaceOpacity(2f).SurfaceOpacity);
+        }
+
+        [Test]
         public void AGameCanSaveTheSameMixItUsesForRendering()
         {
             var mix = typeof(QuestSplatField).Assembly.GetType("SplatXR.QuestEffectMix");

@@ -612,6 +612,9 @@ SplatField EvaluateField(float3 p, float extent)
             // Keep room motion out of the near field. At the limit the angular
             // change of a ray stays below 0.091 radians before local hits.
             float limit = min(.09 * dist, .45 / _SplatFieldEye.w);
+#if defined(SXR_WING_PROGRAM)
+            if (sail) limit = silkLimit(dist, _SplatFieldEye.w, _ScaleFactor, ndc);
+#endif
             float gain = level * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
             float3 v = ray + gain * d;
             float invLength = rsqrt(max(dot(v, v), 1.0e-12));
