@@ -123,6 +123,7 @@ namespace SplatXR
             name => "SPLATXR_FIELD_" + name.ToUpperInvariant());
         internal static readonly int WingPaletteId = Shader.PropertyToID("_SplatWingUsePalette");
         private static readonly int WingRootId = Shader.PropertyToID("_SplatWingRoot");
+        private static readonly int MotionGridId = Shader.PropertyToID("_SplatMotionGrid");
         private static readonly int FieldOriginId = Shader.PropertyToID("_SplatFieldOrigin");
         private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
         private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");
@@ -980,6 +981,7 @@ namespace SplatXR
         {
             properties.SetVector(WingRootId, Vector4.zero);
             properties.SetVector(FieldOriginId, field.Origin);
+            properties.SetVector(MotionGridId, field.MotionGrid);
             properties.SetVector(FieldSignalId, field.Signal);
             properties.SetVector(FieldClockId, field.Clock);
             properties.SetVector(FieldCoolId, field.Cool);
@@ -1628,7 +1630,10 @@ namespace SplatXR
                     float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
                         Mathf.Max(model.GetColumn(1).sqrMagnitude, model.GetColumn(2).sqrMagnitude)));
                     bool farWings = surface && -wings.Root.w * Mathf.Abs(materialScale) * fieldEye.w > 3f;
-                    drawPadding += (farWings ? 7.2f : .9f) * stretch / fieldEye.w;
+                    // A scene-calibrated field can use 3% of 80 m before
+                    // attenuation. Double this raw bound for the sort sphere.
+                    float roomBound = gameColor.Field.MotionGrid.y > 0f ? 4.8f : .9f;
+                    drawPadding += (farWings ? 7.2f : roomBound) * stretch / fieldEye.w;
                 }
                 GraphicsBuffer drawOrder = orders[front];
                 var painting = QuestFieldPattern.Off;

@@ -107,6 +107,24 @@ namespace SplatXR
             SurfaceOpacity = opacity;
         }
 
+        // xy = optional inverse movement scale and normalized room weight.
+        // Keep Origin.w for paint, flying pieces, and lighting.
+        internal readonly Vector4 MotionGrid;
+
+        internal QuestSplatField WithMotionGrid(float size, float room)
+        {
+            if (Pattern == QuestFieldPattern.Off || IsPainting(Pattern) || IsPassage ||
+                Pattern == QuestFieldPattern.VoxelWave || Pattern == QuestFieldPattern.Fireworks ||
+                Pattern == QuestFieldPattern.Strings) return this;
+            return new QuestSplatField(this, new Vector4(1f / size, room, 0f, 0f));
+        }
+
+        private QuestSplatField(in QuestSplatField source, Vector4 grid)
+        {
+            this = source;
+            MotionGrid = grid;
+        }
+
         internal bool CustomPalette
         {
             get
@@ -240,6 +258,7 @@ namespace SplatXR
             Pattern = pattern;
             HasEmitter = false;
             SurfaceOpacity = 1f;
+            MotionGrid = default;
             QuietRadius = 0f;
             Origin = new Vector4(origin.x, origin.y, origin.z, 1f / size);
             Signal = input;
@@ -316,6 +335,7 @@ namespace SplatXR
             QuietRadius = quiet < 0f ? source.QuietRadius : quiet;
             HasEmitter = emitter;
             SurfaceOpacity = source.SurfaceOpacity;
+            MotionGrid = source.MotionGrid;
             Origin = source.Origin;
             Signal = source.Signal;
             var clock = source.Clock;

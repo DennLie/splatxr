@@ -14,6 +14,8 @@ float4x4 _SplatFieldClip;
 float4 _SplatFieldShift;  // Current minus sorting eye, squared length in w. Zero for a fresh order.
 float4 _SplatQuietZone;   // Unit world up in scan space, protected horizontal radius in metres
 
+float4 _SplatMotionGrid;  // Optional inverse motion scale and fixed room blend, zw reserved
+
 #include "WingKinematics.cginc"
 
 // This is a cylinder about the live cyclopean position, including behind
@@ -554,7 +556,8 @@ SplatField EvaluateField(float3 p, float extent)
     float motionAmount = amount * (1.0 - f.quiet);
     UNITY_BRANCH if (motionAmount > 0.0)
     {
-        float invSize = _SplatFieldOrigin.w;
+        float invSize = _SplatMotionGrid.x > 0.0 ? _SplatMotionGrid.x : _SplatFieldOrigin.w;
+        float room = saturate(_SplatMotionGrid.y);
 #if defined(SXR_WING_PROGRAM)
         // The detached patch and the packed splat use one normalized rest space.
         // Fall back to the original field when the caller supplied no surface.
@@ -615,7 +618,17 @@ SplatField EvaluateField(float3 p, float extent)
 #if defined(SXR_WING_PROGRAM)
             if (sail) limit = silkLimit(dist, _SplatFieldEye.w, _ScaleFactor, ndc);
 #endif
-            float gain = level * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
+            // The grid is anchored in scan space. Only the envelope depends
+            // on depth. Preserve the old maximum through 21 m and at the edges.
+            UNITY_BRANCH if (room > 0.0)
+            {
+                float ramp = room * smoothstep(21.0, 32.0, metres) *
+                    (1.0 - smoothstep(.67, .84, max(ndc.x, ndc.y)));
+                float cap = .03 * min(metres, 80.0) / _SplatFieldEye.w;
+                limit = lerp(limit, max(limit, cap), ramp);
+            }
+            float roomGain = 1.0 - .25 * room;
+            float gain = level * roomGain * min(1.0, limit * rsqrt(max(dot(d, d), 1.0e-10)));
             float3 v = ray + gain * d;
             float invLength = rsqrt(max(dot(v, v), 1.0e-12));
             f.movedUnit = v * invLength;
@@ -636,7 +649,7 @@ SplatField EvaluateField(float3 p, float extent)
             f.dx = shape.dx * gain;
             f.dy = shape.dy * gain;
             f.dz = shape.dz * gain;
-            f.shrink = shape.shrink * response * border * (1.0 - f.quiet);
+            f.shrink = shape.shrink * response * border * (1.0 - f.quiet) * roomGain;
             if (_SplatQuietZone.w > 0.0)
                 f.offset *= min(1.0, f.clearance * rsqrt(dot(f.offset, f.offset) + 1e-14) / _SplatFieldEye.w);
         }

@@ -103,6 +103,24 @@ public sealed class MusicMix
   The mix applies the selected value to the sampled field. A value of zero
   hides only the attached geometry. Keep `Motion` above zero to animate
   the underlying scan.
+* To tune the scale of a motion pattern on a large location, call
+  `Preset.TrySetMotionGrid(registeredDepth, ratio)` once per scene change
+  or slider edit. Pass the fixed distance from the registered start to
+  the pivot in scan units after material scale. Use zero for single objects.
+  The user ratio ranges from 0.25 to 4. A rejected edit leaves the mix
+  intact. For the PC settings use `Size = 1.2f` and ratio 1 as the default.
+  The three attached surface programs have their own registration.
+* The resulting optional `MotionSize` (0 inherits Size) and `RoomWeight`
+  (0 through 1) travel with the preset. Set both to zero to clear the
+  override. Reapply the grid on a different scan. Existing JSON without
+  these values keeps the original motion. Light, paint, prepared fragments,
+  local contacts and quiet radius retain their own scale.
+* Between 10 and 24 scan units the automatic grid blends toward 20% of
+  registered depth, capped at 15 before the ratio. This also reduces the
+  geometric gain by up to 25%. Beyond 21 world metres the displacement cap
+  can increase toward 3% of depth up to 80 m. The extra range fades near
+  either axis of the shared view boundary. Only the cap follows the live
+  eye. The grid and song position stay fixed when the viewer steps closer.
 * Save `Preset.Save()` when committing a preset, outside the render loop.
   The current format is version 1. `TryLoad` validates the version, IDs,
   levels and supported routing. Keep input JSON local and trusted.

@@ -26,6 +26,31 @@ namespace SplatXR
         public Vector3 LightColor;
         public float Size;
 
+        /// <summary>
+        /// Optional movement-only size in scan units. Zero inherits Size.
+        /// RoomWeight is the fixed blend for distant locations. Never use live eye depth.
+        /// </summary>
+        public float MotionSize;
+        [Range(0, 1)] public float RoomWeight;
+
+        /// <summary>
+        /// Set the grid once from the registered pivot depth. Use zero for
+        /// individual objects. The ratio is a separate user control (25–400%).
+        /// No position, time, pigment, light or comfort settings are changed.
+        /// </summary>
+        public bool TrySetMotionGrid(float registeredDepth, float ratio = 1f)
+        {
+            if (!(registeredDepth >= 0f && float.IsFinite(registeredDepth)) ||
+                !(ratio >= .25f && ratio <= 4f) || !(Size >= .05f && Size <= 100f)) return false;
+            float w = Mathf.SmoothStep(0f, 1f, (registeredDepth - 10f) / 14f);
+            float target = Mathf.Max(Size, Mathf.Min(15f, .2f * registeredDepth));
+            float size = ratio * Mathf.Lerp(Size, target, w);
+            if (!(size >= .05f && size <= 100f)) return false;
+            MotionSize = size;
+            RoomWeight = w;
+            return true;
+        }
+
         // Store attenuation so V1 JSON without these optional controls still
         // draws the whole surface. Game-facing properties are linear opacity.
         [SerializeField, Range(0, 1)] private float CellFade, SparkFade, FanFade;
@@ -60,7 +85,8 @@ namespace SplatXR
             Version == 1 && (Muted & ~QuestMixMute.All) == 0 &&
             Gain(Master) && Gain(Motion) && Gain(Paint) && Gain(Light) && Gain(Hands) &&
             Gain(CellFade) && Gain(SparkFade) && Gain(FanFade) &&
-            Size >= .05f && Size <= 100f &&
+            Size >= .05f && Size <= 100f && Gain(RoomWeight) &&
+            (MotionSize == 0f ? RoomWeight == 0f : MotionSize >= .05f && MotionSize <= 100f) &&
             Gain(LightColor.x) && Gain(LightColor.y) && Gain(LightColor.z) &&
             Input(MotionFrom) && Input(PaintFrom) && Input(LightFrom) && Input(HandsFrom) &&
             Lighting >= QuestMixLight.Off && Lighting <= QuestMixLight.Sweep &&
@@ -116,6 +142,7 @@ namespace SplatXR
             Vector4 a = Route(MotionFrom, music), b = Route(PaintFrom, music);
             var active = QuestSplatField.Sample(MotionPattern, anchor, beats, a, a.w,
                 Level(QuestMixMute.Motion, Motion), Size);
+            if (MotionSize > 0f) active = active.WithMotionGrid(MotionSize, RoomWeight);
             float fade = SurfaceFade;
             if (fade > 0f) active = active.WithSurfaceOpacity(1f - fade);
             float paint = Level(QuestMixMute.Paint, Paint);

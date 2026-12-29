@@ -65,6 +65,94 @@ namespace SplatXR.Tests
             Assert.AreEqual(0f, dim.WithSurfaceOpacity(2f).SurfaceOpacity);
         }
 
+        [TestCase(0f, 1f, 1.2f, 0f)]
+        [TestCase(10f, .25f, .3f, 0f)]
+        [TestCase(17f, 1f, 2.3f, .5f)]
+        [TestCase(46f, .25f, 2.3f, 1f)]
+        [TestCase(74f, 4f, 59.2f, 1f)]
+        [TestCase(1000f, 2f, 30f, 1f)]
+        public void MotionGridDoesNotScalePaintLightOrHands(float depth, float ratio, float size, float room)
+        {
+            var mix = QuestEffectMix.Create((QuestFieldPattern)141, QuestFieldPattern.Oil);
+            mix.Size = 1.2f;
+            mix.Lighting = QuestMixLight.Sweep;
+            Assert.IsTrue(mix.TrySample(Vector3.forward, 3.25, Vector3.one, .8f, out var baseline));
+            Assert.IsTrue(mix.TrySetMotionGrid(depth, ratio));
+            Assert.AreEqual(size, mix.MotionSize, 1e-5f);
+            Assert.AreEqual(room, mix.RoomWeight, 1e-6f);
+            Assert.IsTrue(QuestEffectMix.TryLoad(mix.Save(), out var saved));
+            Assert.AreEqual(mix, saved);
+            Assert.IsTrue(saved.TrySample(Vector3.forward, 3.25, Vector3.one, .8f, out var actual));
+            Assert.AreEqual(baseline.Field.Origin, actual.Field.Origin);
+            Assert.AreEqual(baseline.Field.PaintSignal, actual.Field.PaintSignal);
+            Assert.AreEqual(baseline.Wave, actual.Wave);
+            Assert.AreEqual(baseline.HandGain, actual.HandGain);
+            Assert.AreEqual(2f, actual.Field.QuietRadius);
+            var custom = actual.Field.WithInfluence(Vector3.right, 10f).WithQuietZone(2.5f)
+                .WithPalette(Vector3.up, Vector3.down).WithSurfaceOpacity(.6f)
+                .WithEmitter().WithPainting(QuestFieldPattern.Impression, Vector3.up, .7f);
+            var grid = custom.MotionGrid;
+            Assert.AreEqual(1f / size, grid.x, 1e-5f);
+            Assert.AreEqual(room, grid.y);
+            Assert.AreEqual(0f, grid.z + grid.w);
+            var block = new MaterialPropertyBlock();
+            QuestSplatRenderer.SetFieldFrame(block, custom, Vector4.one, Matrix4x4.identity);
+            Assert.AreEqual(grid, block.GetVector("_SplatMotionGrid"));
+            QuestSplatRenderer.SetFieldFrame(block, baseline.Field, Vector4.one, Matrix4x4.identity);
+            Assert.AreEqual(Vector4.zero, block.GetVector("_SplatMotionGrid"));
+            // A silent, paint-only frame cannot inherit the movement override.
+            Assert.IsTrue(saved.TrySample(Vector3.forward, 2, Vector3.zero, 0, out var silent));
+            Assert.AreEqual(QuestFieldPattern.Oil, silent.Field.Pattern);
+            Assert.AreEqual(Vector4.zero, silent.Field.MotionGrid);
+        }
+
+        [TestCase(7)]
+        [TestCase(22)]
+        [TestCase(121)]
+        public void SurfaceProgramsKeepTheirOwnScanRegistration(int id)
+        {
+            var mix = QuestEffectMix.Create((QuestFieldPattern)id, QuestFieldPattern.Oil);
+            Assert.IsTrue(mix.TrySetMotionGrid(74f, 4f));
+            Assert.IsTrue(mix.TrySample(Vector3.zero, 14, Vector3.one, 1f, out var sample));
+            Assert.AreEqual(Vector4.zero, sample.Field.MotionGrid);
+        }
+
+        [Test]
+        public void LegacyGridAndMalformedOverrides()
+        {
+            const string legacy = "{\"Version\":1,\"MotionPattern\":58,\"Master\":1,\"Motion\":1,\"Size\":1.2}";
+            Assert.IsTrue(QuestEffectMix.TryLoad(legacy, out var mix));
+            Assert.IsTrue(mix.TrySample(Vector3.zero, 2.25, Vector3.one, 1, out var baseline));
+            Assert.AreEqual(Vector4.zero, baseline.Field.MotionGrid);
+            Assert.IsTrue(mix.TrySetMotionGrid(46f));
+            var before = mix;
+            foreach (float bad in new[] { -1f, float.NaN, float.PositiveInfinity })
+            {
+                Assert.IsFalse(mix.TrySetMotionGrid(bad));
+                Assert.IsFalse(mix.TrySetMotionGrid(3f, bad));
+                Assert.AreEqual(before, mix);
+            }
+            Assert.IsFalse(mix.TrySetMotionGrid(46f, 4.1f));
+            Assert.IsFalse(mix.TrySetMotionGrid(46f, .24f));
+            Assert.AreEqual(before, mix);
+            foreach (float invalid in new[] { -.1f, .04f, 101f, float.NaN, float.PositiveInfinity })
+            {
+                mix = before;
+                mix.MotionSize = invalid;
+                Assert.IsFalse(mix.Valid);
+            }
+            mix = before;
+            mix.MotionSize = 0f;
+            Assert.IsFalse(mix.Valid);
+            mix.RoomWeight = 0f;
+            Assert.IsTrue(mix.Valid);
+            mix = before;
+            mix.RoomWeight = float.NaN;
+            Assert.IsFalse(mix.Valid);
+            mix.RoomWeight = 1.01f;
+            Assert.IsFalse(mix.Valid);
+        }
+
         [Test]
         public void AGameCanSaveTheSameMixItUsesForRendering()
         {
