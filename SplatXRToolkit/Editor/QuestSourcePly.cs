@@ -14,7 +14,7 @@ namespace SplatXR
 
         internal static int Read(Stream stream, Action<int> begin,
             Action<Vector3, Vector3, float, Vector3, Quaternion> add, Action<string> warning = null,
-            Action<int, float[]> harmonics = null)
+            Action<int, float[]> harmonics = null, Action<int, string> sogSidecar = null)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             if (begin == null) throw new ArgumentNullException(nameof(begin));
@@ -25,7 +25,8 @@ namespace SplatXR
 
             stream.Position = 0;
             var fields = new Dictionary<string, (int offset, string type)>(StringComparer.Ordinal);
-            int count = Header(stream, fields, out int stride, out bool extraSH);
+            int count = Header(stream, fields, out int stride, out bool extraSH,
+                sogSidecar != null, out string sogId);
             Field Require(string name)
             {
                 if (!fields.TryGetValue(name, out var field))
@@ -45,6 +46,8 @@ namespace SplatXR
             long required = (long)count * stride, available = stream.Length - stream.Position;
             if (available < required)
                 throw new InvalidDataException($"Truncated PLY vertex data. Expected {required} bytes, found {available}.");
+            if (sogId != null && (extraSH || linear || stride != 56 || available != required))
+                throw new InvalidDataException("A SOG sidecar requires the original DC-only PLY from SogToPly.");
             Field[] rest = null;
             float[] coefficients = null;
             if (harmonics != null && extraSH)
@@ -113,6 +116,7 @@ namespace SplatXR
                     }
                 }
             }
+            if (sogId != null) sogSidecar(count, sogId);
             if (warning != null && (clamped > 0 || extraSH))
             {
                 string text = clamped > 0 ? $"Clamped {clamped} opacity_linear values to [0, 1]." : "";
@@ -159,7 +163,7 @@ namespace SplatXR
         }
 
         private static int Header(Stream stream, Dictionary<string, (int offset, string type)> fields,
-            out int stride, out bool extraSH)
+            out int stride, out bool extraSH, bool readSidecar, out string sogId)
         {
             // A text reader may consume the beginning of the binary payload.
             var line = new StringBuilder();
@@ -168,6 +172,7 @@ namespace SplatXR
             string element = null;
             stride = 0;
             extraSH = false;
+            sogId = null;
             for (int number = 1; ; ++number)
             {
                 line.Clear();
@@ -183,6 +188,13 @@ namespace SplatXR
                 if (number == 1)
                 {
                     if (words.Length != 1 || words[0] != "ply") throw new InvalidDataException("Invalid PLY signature.");
+                    continue;
+                }
+                if (readSidecar && words.Length >= 2 && words[0] == "obj_info" && words[1] == "SplatXR-SOGSH")
+                {
+                    if (sogId != null || words.Length != 4 || words[2] != "1" || words[3].Length != 64)
+                        throw new InvalidDataException("Invalid or duplicate SOG sidecar declaration.");
+                    sogId = words[3];
                     continue;
                 }
                 if (words.Length == 0 || words[0] == "comment" || words[0] == "obj_info") continue;

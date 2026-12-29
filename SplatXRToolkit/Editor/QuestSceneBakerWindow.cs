@@ -30,7 +30,7 @@ namespace SplatXR
         {
             EditorGUILayout.LabelField($"Source files ({inputs.Count})", EditorStyles.boldLabel);
             Rect drop = GUILayoutUtility.GetRect(0, 40, GUILayout.ExpandWidth(true));
-            GUI.Box(drop, "Drop .ply, .splat, .csv or .bytes files and folders here");
+            GUI.Box(drop, "Drop .ply, .splat, .csv, .bytes, .tb29, .tbsh or folders");
             var e = Event.current;
             if (drop.Contains(e.mousePosition) && (e.type == EventType.DragUpdated || e.type == EventType.DragPerform))
             {
@@ -46,7 +46,7 @@ namespace SplatXR
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Add File"))
                 AddPaths(EditorUtility.OpenFilePanelWithFilters("Add splat file", "",
-                    new[] { "Splat data", "ply,splat,csv,bytes" }));
+                    new[] { "Splat data", "ply,splat,csv,bytes,tb29,tbsh" }));
             if (GUILayout.Button(new GUIContent("Add Folder", "Include supported files in this folder only.")))
                 AddPaths(EditorUtility.OpenFolderPanel("Add splat folder", "", ""));
             if (GUILayout.Button("Clear"))
@@ -64,10 +64,13 @@ namespace SplatXR
                 "Reduce the priority of large, sparse cells when baking local detail. Rebuild matching views after a change."),
                 balanceCellSize);
             directionalColors = EditorGUILayout.Toggle(new GUIContent("Directional Colors",
-                "Add a matching .sxrh companion for raw Gaussian PLY with 9, 24 or 45 f_rest_* fields."), directionalColors);
+                "Bake a .sxrh from .tbsh, PLY f_rest_* fields or the .sogsh file declared by SogToPly."), directionalColors);
             if (directionalColors) EditorGUILayout.HelpBox(
-                "Raw PLY only. Other inputs keep their base colors. Enable Directional Colors on the scene library to use the extra file.",
+                "Select a .tbsh or a raw PLY. Keep a declared .sogsh beside its PLY. " +
+                "Enable Directional Colors on the scene library to use the baked .sxrh.",
                 MessageType.Info);
+            else if (inputs.Exists(p => string.Equals(Path.GetExtension(p), ".tbsh", StringComparison.OrdinalIgnoreCase)))
+                EditorGUILayout.HelpBox("Enable Directional Colors to include the embedded .tbsh palette.", MessageType.Warning);
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Output Folder", GUILayout.Width(110)))
             {
@@ -137,7 +140,8 @@ namespace SplatXR
         internal static bool Supported(string path)
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
-            return ext == ".ply" || ext == ".splat" || ext == ".csv" || ext == ".bytes";
+            return ext == ".ply" || ext == ".splat" || ext == ".csv" || ext == ".bytes" ||
+                ext == ".tb29" || ext == ".tbsh";
         }
 
         internal static bool OutputAllowed(string folder, string project)

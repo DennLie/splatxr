@@ -7,9 +7,9 @@ namespace SplatXR.Tests
     public class QuestSceneBakerWindowTests
     {
         [Test]
-        public void OnlyTheFourSourceFormatsAreAccepted()
+        public void AcceptsDocumentedSourceFormats()
         {
-            foreach (string ext in new[] { ".PLY", ".splat", ".Csv", ".bytes" })
+            foreach (string ext in new[] { ".PLY", ".splat", ".Csv", ".bytes", ".TB29", ".TbSh" })
                 Assert.IsTrue(QuestSceneBakerWindow.Supported("source" + ext));
             Assert.IsFalse(QuestSceneBakerWindow.Supported("source.sxrq"));
             Assert.IsFalse(QuestSceneBakerWindow.Supported("source.ply.meta"));

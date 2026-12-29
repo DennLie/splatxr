@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import stat
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -93,6 +94,190 @@ class ConversionTests(unittest.TestCase):
     def read_rows(self):
         payload = self.out.read_bytes().split(b"end_header\n", 1)[1]
         return np.frombuffer(payload, "<f4").reshape(-1, 14)
+
+    @property
+    def side(self):
+        return self.out.with_suffix(".sogsh")
+
+    def check_side(self, expected, labels):
+        ply = self.out.read_bytes()
+        data = self.side.read_bytes()
+        k = self.info["shN"]["count"]
+        bands = self.info["shN"]["bands"]
+        n = len(labels)
+        self.assertEqual(len(data), 64 + k * 180 + n * 2)
+        self.assertEqual(struct.unpack_from("<8sIIIIQ", data), (b"SXRSOGSH", 1, n, k, bands, len(ply)))
+        self.assertEqual(data[32:64], hashlib.sha256(ply).digest())
+        pin = hashlib.sha256(data[:24] + data[64:]).hexdigest()
+        marker = f"obj_info SplatXR-SOGSH 1 {pin}\n".encode()
+        self.assertEqual(ply.count(marker), 1)
+        self.assertNotIn(b"f_rest", ply)
+        got = np.frombuffer(data, "<f4", offset=64, count=k*45).reshape(k, 3, 15)
+        width = (bands+1)**2 - 1
+        np.testing.assert_array_equal(got[:, :, :width], expected.transpose(0, 2, 1))
+        self.assertTrue((got[:, :, width:] == 0).all())
+        self.assertEqual(data[64 + k * 180:], np.asarray(labels, "<u2").tobytes())
+        return ply.replace(marker, b"")
+
+    def test_sidecar_all_degrees_partial_palette_padding_and_dc_identity(self):
+        for bands in (1, 2, 3):
+            with self.subTest(bands=bands):
+                self.info["count"] = 3
+                ids = [256, 63, 64]
+                table = self.profile(bands, 257, [*ids, 65535])
+                table[:] = np.random.default_rng(bands).integers(0, 256, table.shape, dtype="u1")
+                self.layer("centroids", table)
+                self.info["shN"]["codebook"] = [(j-192)/64 for j in range(256)]
+                self.meta()
+                self.archive()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    self.assertEqual(sog.convert(self.bundle, self.out, sh_sidecar=True), 3)
+                entries = table.reshape(-1, (bands+1)**2-1, 3)[:257]
+                dc = self.check_side((entries.astype("f4")-192)/64, ids)
+                side = self.side.read_bytes()
+                self.side.unlink()
+                self.out.unlink()
+                with self.assertWarnsRegex(UserWarning, "higher-order"):
+                    sog.convert(self.src, self.out)
+                self.assertEqual(self.out.read_bytes(), dc)
+                self.assertFalse(self.side.exists())
+                self.out.unlink()
+                with redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(sog.main([str(self.manifest), str(self.out), "--sh-sidecar"]), 0)
+                self.assertIn(".sogsh", log.getvalue())
+                self.assertEqual(self.side.read_bytes(), side)
+                self.out.unlink()
+                self.side.unlink()
+
+    def test_sidecar_last_label_crosses_batch_boundary(self):
+        n = 65537
+        self.info["count"] = n
+        table = self.profile(3, 65536)
+        table[-1, -1] = [255, 31, 79]
+        self.layer("centroids", table)
+        data = np.full((257, 256, 4), [128, 128, 128, 252], dtype="u1")
+        for key in ("high", "low", "s", "c", "q"):
+            self.layer(key, data)
+        data[:, :, :2] = 0
+        data[256, 0, :2] = 255
+        self.layer("labels", data)
+        self.assertEqual(sog.convert(self.src, self.out, sh_sidecar=True), n)
+        indices = np.zeros(n, dtype="<u2")
+        indices[-1] = 65535
+        self.check_side(table.reshape(65536, 15, 3).astype("f4") / 64, indices)
+
+    def test_sidecar_binds_changed_sh_even_with_identical_dc(self):
+        table = self.profile()
+        sog.convert(self.src, self.out, sh_sidecar=True)
+        before, data = self.out.read_bytes(), self.side.read_bytes()
+        self.out.unlink()
+        self.side.unlink()
+        table[0, 1] = [1, 2, 3]
+        self.layer("centroids", table)
+        sog.convert(self.src, self.out, sh_sidecar=True)
+        after = self.out.read_bytes()
+        self.assertEqual(before.split(b"end_header\n")[1], after.split(b"end_header\n")[1])
+        self.assertNotEqual(before, after)
+        self.assertNotEqual(data[32:64], self.side.read_bytes()[32:64])
+
+    def test_sidecar_requires_sh_and_excludes_camera(self):
+        with self.assertRaisesRegex(ValueError, "requires higher-order"):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.profile()
+        with self.assertRaises(ValueError):
+            sog.convert(self.src, self.out, sh_camera=[1, 2, 3], sh_sidecar=True)
+        for bad in (1, "yes", None, self.side):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sog.convert(self.src, self.out, sh_sidecar=bad)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            sog.main([str(self.src), str(self.out), "--sh-sidecar", "--sh-camera", "1", "2", "3"])
+        self.assertEqual(exc.exception.code, 2)
+        self.clean()
+        self.assertFalse(self.side.exists())
+
+    def test_sidecar_rejects_bad_label_unusable_palette_and_long_header(self):
+        self.profile(count=2, labels=[0, 0, 0, 2])
+        with self.assertRaisesRegex(ValueError, "SH label"):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        table = self.profile(count=2)
+        # A bad coefficient in an unused but declared entry also fails.
+        table[0, 5, 0] = 5
+        self.layer("centroids", table)
+        self.info["shN"]["codebook"][5] = -128
+        self.meta()
+        with self.assertRaisesRegex(ValueError, "127"):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.profile()
+        credit = "x" * (65536 - len(sog.header(4, ["x"])))
+        with self.assertRaisesRegex(ValueError, "header"):
+            sog.convert(self.src, self.out, credits=[credit], sh_sidecar=True)
+        self.clean()
+        self.assertFalse(self.side.exists())
+
+    def test_sidecar_refuses_overwrite_and_cleans_failed_staging(self):
+        self.profile()
+        self.side.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.assertEqual(self.side.read_bytes(), b"keep")
+        self.clean()
+        self.side.unlink()
+        with patch.object(sog, "write_sidecar", side_effect=OSError("full")), self.assertRaises(OSError):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.clean()
+        self.assertFalse(self.side.exists())
+
+    def test_sidecar_keeps_input_and_decoder_checks(self):
+        self.profile()
+        for field, value in [("version", 1), ("model", "2dgs"), ("count", True)]:
+            self.manifest.write_text(json.dumps({**self.info, field: value}), encoding="utf-8")
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                sog.convert(self.src, self.out, sh_sidecar=True)
+        self.meta()
+        with patch.object(sog.features, "version", return_value="1.3.1"), patch.object(sog.Image, "open") as opened:
+            with self.assertRaisesRegex(ValueError, "libwebp"):
+                sog.convert(self.src, self.out, sh_sidecar=True)
+            opened.assert_not_called()
+        self.layer("labels", [[0, 0, 0]] * 4, lossless=False)
+        with self.assertRaisesRegex(ValueError, "lossless"):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.info["shN"]["files"][0] = "../other.webp"
+        self.meta()
+        with self.assertRaisesRegex(ValueError, "filename"):
+            sog.convert(self.src, self.out, sh_sidecar=True)
+        self.clean()
+        self.assertFalse(self.side.exists())
+
+    def test_sidecar_credit_cannot_make_a_declaration(self):
+        self.profile()
+        credit = "obj_info SplatXR-SOGSH 1 " + "a" * 64
+        sog.convert(self.src, self.out, credits=[credit], sh_sidecar=True)
+        header = self.out.read_bytes().split(b"end_header\n", 1)[0].splitlines()
+        self.assertEqual(sum(line.startswith(b"obj_info ") for line in header), 1)
+        self.assertIn(b"comment " + credit.encode(), header)
+
+    def test_sidecar_late_collisions_preserve_new_files(self):
+        self.profile()
+        publish = sog.publish
+        for conflict, replace in [(self.side, False), (self.out, False), (self.out, True)]:
+            with self.subTest(conflict=conflict, replace=replace):
+                def race(temp, target):
+                    if target == conflict:
+                        if replace:
+                            self.side.unlink()
+                            self.side.write_bytes(b"replacement")
+                        target.write_bytes(b"other")
+                    publish(temp, target)
+                with patch.object(sog, "publish", race), self.assertRaises(FileExistsError):
+                    sog.convert(self.src, self.out, sh_sidecar=True)
+                self.assertEqual(conflict.read_bytes(), b"other")
+                conflict.unlink()
+                if replace:
+                    self.assertEqual(self.side.read_bytes(), b"replacement")
+                    self.side.unlink()
+                self.clean()
+                self.assertFalse(self.side.exists())
 
     def test_manifest_directory_and_zip_match(self):
         (self.src / "ATTRIBUTION.txt").write_text("Author \u2014 Source\nLicense\n", encoding="utf-8")

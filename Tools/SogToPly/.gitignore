@@ -4,3 +4,6 @@ __pycache__/
 *.part
 *.ply
 *.sog
+*.sogsh
+*.tb29
+*.tbsh

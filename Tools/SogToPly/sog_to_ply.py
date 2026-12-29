@@ -1,6 +1,7 @@
 """Offline SOG v2 to uncompressed Gaussian PLY for SplatXR Quest Scene Prepare."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import io
 import json
 import math
@@ -9,9 +10,10 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
+import struct
 import sys
 import tempfile
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 import warnings
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 from zlib import error as ZlibError
@@ -191,7 +193,7 @@ def dc_basis(unit, count):
 
 
 class ShProfile(NamedTuple):
-    camera: np.ndarray
+    camera: Optional[np.ndarray]
     codebook: np.ndarray
     centroids: np.ndarray
     labels: np.ndarray
@@ -218,17 +220,18 @@ class ShProfile(NamedTuple):
         rows[:, 3:6] = dc
 
 
-def layers(meta, read, n, max_texels, sh_camera=None):
+def layers(meta, read, n, max_texels, sh_camera=None, sh_sidecar=False):
     model = meta.get("model", "default")
     require(model != "2dgs", "Unsupported 2dgs model. This converter expects 3D Gaussian splats.")
     require(model in ("default", "antialiased"), f"Unsupported SOG model: {model!r}.")
     if model == "antialiased":
-        warnings.warn("The antialiased training mode is not retained in PLY. "
+        warnings.warn("Conversion omits the antialiased training mode. "
                       "Gaussian coverage and brightness may differ.", UserWarning, stacklevel=3)
     names = {}
     seen = set()
     has_sh = meta.get("shN") is not None
     require(sh_camera is None or has_sh, "--sh-camera requires higher-order SH data (shN).")
+    require(not sh_sidecar or has_sh, "--sh-sidecar requires higher-order SH data (shN).")
     profile = None
     groups = {"means": 2, "scales": 1, "quats": 1, "sh0": 1}
     if has_sh:
@@ -265,10 +268,10 @@ def layers(meta, read, n, max_texels, sh_camera=None):
         width = 64 * coeffs
         rows = (entries + 63) // 64
         table, _ = texture(read, names["shN"][0], 3, width * rows, max_texels, width=width)
-        if sh_camera is not None:
+        if sh_camera is not None or sh_sidecar:
             # Copy out the used palette and release any large texture padding.
             centroids = table[:entries * coeffs].reshape(entries, coeffs, 3).copy()
-            profile = ShProfile(sh_camera, book, centroids, np.empty(n, dtype="u2"))
+            profile = ShProfile(sh_camera, book, centroids, np.empty(n, dtype="<u2"))
         del table
         labels, _ = texture(read, names["shN"][1], 3, n, max_texels, shape=shape)
         # The first n texels hold little-endian 16-bit labels in red and green.
@@ -310,8 +313,10 @@ def quaternion(q, start):
     return result
 
 
-def header(n, credits, sh_camera=None):
+def header(n, credits, sh_camera=None, sh_id=None):
     lines = ["ply", "format binary_little_endian 1.0"]
+    if sh_id is not None:
+        lines.append(f"obj_info SplatXR-SOGSH 1 {sh_id}")
     for credit in credits:
         require(isinstance(credit, str) and credit.isprintable(), "Credits must be single printable lines.")
         lines.append("comment " + credit.replace("\u2014", "-"))
@@ -333,7 +338,7 @@ def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rot
         rows = np.empty((len(coord), len(PROPERTIES)), dtype="<f4")
         rows[:, :3] = np.sign(coord) * np.expm1(np.abs(coord))
         rows[:, 3:6] = palette[sh[sl, :3]]
-        if profile is not None:
+        if profile is not None and profile.camera is not None:
             profile.bake(rows, start)
         a = sh[sl, 3].astype("f8")
         # Standard PLY uses logits. Byte endpoints 0 and 255 map to signed infinities.
@@ -346,8 +351,44 @@ def write_rows(output, n, lo, hi, levels, palette, lower, upper, scales, sh, rot
         rows.tofile(output)
 
 
+def sidecar_data(profile):
+    # Channel-major float32 rows match QuestHarmonicBaker.Add. Pad missing bands with zero.
+    entries, width, _ = profile.centroids.shape
+    bands = {3: 1, 8: 2, 15: 3}[width]
+    palette = np.zeros((entries, 3, 15), dtype="<f4")
+    for channel in range(3):
+        palette[:, channel, :width] = profile.codebook[profile.centroids[:, :, channel]]
+    require(palette.min() >= -127 and palette.max() <= 127, "SH coefficient outside the baker's [-127, 127] range.")
+    prefix = struct.pack("<8sIIII", b"SXRSOGSH", 1, len(profile.labels), entries, bands)
+    pin = hashlib.sha256(prefix)
+    pin.update(palette)
+    pin.update(profile.labels)
+    return pin.hexdigest(), (prefix, palette, profile.labels)
+
+
+def write_sidecar(output, ply, parts):
+    # The PLY pins the prefix and payload. The remaining 40 bytes bind the complete PLY.
+    digest = hashlib.sha256()
+    with ply.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    prefix, palette, labels = parts
+    output.write(prefix)
+    output.write(struct.pack("<Q", ply.stat().st_size))
+    output.write(digest.digest())
+    output.write(palette)
+    output.write(labels)
+
+
+def publish(temp, target):
+    if os.name == "nt":
+        os.rename(temp, target)  # On Windows rename fails if the destination exists.
+    else:
+        os.link(temp, target)
+
+
 def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DEFAULT_MAX_TEXELS,
-            credits=(), sh_camera=None):
+            credits=(), sh_camera=None, sh_sidecar=False):
     """Convert one local archive/manifest/directory. Return the number of PLY vertices."""
     target = Path(destination)
     require(target.suffix.lower() == ".ply", "Output filename must end in .ply.")
@@ -358,6 +399,13 @@ def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DE
     require(type(max_splats) is int and 0 < max_splats <= 2147483647, "Invalid splat limit.")
     require(type(max_texels) is int and 0 < max_texels <= 16384**2, "Invalid WebP texel limit.")
     sh_camera = camera_position(sh_camera)
+    require(type(sh_sidecar) is bool, "Expected a Boolean for sh_sidecar.")
+    require(not sh_sidecar or sh_camera is None, "--sh-camera and --sh-sidecar are mutually exclusive.")
+    if sh_sidecar:
+        side = target.with_suffix(".sogsh")
+        basename(side.name)
+        if os.path.lexists(side):
+            raise FileExistsError(f"Refusing to overwrite {side}")
     with source_files(source) as (read, manifest):
         meta = json.loads(read(manifest, 1 << 20).decode("utf-8-sig"), object_pairs_hook=unique_keys)
         require(isinstance(meta, dict) and type(meta.get("version")) is int and meta["version"] == 2,
@@ -367,24 +415,45 @@ def convert(source, destination, *, max_splats=DEFAULT_MAX_SPLATS, max_texels=DE
         require(n <= max_texels, f"{n} splats cannot fit the {max_texels} texel limit.")
         notice = read("ATTRIBUTION.txt", 65536, optional=True)
         lines = notice.decode("utf-8-sig").splitlines()[:2] if notice else []
-        preamble = header(n, lines + list(credits), sh_camera)
-        arrays = layers(meta, read, n, max_texels, sh_camera)
+        lines.extend(credits)
+        preamble = header(n, lines, sh_camera)
+        arrays = layers(meta, read, n, max_texels, sh_camera, sh_sidecar)
+        if sh_sidecar:
+            pin, parts = sidecar_data(arrays[-1])
+            preamble = header(n, lines, sh_id=pin)
 
-    # Publish only a complete file. Never replace a target created during conversion.
-    temp = None
+    # Stage both files before publishing. Reveal the PLY last so its companion is ready.
+    temp = side_temp = None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as output:
             temp = Path(output.name)
             output.write(preamble)
             write_rows(output, n, *arrays)
         require(temp.stat().st_size == len(preamble) + 56 * n, "Unexpected PLY output size.")
-        if os.name == "nt":
-            os.rename(temp, target)  # On Windows rename fails if the destination exists.
-        else:
-            os.link(temp, target)
+        if sh_sidecar:
+            with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as output:
+                side_temp = Path(output.name)
+                write_sidecar(output, temp, parts)
+            staged = side_temp.stat()
+            require(staged.st_size == 64 + parts[1].nbytes + n * 2, "Unexpected SH output size.")
+            publish(side_temp, side)
+        try:
+            publish(temp, target)
+        except BaseException:
+            if sh_sidecar:
+                # Another writer may already have replaced our companion.
+                try:
+                    current = side.lstat()
+                    if (os.path.samestat(staged, current) and staged.st_size == current.st_size and
+                            staged.st_mtime_ns == current.st_mtime_ns):
+                        side.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
     finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
+        for path in (temp, side_temp):
+            if path is not None:
+                path.unlink(missing_ok=True)
     return n
 
 
@@ -396,17 +465,23 @@ def main(argv=None):
     parser.add_argument("--max-texels", type=int, default=DEFAULT_MAX_TEXELS,
                         help="maximum pixels per texture including padding (default %(default)s)")
     parser.add_argument("--credit", action="append", default=[], help="add one PLY credit comment, repeat as needed")
-    parser.add_argument("--sh-camera", type=float, nargs=3, metavar=("X", "Y", "Z"),
-                        help="bake higher SH bands to fixed colors from a camera in native SOG coordinates")
+    color = parser.add_mutually_exclusive_group()
+    color.add_argument("--sh-camera", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                       help="bake higher SH bands to fixed colors from a camera in native SOG coordinates")
+    color.add_argument("--sh-sidecar", action="store_true",
+                       help="keep original DC colors and export directional coefficients to a matching .sogsh file")
     args = parser.parse_args(argv)
     try:
         count = convert(args.source, args.destination, max_splats=args.max_splats,
-                        max_texels=args.max_texels, credits=args.credit, sh_camera=args.sh_camera)
+                        max_texels=args.max_texels, credits=args.credit, sh_camera=args.sh_camera,
+                        sh_sidecar=args.sh_sidecar)
     except (ValueError, OSError, BadZipFile, ZlibError, EOFError, OverflowError, RecursionError,
             MemoryError, Image.DecompressionBombError) as exc:
         print(f"Conversion failed: {exc or type(exc).__name__}", file=sys.stderr)
         return 1
     print(f"Wrote {count} splats to {args.destination}")
+    if args.sh_sidecar:
+        print(f"Wrote directional colors to {Path(args.destination).with_suffix('.sogsh')}")
     return 0
 
 

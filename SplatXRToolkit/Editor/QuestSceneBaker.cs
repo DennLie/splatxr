@@ -144,7 +144,9 @@ namespace SplatXR
                         QuestPackedPly.Read(input, Begin, Ellipsoid, warning);
                     }
                     else QuestSourcePly.Read(input, Begin, Ellipsoid, warning,
-                        colors == null ? null : colors.Add);
+                        colors == null ? null : colors.Add,
+                        colors == null ? null : (count, pin) =>
+                            QuestSogHarmonics.Read(path, input, count, pin, colors.Add));
                     break;
                 case ".splat":
                     QuestRawSplat.Read(input, Begin, Ellipsoid);
@@ -155,8 +157,14 @@ namespace SplatXR
                 case ".bytes":
                     QuestSourceTable.ReadBinary(input, Begin, Covariance);
                     break;
+                case ".tb29":
+                case ".tbsh":
+                    QuestCompactSource.Read(input, string.Equals(Path.GetExtension(path), ".tbsh",
+                        StringComparison.OrdinalIgnoreCase), Begin, Ellipsoid,
+                        colors == null ? null : colors.Add, warning);
+                    break;
                 default:
-                    throw new InvalidDataException("Expected 3DGS PLY, PlayCanvas compressed PLY, .splat or SplatXR CSV/.bytes.");
+                    throw new InvalidDataException("Expected 3DGS or PlayCanvas compressed PLY, .splat, .tb29, .tbsh or SplatXR CSV/.bytes.");
             }
             if (result == null || index != result.Length) throw new InvalidDataException("Incomplete splat source.");
             if (visible == 0) warning?.Invoke("All original splats are below the standard shader opacity threshold.");
