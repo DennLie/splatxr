@@ -221,34 +221,47 @@ FieldSample Accent157(float3 q, float t, float4 music)
 }
 
 // 158. TarPit
-// Viscous domes swell slowly. The film tears open into a deep central
-// crater with a thick rolled lip, then slumps back into the tar.
 FieldSample Accent158(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 u = float3(.40, -.064, 0);
-    float3 v = float3(0, .192, .40);
-    float2 grid = float2(dot(q, u), dot(q, v)) + .5;
-    grid.x += .5 * floor(grid.y);
-    float2 p = 2.0 * frac(grid) - 1.0;
-    float r2 = dot(p, p);
-    float skin = saturate(1.0 - r2);
-    float age = frac(frac(.125 * t) + dot(floor(grid), float2(.34375, .15625)));
-    float inflate = smoothstep(.015, .51, age);
-    float burst = smoothstep(.51, .635, age);
-    float cool = 1.0 - smoothstep(.69, .995, age);
-    float swell = (.15 + .14 * music.x) * inflate;
-    float lip = (.98 + .50 * music.y) * burst * cool;
-    float belly = lerp(swell, -.17 - .065 * music.w, burst) * cool + lip * r2;
-    float dome = 1.0 + 1.5 * r2;
-    float height = skin * skin * dome * belly;
-    float slope = dome * (lip * skin - 2.0 * belly) + 1.5 * skin * belly;
-    float3 grad = (4.0 * skin * slope) * (p.x * u + p.y * v);
-    FieldShear(f, float3(.142, .892, -.428), height, grad);
-    float rim = FieldBand(4.0 * (r2 - .24 - .20 * burst));
-    float film = (.56 * skin + .40 * rim) * inflate * cool;
-    f.hue = .06 + .36 * film + .55 * rim * burst * cool;
-    f.glow = .14 + .40 * film + (.21 + .15 * music.z) * rim * inflate * cool;
+    // Two air pockets crawl under one skin. Each clock follows its moving cell.
+    float2 sheet = q.xy + float2(.25, -.25) * q.z;
+    float2 big = .5 * sheet, smallCell = .75 * sheet;
+    float2 a = frac(big) + .5 - float2(.175 * FieldSin(.125 * t + .625), .14 * FieldSin(.21875 * t + .125));
+    float2 b = frac(smallCell) + .5 - float2(.25, .16) * FieldOrbit(.4375 - .1875 * t);
+    float2 keyA = floor(big) + floor(a), keyB = floor(smallCell) + floor(b);
+    float2 phase = float2(dot(keyA, float2(.3125, -.1875)), dot(keyB, float2(-.15625, .375)));
+    float2 age = frac(float2(.1875, .25) * t + float2(.3125, .0625) + phase);
+    float2 x = 2.0 * frac(float2(a.x, b.x)) - 1.0;
+    float2 y = 2.0 * frac(float2(a.y, b.y)) - 1.0;
+    float2 r2 = x * x + y * y;
+    float2 skin = saturate(1.0 - r2);
+    float2 rise = smoothstep(0.0, .49, age);
+    float2 tear = smoothstep(.49, .65, age);
+    float2 seal = smoothstep(.67, .97, age);
+    float2 hold = rise * (1.0 - smoothstep(.65, 1.0, age));
+    // The lip spreads as the roof caves in. The two rims wind back in opposite directions.
+    float2 stretch = (.255 + .105 * music.y) * rise + (.14 + .095 * music.w) * tear - .78 * seal;
+    float2 wind = float2(1.0, -1.0) * (.11 + .10 * music.z) * (.8 - 1.6 * tear);
+    float2 push = x * stretch - y * wind;
+    float2 pull = y * stretch + x * wind;
+    float2 lip = (.75 + .13 * music.w) * tear;
+    float2 pit = (.12 + .053 * music.x) * (2.0 * tear - 1.0) - r2 * lip;
+    float2 weight = float2(1.0, .52) * hold * skin;
+    float2 film = weight * skin;
+    f.offset = float3(dot(film, push), dot(film, pull), dot(film, pit));
+    float2 edge = 6.75 * film * r2 * tear;
+    f.hue = .07 + dot(film, float2(.41, .32)) + dot(edge, float2(.44, .31));
+    f.glow = .12 + dot(film, float2(.35, .29)) + dot(edge, float2(.47, .28));
+    // Chain rule for the two sheet coordinates. Both slopes vanish at every cell edge.
+    float3 u = float3(1.0, 0.0, .25), v = float3(0.0, 1.0, -.25);
+    float2 scaleUV = float2(1.0, 1.5);
+    float2 slope = -4.0 * scaleUV * weight;
+    float2 roll = scaleUV * film;
+    float2 depth = slope * pit - 2.0 * roll * lip;
+    f.dx = u * (dot(roll, stretch) + dot(slope * x, push)) + v * (dot(slope * y, push) - dot(roll, wind));
+    f.dy = u * (dot(roll, wind) + dot(slope * x, pull)) + v * (dot(slope * y, pull) + dot(roll, stretch));
+    f.dz = u * dot(depth, x) + v * dot(depth, y);
     return f;
 }
 

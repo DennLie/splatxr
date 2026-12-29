@@ -5,30 +5,56 @@
 // Included only for this family by SplatXRField.cginc.
 
 // 141. BlueprintRise
-// Steel bays assemble from the ground up. Posts descend first, then beams
-// slide in from opposite sides and each suspended deck rises to its stops.
+// Two leaves open about their outer jambs and seat from the bottom up.
+// The recessed upper floors peel away first, sliding out on alternate rails.
 FieldSample Accent141(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 grid = q * float3(1.25, 1.75, 1.25) + .5;
-    float3 bay = floor(grid);
-    float3 d = grid - bay - .5;
-    float2 edge = abs(d.xz);
-    float post = step(.32, min(edge.x, edge.y));
-    float deck = 1.0 - step(.32, max(edge.x, edge.y));
-    float beam = 1.0 - post - deck;
-    float2 rail = edge.x < edge.y ? float2(sign(d.z), 0) : float2(0, -sign(d.x));
-    float age = frac(.125 * t + .25 - frac(dot(bay, float3(.03125, .125, -.0625))));
-    float start = .04 + .14 * beam + .28 * deck;
-    float free = 1.0 - smoothstep(start, start + .20, age) + smoothstep(.83 - .76 * start, .99, age);
-    float lock = FieldBand((age - start - .20) * 11.0);
-    f.offset.xz = rail * (beam * (.14 + .12 * music.y) * free);
-    f.offset.y = ((post - deck) * (.135 + .13 * music.x) + .062 * beam) * free;
-    f.offset.y -= (.013 + .019 * music.w) * lock;
-    float seam = FieldBand(8.0 * (.50 - abs(d.y)));
-    f.shrink = .14 * free;
-    f.hue = .08 + .26 * beam + .40 * post + .38 * lock + .09 * seam;
-    f.glow = .22 + .18 * (1.0 - free) + .29 * lock + (.13 + .15 * music.z) * seam;
+    // Put the joint through the anchor so even a small subject spans both leaves.
+    float3 bay = floor(q * float3(2.0, 4.0, 4.0) + float3(0.0, 0.0, .5));
+    float3 d = q - (bay + float3(.5, .5, 0.0)) * float3(.5, .25, .25);
+    float side = 1.0 - 4.0 * frac(.5 * bay.x);
+    float rail = 1.0 - 4.0 * frac(.5 * bay.y);
+    float tier = frac(.25 * bay.y + .5);
+    float roof = 2.0 * step(0.0, bay.y) - 1.0;
+    float age = frac(.125 * t);
+    float arrive = age - .15 * tier - .025 * (1.0 + side);
+    float depart = age + .15 * tier;
+    float hoist = smoothstep(.0, .13, arrive);
+    float dock = smoothstep(.14, .28, arrive);
+    float pull = smoothstep(.665, .795, depart);
+    float home = smoothstep(.835, .995, depart);
+    float opening = hoist - dock;
+    float facade = dock - pull;
+    float removal = pull - home;
+    float catchLight = FieldBand(18.0 * (arrive - .275));
+
+    // Rigid rotations in two separate stages. Recess each floor against a backstop.
+    float yaw = side * (.36 + .145 * music.y) * opening;
+    float pitch = rail * (.52 + .17 * music.z) * removal;
+    float c = sqrt(1.0 - yaw * yaw);
+    float b = sqrt(1.0 - pitch * pitch);
+    float arm = d.x - side * .25;
+    float depthScale = 1.0 - .56 * facade;
+    float heightScale = 1.0 - .24 * facade;
+    float deep = depthScale * d.z;
+    float highY = heightScale * d.y;
+    float turned = -yaw * arm + c * deep;
+    float lift = roof * (.068 + .038 * music.x + .052 * tier);
+    float rise = hoist - smoothstep(.755, .935, depart);
+    float slide = side * ((.112 + .039 * music.y) * opening + .021 * facade - .007 * catchLight);
+    slide -= rail * (.145 + .063 * music.w) * removal;
+    f.offset.x = (c - 1.0) * arm + yaw * deep + slide;
+    f.offset.y = b * highY - pitch * turned - d.y + lift * rise
+               + .052 * side * opening + .042 * rail * removal - (.012 + .014 * music.w) * roof * catchLight;
+    f.offset.z = pitch * highY + b * turned - d.z + (.10 - .24 * tier) * facade;
+    f.shrink = .045 * (opening + removal) + .07 * facade;
+    f.hue = saturate(.07 + .30 * tier + .12 * (1.0 + side) + .18 * opening + .24 * facade + .34 * catchLight);
+    f.glow = saturate(.15 + .18 * opening + .25 * facade + (.37 + .15 * music.z) * catchLight + .16 * removal);
+    // Rows of the displacement gradient, evaluated within a fixed panel.
+    f.dx = float3(c - 1.0, 0.0, yaw * depthScale);
+    f.dy = float3(pitch * yaw, b * heightScale - 1.0, -pitch * c * depthScale);
+    f.dz = float3(-b * yaw, pitch * heightScale, b * c * depthScale - 1.0);
     return f;
 }
 

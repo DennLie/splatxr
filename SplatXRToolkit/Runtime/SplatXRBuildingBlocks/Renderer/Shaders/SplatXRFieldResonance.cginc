@@ -94,30 +94,53 @@ FieldSample Accent57(float3 q, float t, float4 music)
 }
 
 // 58. Membrane
-// Four banks of pinned drumheads answer in turn, then pass the stroke outward.
-// The narrow bass dent releases into a broader midrange rebound half a beat later.
 FieldSample Accent58(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 scale = float3(.25, .125, .25);
-    float3 grid = q * scale + float3(.125, .5, .125);
-    float3 cell = floor(grid);
-    float3 p = 2.0 * (grid - cell) - 1.0;
-    float3 rim = 1.0 - p * p;
-    float skin = rim.x * rim.y * rim.z;
-    float2 side = sign(cell.xz + .5);
-    float bank = (side.x < 0 ? 2.0 : 0.0) + (side.x * side.y < 0 ? 1.0 : 0.0);
-    float layer = dot(abs(cell + float3(.5, 0, .5)), float3(1, 2, 1)) - 1.0;
-    float phase = frac(.5 * t - .25 * bank - .0625 * layer + .15625);
-    float strike = FieldBand((phase - .15625) * 7.0);
-    float spring = FieldBand((phase - .40625) * 4.0);
-    float dent = (.07 + .095 * music.x + .13 * music.w) * strike;
-    float lift = (.046 + .056 * music.y + .018 * music.x) * spring;
-    float depth = skin * skin * (skin * dent - lift);
-    float3 grad = -4.0 * scale * p * rim.yzx * rim.zxy * skin * (3.0 * skin * dent - 2.0 * lift);
-    FieldShear(f, float3(.28 * side.y, -.91, -.28 * side.x), depth, grad);
-    f.hue = .21 + skin * skin * (.21 + .53 * strike - .22 * spring);
-    f.glow = .18 + skin * skin * (.115 + .23 * strike + .07 * spring) + .38 * music.z * skin * (1.0 - skin);
+    // A tilted skin spans each frame. Both travel and slope die at the rim.
+    float3 u = float3(.125, 0.0, .046875), v = float3(-.015625, .125, .046875);
+    float2 grid = float2(dot(q, u), dot(q, v)) + .5;
+    float2 cell = floor(grid);
+    float2 p = 2.0 * (grid - cell) - 1.0;
+    float2 rim = 1.0 - p * p;
+    float grip = rim.x * rim.y;
+    float skin = grip * grip * (3.0 - 2.0 * grip);
+    // Opposite strokes excite a radial mode and two perpendicular diameters.
+    float delay = frac(dot(cell, float2(.125, .1875)));
+    float2 aim = FieldOrbit(.0625 * t + delay);
+    float2 bassPair = FieldOrbit(.5 * t - delay);
+    float2 reply = FieldOrbit(.75 * t - delay + .15625);
+    float tap = FieldBand(4.0 * (frac(.5 * t - delay + .25) - .25));
+    float low = (.102 + .045 * music.x) * bassPair.x + .042 * music.w * tap;
+    float side = (.053 + .041 * music.y) * reply.y;
+    float first = (.121 + .079 * music.w) * bassPair.y;
+    float nextHit = (.109 + .072 * music.y) * reply.x;
+    float ring = (.044 + .038 * music.z) * FieldSin(1.125 * t + delay - .125);
+    // Concentrate the bending near the centre, even on a small motif.
+    float inv = rsqrt(dot(p, p) + .009765625);
+    float2 d = p * inv;
+    float a = dot(d, aim), b = aim.x * d.y - aim.y * d.x;
+    float dome = .27 - dot(d, d);
+    float split = ring * (a * a - b * b);
+    float crossBeat = ring * (2.0 * a * b);
+    float3 bow = float3(side * dome + first * a - crossBeat,
+                        -low * dome + nextHit * b + split,
+                        .44 * low * dome + .53 * first * a + .51 * nextHit * b - .54 * crossBeat);
+    f.offset = skin * bow;
+    f.hue = .43 + skin * (1.36 * bow.y + .91 * bow.x + .12 * tap);
+    f.glow = .14 + skin * (.12 + 1.62 * abs(bow.y) + 1.25 * abs(bow.x) + .12 * tap);
+
+    // Exact rest-space displacement gradient for the Gaussian basis.
+    float3 radiusGrad = 2.0 * (d.x * u + d.y * v);
+    float3 da = inv * (2.0 * (aim.x * u + aim.y * v) - a * radiusGrad);
+    float3 db = inv * (2.0 * (aim.x * v - aim.y * u) - b * radiusGrad);
+    float3 dc = (-.01953125 * inv * inv * inv) * radiusGrad;
+    float3 ds = (2.0 * ring) * (a * da - b * db);
+    float3 dw = (2.0 * ring) * (b * da + a * db);
+    float3 dg = (-24.0 * grip * (1.0 - grip)) * (p.x * rim.y * u + p.y * rim.x * v);
+    f.dx = bow.x * dg + skin * (side * dc + first * da - dw);
+    f.dy = bow.y * dg + skin * (-low * dc + nextHit * db + ds);
+    f.dz = bow.z * dg + skin * (.44 * low * dc + .53 * first * da + .51 * nextHit * db - .54 * dw);
     return f;
 }
 
