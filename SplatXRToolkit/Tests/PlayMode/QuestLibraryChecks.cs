@@ -2651,6 +2651,48 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void QuietZoneLocksBothProjectedEyesOnEitherSideAndAboveTheViewer()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3Cells", 1f);
+            var shader = probe.Project;
+            var anchor = new Vector3(.375f, .125f, 1.25f);
+            Vector4[] Render(Vector3 eye, float radius, double beat, Vector3 music)
+            {
+                var f = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, anchor, beat, music, 1);
+                shader.SetVector("_SplatFieldOrigin", f.Origin);
+                shader.SetVector("_SplatFieldClock", f.Clock);
+                shader.SetVector("_SplatFieldSignal", f.Signal);
+                shader.SetVector("_SplatFieldCool", f.Cool);
+                shader.SetVector("_SplatFieldMid", f.Mid);
+                shader.SetVector("_SplatFieldWarm", f.Warm);
+                shader.SetVector("_SplatFieldEye", new Vector4(eye.x, eye.y, eye.z, 1));
+                shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, radius));
+                shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+                shader.SetVector("_SplatFieldShift", Vector4.zero);
+                return probe.Render();
+            }
+            var idle = Render(Vector3.zero, 2, 0, Vector3.zero);
+            Assert.AreNotEqual(idle[0], Render(Vector3.zero, 0, 1.36, Vector3.one)[0]);
+            var p = 1.5f * Vector3.forward;
+            foreach (var direction in new[] { Vector3.right, Vector3.left, Vector3.forward,
+                Vector3.back, Vector3.up, Vector3.down, Vector3.zero })
+            {
+                var eye = p + direction * 2 + Vector3.up * 3;
+                var strong = Render(eye, 2, 1.36, Vector3.one);
+                var quiet = Render(eye, 2, 1.36, Vector3.zero);
+                for (int i = 0; i < 3; ++i)
+                {
+                    Assert.AreEqual(idle[i], strong[i], "The protected center and ellipse must be fixed");
+                    Assert.AreEqual(idle[i], quiet[i]);
+                }
+                Assert.AreEqual(RecordColor(quiet[3]), RecordColor(strong[3]), "No attack in the inner zone");
+                Assert.Less((RecordColor(quiet[3]) - RecordColor(idle[3])).magnitude, .025f);
+            }
+            Assert.AreNotEqual(idle[0], Render(p - Vector3.forward * 4, 2, 1.36, Vector3.one)[0]);
+        }
+
+        [Test]
         public void StereoInfluenceWeightsBothEyesAtTheSameRestPoint()
         {
             if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
@@ -3304,6 +3346,12 @@ namespace SplatXR.Tests
                     Same(half, field.WithInfluence(p + Vector3.up, 2), "above");
                     Same(half, field.WithInfluence(p - Vector3.forward, 2), "front");
                     Same(hidden, field.WithInfluence(p + 2 * Vector3.up, 2), "edge");
+                    Same(full, field.WithQuietZone(), "far field");
+                    var near = Draw(field.WithQuietZone(5));
+                    for (int k = 0; k < near.Length; ++k)
+                        if (hidden[k].a != near[k].a)
+                            Assert.Fail("Motion changed a protected pixel " + k + " for " + mode);
+                    Assert.IsFalse(System.Linq.Enumerable.SequenceEqual(full, near));
                     Same(full, field, "following unmasked frame");
                 }
             }
@@ -3413,12 +3461,13 @@ namespace SplatXR.Tests
             using var commands = new CommandBuffer();
             var image = new Texture2D(target.width, target.height, TextureFormat.RGBAFloat, false, true);
             var point = new Vector3(.3f, .1f, 4);
-            Color[] Capture(bool emitter, Vector3 center, float radius)
+            Color[] Capture(bool emitter, Vector3 center, float radius, float quiet = 0)
             {
                 const QuestFieldPattern mode = QuestFieldPattern.Fireworks;
                 var field = QuestSplatField.Sample(mode, point, 1.36, Vector3.one, 1)
                     .WithInfluence(center, radius).WithEmitter(emitter);
                 var block = LaunchBlock(parts, field);
+                block.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, quiet));
                 commands.Clear();
                 if (shared) Assert.IsTrue(parts.PrepareFlight(commands, block));
                 parts.Queue(commands, block, shared);
@@ -3429,6 +3478,8 @@ namespace SplatXR.Tests
             {
                 // All mesh anchors have z=3.8. Only the redirected accent can
                 // start inside the 5 cm sphere around the program origin.
+                Assert.IsFalse(System.Array.Exists(Capture(true, point, .05f, 5), c => c.a > 0));
+                Assert.IsFalse(System.Array.Exists(Capture(false, point, 0, 5), c => c.a > 0));
                 var accent = Capture(true, point, .05f);
                 Assert.IsTrue(System.Array.Exists(accent, c => c.a > .01f));
                 Assert.IsFalse(System.Array.Exists(Capture(false, point, .05f), c => c.a > 0));

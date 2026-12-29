@@ -22,11 +22,27 @@ public static class MusicSurface
     {
         if (!receiver) return false;
         QuestSplatField sample = QuestSplatField.Sample(effect, localCenter, songBeats,
-            bands, attack, amount, size: 1f, radius: 0f);
+            bands, attack, amount, size: 1f, radius: 0f).WithQuietZone();
         return receiver.SetFieldFrame(sample);
     }
 }
 ```
+
+The sample protects a two-metre horizontal radius around the current
+viewer, even while walking or turning away. `WithQuietZone(metres)` uses
+world up, so the floor directly beneath the player stays still even in
+a rotated scan. It also checks the footprint of each resting Gaussian
+and the full swept segment of each flying piece. Inside this zone the
+field can only apply a small, slow color wash. The next 1.35 metres
+ease into the full motion. The separate influence sphere still sets
+the outer limit. This control acts on the packed music field and its
+two optional contacts. It cannot limit animation by an unrelated
+component or a different material.
+
+The default for a direct legacy `Sample` call is zero. Set the quiet
+zone each frame on the final sample, before `SetFieldFrame`. Zero
+restores the original behavior. A negative, nonfinite or greater
+than ten metre radius disables that field for this frame.
 
 - `songBeats` is the nonnegative absolute position, including the fraction
   of the current beat. For a constant tempo this is song seconds times BPM

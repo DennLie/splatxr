@@ -145,17 +145,17 @@ void ProjectScan(uint i)
         return;
     }
     float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
+    float3x3 factor = unpackCholesky(splat.blueOpacityL.yzw);
 #if defined(SPLATXR_FIELD_ACTIVE)
     // The live ray is shared by the two projections. _SplatFieldShift
     // restores the radial key used by this order, even during a step.
-    SplatField field = EvaluateField(center);
+    SplatField field = EvaluateField(center, FieldExtent(factor, _ScaleFactor));
     center += field.offset;
 #endif
     float4 world = mul(_SplatLocalToWorld, float4(center, 1.0));
     uint densityCode = ScanDensityCode(opacityBits, id >= _SplatOriginalCount);
     float coverage = ScanCoverageFromCode(densityCode);
     float trim = sqrt(saturate(0.25 * log(510.0 * (alpha * coverage)) + 1e-5));
-    float3x3 factor = unpackCholesky(splat.blueOpacityL.yzw);
     Footprint left, right;
 #if defined(SPLATXR_FIELD_ACTIVE)
     ProjectEye(left, 0, world, factor, trim, field);
@@ -180,11 +180,12 @@ void ProjectScan(uint i)
     }
     float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
 #if defined(SPLATXR_FIELD_ACTIVE)
-    UNITY_BRANCH if (field.ink.x > 0.0)
+    UNITY_BRANCH if (field.ink.x > 0.0 || field.quiet > 0.0)
     {
         float guard, y;
         float3 rgb = SplatInkInput(color, guard, y);
-        color = SplatInkResult(color, rgb, FieldColor(rgb, y, guard, field.ink));
+        float3 change = FieldColor(rgb, y, guard, field.ink);
+        color = SplatInkResult(color, rgb, FieldFinish(rgb, guard, change, field));
     }
 #endif
     SavePair(row, left, right, ScanVisibleRecord(color, alpha, trim, densityCode, left.state, right.state));

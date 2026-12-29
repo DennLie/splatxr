@@ -24,6 +24,30 @@ namespace SplatXR
         /// <summary>Some prepared pieces will launch at the field origin.</summary>
         public bool HasEmitter { get; }
         public bool Active => Pattern != QuestFieldPattern.Off;
+        /// <summary>Horizontal radius, in world metres, around the current viewer.</summary>
+        public float QuietRadius { get; }
+
+        /// <summary>
+        /// Hold geometry still around the viewer and leave only a slow, subtle tint.
+        /// The protected cylinder follows translation, independent of headset rotation.
+        /// The optional outer influence is separate. Zero restores the legacy behavior.
+        /// </summary>
+        public QuestSplatField WithQuietZone(float metres = 2f)
+        {
+            if (!Active || !(metres >= 0f && metres <= 10f)) return default;
+            return metres == QuietRadius ? this :
+                new QuestSplatField(this, Cool, Mid, Warm, HasEmitter, Influence, metres);
+        }
+
+        // TryFrameEyes has already established that the transform is uniform.
+        // Pull the world Y covector back to scan space. Its sign is immaterial.
+        internal Vector4 QuietAxis(in Matrix4x4 current)
+        {
+            if (QuietRadius == 0f) return default;
+            Vector3 axis = current.GetRow(1);
+            axis /= Mathf.Sqrt(axis.sqrMagnitude);
+            return new Vector4(axis.x, axis.y, axis.z, QuietRadius);
+        }
         internal int Family => ((int)Pattern - 1) / 6;
         internal readonly Vector4 Origin, Signal, Clock;
         internal readonly Vector4 Cool, Mid, Warm;
@@ -53,6 +77,7 @@ namespace SplatXR
         {
             Pattern = pattern;
             HasEmitter = false;
+            QuietRadius = 0f;
             Origin = new Vector4(origin.x, origin.y, origin.z, 1f / size);
             Signal = input;
             // Keep the fractional beat accurate on long tracks. All shader phases repeat within 64 beats.
@@ -91,9 +116,10 @@ namespace SplatXR
             radius == 0f ? 0f : 1f / (radius * radius);
 
         private QuestSplatField(in QuestSplatField source, Vector4 cool, Vector4 mid, Vector4 warm,
-            bool emitter, Vector4 influence)
+            bool emitter, Vector4 influence, float quiet = -1f)
         {
             Pattern = source.Pattern;
+            QuietRadius = quiet < 0f ? source.QuietRadius : quiet;
             HasEmitter = emitter;
             Origin = source.Origin;
             Signal = source.Signal;

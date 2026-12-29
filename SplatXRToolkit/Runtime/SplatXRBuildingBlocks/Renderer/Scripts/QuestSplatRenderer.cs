@@ -115,6 +115,7 @@ namespace SplatXR
         private static readonly int FieldOriginId = Shader.PropertyToID("_SplatFieldOrigin");
         private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
         private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");
+        private static readonly int QuietId = Shader.PropertyToID("_SplatQuietZone");
         private static readonly int FieldEyeId = Shader.PropertyToID("_SplatFieldEye");
         private static readonly int FieldShiftId = Shader.PropertyToID("_SplatFieldShift");
         private static readonly int FieldCoolId = Shader.PropertyToID("_SplatFieldCool");
@@ -941,7 +942,8 @@ namespace SplatXR
             return PulseHistory.Save;
         }
 
-        private static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field, Vector4 eye)
+        private static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field,
+            Vector4 eye, in Matrix4x4 localToWorld)
         {
             properties.SetVector(FieldOriginId, field.Origin);
             properties.SetVector(FieldSignalId, field.Signal);
@@ -950,6 +952,7 @@ namespace SplatXR
             properties.SetVector(FieldMidId, field.Mid);
             properties.SetVector(FieldWarmId, field.Warm);
             properties.SetVector(FieldEyeId, eye);
+            properties.SetVector(QuietId, field.QuietAxis(localToWorld));
         }
 
         // Field variants have two optional radial hits. Always overwrite their uniforms,
@@ -957,7 +960,7 @@ namespace SplatXR
         private void BindField(in QuestSplatField field, Vector4 eye, Vector4 shift,
             float scale, bool first, bool second, in View view)
         {
-            SetFieldFrame(properties, field, eye);
+            SetFieldFrame(properties, field, eye, view.Matrix);
             properties.SetVector(FieldShiftId, shift);
             // Use one current frustum for both eyes. A pending visibility
             // update must not freeze the edge fade and then change the motion
@@ -1633,7 +1636,7 @@ namespace SplatXR
                 {
                     // Flying pieces follow the same live eye, with no order constraint.
                     flightProperties ??= new MaterialPropertyBlock();
-                    SetFieldFrame(flightProperties, gameColor.Field, fieldEye);
+                    SetFieldFrame(flightProperties, gameColor.Field, fieldEye, view.Matrix);
                     flightProperties.SetMatrix(MatrixId, model);
                     pieces.Bind(flightProperties, materialScale, gameColor.Field.Pattern, opacity, gameColor.Field.HasEmitter);
                     var bounds = renderParams.worldBounds;

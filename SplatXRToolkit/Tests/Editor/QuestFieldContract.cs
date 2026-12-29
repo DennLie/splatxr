@@ -270,6 +270,28 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void QuietZoneSurvivesAllFieldEditsAndTracksWorldUp()
+        {
+            var f = QuestSplatField.Sample(QuestFieldPattern.Fireworks, Vector3.up, 1, Vector3.one, 1);
+            Assert.AreEqual(0, f.QuietRadius);
+            var quiet = f.WithQuietZone();
+            Assert.AreEqual(2, quiet.QuietRadius);
+            Assert.AreEqual(f, quiet.WithQuietZone(0));
+            Assert.AreEqual(quiet.WithInfluence(Vector3.right, 8).WithPalette(Vector3.up, Vector3.right).WithEmitter(),
+                f.WithEmitter().WithPalette(Vector3.up, Vector3.right).WithInfluence(Vector3.right, 8).WithQuietZone());
+            Assert.AreEqual(2, quiet.WithInfluence(Vector3.one, 3).WithEmitter()
+                .WithPalette(Vector3.one, Vector3.right, Vector3.up).QuietRadius);
+            var tilted = Matrix4x4.TRS(new Vector3(3, 5, 6), Quaternion.Euler(90, 45, 37), 3 * Vector3.one);
+            var axis = quiet.QuietAxis(tilted);
+            Assert.AreEqual(2, axis.w);
+            Assert.Less((tilted.MultiplyVector(axis) - 3 * Vector3.up).magnitude, 1e-5f);
+            Assert.AreEqual(Vector4.zero, f.QuietAxis(tilted));
+            Assert.IsFalse(default(QuestSplatField).WithQuietZone().Active);
+            foreach (float invalid in new[] { -1f, 20f, float.PositiveInfinity, float.NaN })
+                Assert.IsFalse(quiet.WithQuietZone(invalid).Active);
+        }
+
+        [Test]
         public void InvalidInfluenceNeverPromotesATrackedEffectToTheFullScene()
         {
             var f = QuestSplatField.Sample(QuestFieldPattern.Fireworks, Vector3.forward,

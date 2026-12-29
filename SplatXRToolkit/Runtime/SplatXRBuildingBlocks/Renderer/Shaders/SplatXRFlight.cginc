@@ -264,6 +264,8 @@ SplatFlightPose ActiveFlight(float3 p, float seedId, bool accent, float3 ray, fl
     }
 
     float range = smoothstep(.95,1.58,metres) * (1 - smoothstep(13,25,metres));
+    if (_SplatQuietZone.w > 0.0)
+        range *= smoothstep(0.0, 1.35, QuietClearance(ray));
     float amount = saturate(level * range);
     float show = saturate(flight * amount);
     SplatFlightPose o = (SplatFlightPose)0;
@@ -284,6 +286,22 @@ SplatFlightPose ActiveFlight(float3 p, float seedId, bool accent, float3 ray, fl
 
         o.center = float4(center, trail > 0 ? -1 : 1);
         o.extent = float4((radius * sqrt(show)) * shape, stretch);
+        UNITY_BRANCH if (_SplatQuietZone.w > 0.0)
+        {
+            // Check the whole swept segment, not only its original seed.
+            // A box corner stays within the diagonal under rotation. A
+            // streak can reach 1.36 times its width and stretch lengthwise.
+            float3 up = _SplatQuietZone.xyz;
+            float3 a0 = ray - up * dot(ray, up);
+            float3 path0 = center - p;
+            path0 -= up * dot(path0, up);
+            float u = saturate(-dot(a0, path0) / max(dot(path0, path0), 1.0e-12));
+            float3 bounds = o.extent.xyz;
+            if (trail > 0) bounds *= float3(1.36, stretch, .16);
+            float free = (length(a0 + u * path0) - length(bounds)) * world - _SplatQuietZone.w;
+            o.color.a *= smoothstep(0.0, .65, free);
+            if (o.color.a <= 0.0) o.center.w = 0.0;
+        }
         UNITY_BRANCH if (trail > 0)
         {
             float3 a = dot(tangent,tangent) > 1e-6 ? normalize(tangent) : float3(0,1,0);
@@ -323,6 +341,7 @@ SplatFlightPose SplatFlightAt(float3 src, float4 launch)
     // An off-screen anchor can still throw a streak into view.
     // Let each eye clip the final geometry, not the resting point.
     SplatFlightPose pose = (SplatFlightPose)0;
+    if (_SplatQuietZone.w > 0.0 && QuietClearance(ray) <= 0.0) mask = 0.0;
     UNITY_BRANCH if (mask > 0 && metres > .95 && metres < 25)
         pose = ActiveFlight(p, abs(launch.w), accent, ray, dist, metres, local, mask);
     return pose;

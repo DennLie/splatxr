@@ -382,7 +382,7 @@ float3 SplatInkResult(float3 rgb, float3 linearRGB, float3 change)
 }
 
 #if defined(SPLATXR_FIELD_ACTIVE)
-float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent, float3 fieldInk)
+float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent, SplatField field)
 #elif defined(SPLATXR_HIT_COLOR)
 float3 SplatGameColor(float3 rgb, float3 world, float3 rest, float4 accent)
 #else
@@ -398,7 +398,7 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
     float3 target = y + saturate(min(y, 1.0 - y)) * _SplatGameTint.xyz;
     float3 change = (target - linearRGB) * amount;
 #if defined(SPLATXR_FIELD_ACTIVE)
-    change += FieldColor(linearRGB + change, y, guard, fieldInk);
+    change += FieldColor(linearRGB + change, y, guard, field.ink);
 #endif
 #if defined(SPLATXR_HIT_COLOR)
     // The local accent takes priority over the shared music tint.
@@ -430,6 +430,9 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
         float3 lift = (1.0 - base) * light * (0.32 + 0.56 * saturate(y));
         change += strength * (lift - 0.42 * base * (1.0 - light));
     }
+    #if defined(SPLATXR_FIELD_ACTIVE)
+    change = FieldFinish(linearRGB, guard, change, field);
+    #endif
     return SplatInkResult(rgb, linearRGB, change);
 }
 #endif
@@ -593,6 +596,8 @@ v2f vert (appdata v)
 
 #if defined(SPLATXR_FIELD_ACTIVE)
     float3 localCenter = centerPos * _ScaleFactor;
+    float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
+    SplatField field = EvaluateField(localCenter, FieldExtent(L, _ScaleFactor));
     // Both eyes and all vertices share the same two optional hit slots.
     // Avoid radial influence, shape and tint math when only the field is bound.
     float3 radial = 0, radialB = 0;
@@ -604,14 +609,21 @@ v2f vert (appdata v)
     {
         radial = localCenter - _SplatLocalPulse.xyz;
         w = saturate(1.0 - dot(radial, radial) * _SplatLocalPulse.w);
-        stretch = _SplatLocalGain * w;
+        stretch = _SplatLocalGain * w * (1.0 - field.quiet);
         radialB = localCenter - _SplatSecondPulse.xyz;
         wB = saturate(1.0 - dot(radialB, radialB) * _SplatSecondPulse.w);
-        stretchB = _SplatSecondGain * wB;
+        stretchB = _SplatSecondGain * wB * (1.0 - field.quiet);
         offset = (stretch * w) * radial + (stretchB * wB) * radialB;
+        if (_SplatQuietZone.w > 0.0)
+        {
+            float available = max(0.0, field.clearance / _SplatFieldEye.w - length(field.offset));
+            float cap = min(1.0, available * rsqrt(dot(offset, offset) + 1e-14));
+            offset *= cap;
+            stretch *= cap;
+            stretchB *= cap;
+        }
         gainAB = stretch * w + stretchB * wB;
     }
-    SplatField field = EvaluateField(localCenter);
     float4 worldCenter = mul(localToWorld, float4(localCenter + (offset + field.offset), 1.0));
 #elif defined(SPLATXR_LOCAL_PULSE)
     float3 localCenter = centerPos * _ScaleFactor;
@@ -727,7 +739,9 @@ v2f vert (appdata v)
 
 #if defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
     // Project the factor directly: T (L L^T) T^T = (T L) (T L)^T.
+    #if !defined(SPLATXR_FIELD_ACTIVE)
     float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
+    #endif
     T0 = mul(T0, L);
     T1 = mul(T1, L);
     float3 VrkT0 = T0;
@@ -931,13 +945,13 @@ v2f vert (appdata v)
 #if defined(SPLATXR_FIELD_ACTIVE)
     UNITY_BRANCH if (tintMix <= 0.0)
     {
-        UNITY_BRANCH if (field.ink.x > 0.0)
+        UNITY_BRANCH if (field.ink.x > 0.0 || field.quiet > 0.0)
         {
             float3 rgb = o.colorOpacity.rgb;
             float guard, y;
             float3 linearRGB = SplatInkInput(rgb, guard, y);
             float3 ink = FieldColor(linearRGB, y, guard, field.ink);
-            o.colorOpacity.rgb = SplatInkResult(rgb, linearRGB, ink);
+            o.colorOpacity.rgb = SplatInkResult(rgb, linearRGB, FieldFinish(linearRGB, guard, ink, field));
         }
     }
     else
@@ -957,7 +971,7 @@ v2f vert (appdata v)
         float4 accent = float4(a * _SplatHitTint.xyz, a);
 #endif
 #if defined(SPLATXR_FIELD_ACTIVE)
-        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, lightCenter, centerPos * _ScaleFactor, accent, field.ink);
+        o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, lightCenter, centerPos * _ScaleFactor, accent, field);
 #else
         o.colorOpacity.rgb = SplatGameColor(o.colorOpacity.rgb, worldCenter.xyz, centerPos * _ScaleFactor, accent);
 #endif

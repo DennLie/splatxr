@@ -12,6 +12,23 @@ float4 _SplatFieldMid;
 float4 _SplatFieldWarm;
 float4x4 _SplatFieldClip;
 float4 _SplatFieldShift;  // Current minus sorting eye, squared length in w. Zero for a fresh order.
+float4 _SplatQuietZone;   // Unit world up in scan space, protected horizontal radius in metres
+
+// This is a cylinder about the live cyclopean position, including behind
+// the viewer and directly above and below them. Never use view direction.
+float QuietClearance(float3 ray)
+{
+    float3 up = _SplatQuietZone.xyz;
+    return length(ray - up * dot(ray, up)) * _SplatFieldEye.w - _SplatQuietZone.w;
+}
+
+// Frobenius norm is an upper bound for the longest Gaussian axis.
+// The footprint covers sqrt(8) standard deviations before raster trimming.
+float FieldExtent(float3x3 factor, float scale)
+{
+    float sum = dot(factor[0], factor[0]) + dot(factor[1], factor[1]) + dot(factor[2], factor[2]);
+    return sqrt(8.0 * sum) * abs(scale) * _SplatFieldEye.w;
+}
 
 // Keep the cell coordinates and flight seed anchored in the scan even
 // when a player moves the region that responds to the music.
@@ -413,9 +430,11 @@ struct SplatField
     float3 dx, dy, dz;
     float shrink;
     float3 ink; // spatial weight, hue and crest intensity
+    float quiet, calm;
+    float clearance;
 };
 
-SplatField EvaluateField(float3 p)
+SplatField EvaluateField(float3 p, float extent)
 {
     SplatField f = (SplatField)0;
     float3 rel = p - _SplatFieldOrigin.xyz;
@@ -425,6 +444,12 @@ SplatField EvaluateField(float3 p)
     float dist = sqrt(distance2);
     float metres = dist * _SplatFieldEye.w;
     float nearFade = smoothstep(.70, 1.5, metres);
+    UNITY_BRANCH if (_SplatQuietZone.w > 0.0)
+    {
+        f.clearance = max(0.0, QuietClearance(ray) - extent);
+        f.quiet = 1.0 - smoothstep(0.0, 1.35, f.clearance);
+        f.calm = _SplatFieldClock.z * mask * mask;
+    }
     float4 clip = mul(_SplatFieldClip, float4(p, 1));
     // A material color must not travel across the wall as the user turns.
     // Only the geometric displacement needs a guard at the frustum edges.
@@ -432,7 +457,7 @@ SplatField EvaluateField(float3 p)
     float2 edge = 1.0 - smoothstep(.76, 1.03, ndc);
     float border = edge.x * edge.y;
     float amount = _SplatFieldClock.z * mask * mask * nearFade;
-    UNITY_BRANCH if (amount > 0.0)
+    UNITY_BRANCH if (amount > 0.0 && f.quiet < 1.0)
     {
         float invSize = _SplatFieldOrigin.w;
         FieldSample shape = FieldProgram(rel * invSize);
@@ -445,7 +470,7 @@ SplatField EvaluateField(float3 p)
         border *= 1.0 - smoothstep(.09, .16, _SplatFieldShift.w / distance2);
         UNITY_BRANCH if (border > 0.0 && clip.w > 0.0)
         {
-            float level = response * border * (.75 + .25 * max(music.x, music.w));
+            float level = response * border * (1.0 - f.quiet) * (.75 + .25 * max(music.x, music.w));
             float3 d = shape.offset / invSize;
             // Keep room motion out of the near field. At the limit the angular
             // change of a ray stays below 0.091 radians before local hits.
@@ -471,7 +496,9 @@ SplatField EvaluateField(float3 p)
             f.dx = shape.dx * gain;
             f.dy = shape.dy * gain;
             f.dz = shape.dz * gain;
-            f.shrink = shape.shrink * response * border;
+            f.shrink = shape.shrink * response * border * (1.0 - f.quiet);
+            if (_SplatQuietZone.w > 0.0)
+                f.offset *= min(1.0, f.clearance * rsqrt(dot(f.offset, f.offset) + 1e-14) / _SplatFieldEye.w);
         }
     }
     return f;
@@ -494,6 +521,21 @@ float3 FieldRow(float3 row, SplatField f)
 {
     if (f.ratio == 0.0) return row;
     return FieldJacobian(row, f);
+}
+
+// Apply the same gate after all hit, wave and palette operations. A beat
+// cannot turn a nearby surface into a flash. Keep the underlying color
+// and use only a slow 64-beat wash with a small absolute amplitude.
+float3 FieldFinish(float3 pigment, float guard, float3 change, SplatField f)
+{
+    UNITY_BRANCH if (f.quiet > 0.0)
+    {
+        float slow = FieldSin(_SplatFieldClock.x * (1.0 / 64.0));
+        float3 hue = float3(.60 + .35 * slow, .58, .60 - .35 * slow);
+        float3 calm = (.012 * f.calm * guard) * ((1.0 - pigment) * hue - .32 * pigment);
+        change = lerp(change, calm, f.quiet);
+    }
+    return change;
 }
 
 // Paint in linear light. Emissive rims retain a residual of the actual

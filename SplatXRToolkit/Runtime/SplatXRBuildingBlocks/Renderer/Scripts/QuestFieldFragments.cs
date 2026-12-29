@@ -26,7 +26,7 @@ namespace SplatXR
         private static readonly int EyeId = Shader.PropertyToID("_SplatFieldEye");
         private static readonly int[] FlightParams =
         {
-            FlightId, OriginId, EyeId,
+            FlightId, OriginId, EyeId, Shader.PropertyToID("_SplatQuietZone"),
             Shader.PropertyToID("_SplatFieldClock"), Shader.PropertyToID("_SplatFieldSignal"),
             Shader.PropertyToID("_SplatFieldCool"), Shader.PropertyToID("_SplatFieldMid"),
             Shader.PropertyToID("_SplatFieldWarm")
