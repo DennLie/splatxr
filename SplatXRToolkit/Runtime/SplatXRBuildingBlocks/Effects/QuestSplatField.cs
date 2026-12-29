@@ -118,7 +118,7 @@ namespace SplatXR
         public QuestSplatField WithPainting(QuestFieldPattern painting, Vector3 bands, float onset,
             float amount = 1f)
         {
-            if (Pattern == QuestFieldPattern.Off || IsPainting(Pattern)) return this;
+            if (Pattern == QuestFieldPattern.Off || IsPainting(Pattern) || IsPassage) return this;
             bool apply = IsPainting(painting) && float.IsFinite(bands.sqrMagnitude) &&
                 float.IsFinite(onset) && float.IsFinite(amount) && amount > 0f;
             Vector4 signal = apply ? new Vector4(Mathf.Clamp01(bands.x), Mathf.Clamp01(bands.y),
@@ -148,6 +148,7 @@ namespace SplatXR
         public QuestSplatField WithQuietZone(float metres = 2f)
         {
             if (!Active || !(metres >= 0f && metres <= 10f)) return default;
+            if (IsPassage) metres = Mathf.Max(2f, metres);
             return metres == QuietRadius ? this :
                 new QuestSplatField(this, Cool, Mid, Warm, HasEmitter, Influence, metres);
         }
@@ -222,6 +223,33 @@ namespace SplatXR
             Warm = Colors[first + 2];
         }
 
+        /// <summary>
+        /// Exclusive one-scan exchange using the existing FLOW variant.
+        /// The stationary world anchor is supplied in post-material scan units.
+        /// Send 0 for an intact scan and 1 while the horizon alone is visible.
+        /// </summary>
+        public static QuestSplatField Passage(Vector3 origin, double beats, float u, float bass, float treble)
+        {
+            if (!float.IsFinite(origin.sqrMagnitude) || !double.IsFinite(beats) || beats < 0 ||
+                !float.IsFinite(u) || !float.IsFinite(bass) || !float.IsFinite(treble)) return default;
+            var input = new Vector4(Mathf.Clamp01(bass), 0f, Mathf.Clamp01(treble), 0f);
+            return new QuestSplatField(origin, input, new Vector4((float)(beats % 64.0), 6f, Mathf.Clamp01(u), 0f));
+        }
+
+        public bool IsPassage => Pattern == QuestFieldPattern.Shockwave && Clock.y == 6f;
+
+        private QuestSplatField(Vector3 anchor, Vector4 input, Vector4 clock)
+        {
+            this = default;
+            Pattern = QuestFieldPattern.Shockwave;
+            HasEmitter = false;
+            QuietRadius = 2f;
+            Origin = new Vector4(anchor.x, anchor.y, anchor.z, 1f);
+            Signal = input;
+            Clock = clock;
+            Cool = Mid = Warm = default;
+        }
+
         // RGB still carries only the palette. The spare words of the three
         // float4 uniforms carry mask center minus program origin in scan units.
         internal Vector4 Influence => new Vector4(Cool.w, Mid.w, Warm.w, Clock.w);
@@ -234,6 +262,7 @@ namespace SplatXR
         /// </summary>
         public QuestSplatField WithInfluence(Vector3 center, float radius)
         {
+            if (IsPassage) return this;
             if (!Active || !float.IsFinite(center.sqrMagnitude) || !ValidRadius(radius))
                 return default;
             Vector3 offset = radius == 0f ? default : center - (Vector3)Origin;
@@ -277,7 +306,7 @@ namespace SplatXR
         /// </summary>
         public QuestSplatField WithEmitter(bool enabled = true)
         {
-            enabled &= QuestFieldFragments.Supports(Pattern);
+            enabled &= !IsPassage && QuestFieldFragments.Supports(Pattern);
             return enabled == HasEmitter ? this : new QuestSplatField(this, Cool, Mid, Warm, enabled, Influence);
         }
 

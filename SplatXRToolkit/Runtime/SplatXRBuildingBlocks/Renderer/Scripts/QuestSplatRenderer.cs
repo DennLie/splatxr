@@ -55,6 +55,9 @@ namespace SplatXR
         public readonly QuestFieldPattern GameField;
         /// <summary>The actual painting, including a standalone style. Off if no paint was drawn.</summary>
         public readonly QuestFieldPattern GamePainting;
+        /// <summary>A scene transition used the exclusive FLOW slot in this submission.</summary>
+        public readonly bool Passage;
+        public readonly float PassagePhase;
         /// <summary>Separate fragment mesh pieces submitted per pass, before culling and flight envelopes.</summary>
         public readonly int FragmentCount;
         /// <summary>A shared GPU calculation for the flying pieces was queued before the scan.</summary>
@@ -73,7 +76,7 @@ namespace SplatXR
             bool gameColor = false, float gameMotionGain = 0f, bool gameTwist = false, float gameMotionGain2 = 0f,
             bool gameWave = false, QuestFieldPattern gameField = QuestFieldPattern.Off, int fragmentCount = 0,
             bool preparedFlight = false, bool preparedProjection = false,
-            QuestFieldPattern gamePainting = QuestFieldPattern.Off)
+            QuestFieldPattern gamePainting = QuestFieldPattern.Off, float passagePhase = -1f)
         {
             Frame = frame;
             Passes = passes;
@@ -85,6 +88,8 @@ namespace SplatXR
             GameWave = gameWave;
             GameField = gameField;
             GamePainting = QuestSplatField.IsPainting(gameField) ? gameField : gamePainting;
+            Passage = passagePhase >= 0f;
+            PassagePhase = Passage ? passagePhase : 0f;
             FragmentCount = fragmentCount;
             PreparedProjection = scanPass && preparedProjection;
             PreparedFlight = preparedFlight && scanPass && fragmentCount > 0;
@@ -298,6 +303,17 @@ namespace SplatXR
             return Projection != null;
         }
         internal Vector2Int FocusedScanSize => scanPass?.FocusedSize ?? default;
+        private QuestScanProbe scanProbe;
+        internal QuestScanWarmup LastScanWarmup => scanPass?.Warmup ?? default;
+        internal RenderTexture WarmupStamp => scanProbe?.Stamp;
+
+        internal bool RequestScanWarmup(QuestFieldPattern pattern, bool shared,
+            QuestFieldPattern painting = QuestFieldPattern.Off) =>
+            Ready && Packed && supportsField && (!shared || Projection != null) &&
+            (painting == QuestFieldPattern.Off || supportsPaint) &&
+            (scanProbe ??= new QuestScanProbe(pages.Length, FieldKeywords)).Request(Time.frameCount,
+                pattern, shared, painting, paintLayer);
+
         private QuestPortalCommands portalCommands;
 
         internal bool PortalQueued(Camera left, Camera right) => portalCommands?.Queued(left, right) == true;
@@ -957,7 +973,7 @@ namespace SplatXR
             return PulseHistory.Save;
         }
 
-        private static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field,
+        internal static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field,
             Vector4 eye, in Matrix4x4 localToWorld)
         {
             properties.SetVector(FieldOriginId, field.Origin);
@@ -1010,6 +1026,7 @@ namespace SplatXR
             QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default,
             bool blendLodFallback = false)
         {
+            var probe = scanProbe?.Take(Time.frameCount);
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
             UsingLocalPulse = false;
@@ -1017,6 +1034,13 @@ namespace SplatXR
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
+            if (gameColor.Field.IsPassage)
+            {
+                // A loading transition owns the scan and its light. Suppress
+                // stale radial, twist or grade values before selecting a pose.
+                gamePulse = secondPulse = pulseRegion = default;
+                gameColor = default(QuestSplatColor).WithField(gameColor.Field);
+            }
             if (secondPulse.Armed &&
                 !QuestLocalPulse.TryPair(ref gamePulse, ref secondPulse, hasDualKeyword && supportsHitColor))
                 secondPulse = default;
@@ -1668,7 +1692,7 @@ namespace SplatXR
                 // The optional mesh lives outside the sort and scan texture. Do not
                 // draw it on a cropped view, through an unready list or in a backdrop pass.
                 float opacity = field && Fragments != null ? Mathf.Clamp01(source.GetFloat(TransparencyId)) : 0f;
-                var pieces = opacity > 0f && !view.Crop && !TemporaryCoverage && backdropStart <= 0f &&
+                var pieces = opacity > 0f && !gameColor.Field.IsPassage && !view.Crop && !TemporaryCoverage && backdropStart <= 0f &&
                     QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
                 if (pieces != null)
                 {
@@ -1694,7 +1718,8 @@ namespace SplatXR
                     LastSubmission = new QuestSubmission(Time.frameCount, passes, SubmittedCount, orderVersion,
                         AppliedSplatBudget, scanPass, tinted, deform ? gain : 0f, twist, dual ? secondPulse.Gain : 0f, wave,
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, pieces?.Count ?? 0,
-                        scanPass && this.scanPass.PreparedFlight, scanPass && this.scanPass.PreparedProjection, painting);
+                        scanPass && this.scanPass.PreparedFlight, scanPass && this.scanPass.PreparedProjection, painting,
+                        field && gameColor.Field.IsPassage ? gameColor.Field.Clock.z : -1f);
                 }
                 // Consume on the next submission, even if a live field or a fallback
                 // path supersedes the request. Never change the scan's own uniforms.
@@ -1704,13 +1729,16 @@ namespace SplatXR
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)
                 {
                     scanPass ??= new QuestScanPass();
+                    if (warmup != null || !supportsField || view.Crop || TemporaryCoverage ||
+                        gameColor.Active || gamePulse.Armed || secondPulse.Armed || directional || shadow)
+                        probe = null;
                     // Only the plain and field-only variants have equivalent compute kernels.
                     // Keep the original material for hits, world lighting and every mixed path.
                     var projection = trimEdges && denseProxies && !filterThinSplats && !correctSplatShape &&
                         !view.Crop && !TemporaryCoverage && !directional && !shadow && !deform && !dual &&
                         !wave && !colorOnly && gameColor.Tint.w <= 0f ? Projection : null;
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
-                        instances, isolatedScanSide, warmup == null ? pieces : Fragments,
+                        instances, probe, isolatedScanSide, warmup == null ? pieces : Fragments,
                         warmup ?? flightProperties, warmup != null,
                         projection, drawOrder, field ? gameColor.Field.Family : -1))
                     {
@@ -1982,6 +2010,7 @@ namespace SplatXR
             scanPass?.Dispose();
             paintLayer?.Dispose();
             Projection?.Dispose();
+            scanProbe?.Dispose();
             Projection = null;
             portalCommands?.Dispose();
             Fragments?.Dispose();

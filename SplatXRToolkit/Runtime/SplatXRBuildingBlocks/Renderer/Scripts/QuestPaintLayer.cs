@@ -79,6 +79,10 @@ namespace SplatXR
             this.canvas = canvas;
         }
 
+        // A hidden probe may never overwrite the live writer's index plane.
+        internal QuestPaintLayer CreateProbe(GraphicsBuffer[] samples) =>
+            samples.Length == pages.Length ? Create(shader, samples, 1) : null;
+
         internal GraphicsBuffer Prepare(in QuestSplatField field, MaterialPropertyBlock properties,
             float scale, GraphicsBuffer order)
         {

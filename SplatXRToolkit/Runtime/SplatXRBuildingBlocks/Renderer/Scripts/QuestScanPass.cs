@@ -35,6 +35,7 @@ namespace SplatXR
             int instances, int side, MaterialPropertyBlock flight, bool warmup) fallback;
         internal bool PreparedFlight { get; private set; }
         internal bool PreparedProjection { get; private set; }
+        internal QuestScanWarmup Warmup { get; private set; }
         private CommandBuffer commands;
         private Material composite;
         private int frame;
@@ -101,7 +102,8 @@ namespace SplatXR
             material.GetFloat(Temperature) == 0f && material.GetFloat(Cdl) <= .5f;
 
         public bool Queue(Camera camera, Shader shader, int layer, Mesh mesh, Material material,
-            MaterialPropertyBlock properties, int instances, int isolatedScanSide = 0, QuestFieldFragments pieces = null,
+            MaterialPropertyBlock properties, int instances, QuestScanProbe probe,
+            int isolatedScanSide = 0, QuestFieldFragments pieces = null,
             MaterialPropertyBlock flight = null, bool warmup = false, QuestScanProjection projection = null,
             GraphicsBuffer order = null, int fieldFamily = -1)
         {
@@ -169,6 +171,8 @@ namespace SplatXR
                 isolated ? joinProperties : null);
             // A late camera target change must discard both draws.
             pieces?.Queue(commands, flight, prepared);
+            var hidden = probe?.Record(commands, camera, layerDesc, LayerId, scan, target, mesh,
+                material, raster, isolated, projection) ?? default;
             commands.ReleaseTemporaryRT(LayerId);
             if (attached != camera || !QuestCameraBuffers.Contains(camera, commands, ref attachedCount))
             {
@@ -182,7 +186,8 @@ namespace SplatXR
             QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
             PreparedFlight = prepared;
             PreparedProjection = projected;
-            fallback = projected ? (layer, mesh, material, properties, instances, isolatedScanSide,
+            Warmup = hidden;
+            fallback = projected || hidden.SharedProjection ? (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
             frame = Time.frameCount;
             layerMask = 1 << layer;
@@ -201,12 +206,13 @@ namespace SplatXR
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
-            else if (camera == attached && PreparedProjection && !QuestScanProjection.Compatible(camera))
+            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection) &&
+                !QuestScanProjection.Compatible(camera))
             {
                 var draw = fallback;
                 if (!draw.material || !draw.mesh || !composite ||
                     !Queue(camera, composite.shader, draw.layer, draw.mesh, draw.material, draw.properties,
-                        draw.instances, draw.side, queuedPieces, draw.flight, draw.warmup))
+                        draw.instances, null, draw.side, queuedPieces, draw.flight, draw.warmup))
                     Detach();
             }
         }
@@ -221,6 +227,7 @@ namespace SplatXR
             attached = null;
             PreparedFlight = false;
             PreparedProjection = false;
+            Warmup = default;
             fallback = default;
             destination = null;
             focusedSize = default;

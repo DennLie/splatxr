@@ -2593,6 +2593,107 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator PassagePreservesBothPathsAndCanBridgeAnEmptyScan()
+        {
+            if (!ProjectionBackend || QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("A linear project with a projection backend is required.");
+            var compute = LoadProjectionShader();
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            camera.transform.position = Vector3.back * 2f;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var gpu = library.Current;
+            camera.enabled = false;
+            Assert.IsTrue(library.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                compute, Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 2));
+            const int w = 488;
+            var wide = new RenderTexture(w, w, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var checker = new Texture2D(w, w, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            Vector3 eye = camera.transform.position;
+            Color32[] Capture()
+            {
+                camera.Render();
+                RenderTexture.active = wide;
+                checker.ReadPixels(new Rect(0, 0, w, w), 0, 0, false);
+                RenderTexture.active = prior;
+                return checker.GetPixels32();
+            }
+            Color32[] Draw(float phase, bool shared, bool inject = false)
+            {
+                library.UseScanProjection = shared;
+                var field = phase < 0 ? default : QuestSplatField.Passage(eye, 63.98, phase, .9f, .8f);
+                var color = inject ? QuestSplatColor.Global(Vector3.up, 1f) : default;
+                var pulse = inject ? new QuestLocalPulse(Vector3.forward * 2f, .5f, .6f) : default;
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                    trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 400,
+                    gameColor: color.WithField(field), gamePulse: pulse);
+                var draw = gpu.LastSubmission;
+                Assert.IsTrue(draw.ScanPass);
+                Assert.AreEqual(shared, draw.PreparedProjection);
+                Assert.AreEqual(phase >= 0, draw.Passage);
+                Assert.AreEqual(Mathf.Max(phase, 0f), draw.PassagePhase);
+                Assert.AreEqual(field.Pattern, draw.GameField);
+                Assert.AreEqual(QuestFieldPattern.Off, draw.GamePainting);
+                Assert.AreEqual(0, draw.FragmentCount);
+                Assert.AreEqual(0, draw.GameMotionGain);
+                Assert.IsFalse(draw.GameWave || draw.GameTwist || gpu.UsingLocalPulse);
+                return Capture();
+            }
+            long Difference(Color32[] a, Color32[] b)
+            {
+                long diff = 0;
+                for (int i = 0; i < a.Length; ++i)
+                    diff += Mathf.Abs(a[i].r - b[i].r) + Mathf.Abs(a[i].g - b[i].g) +
+                        Mathf.Abs(a[i].b - b[i].b) + Mathf.Abs(a[i].a - b[i].a);
+                return diff;
+            }
+            try
+            {
+                camera.targetTexture = wide;
+                Assert.IsTrue(wide.Create());
+                var normal = Draw(-1f, false);
+                Assert.IsTrue(System.Array.Exists(normal, p => p.a > 32));
+                foreach (bool prepared in new[] { false, true })
+                {
+                    var before = Draw(-1f, prepared);
+                    Assert.AreEqual(0, Difference(before, Draw(0f, prepared, true)), "intact");
+                    var half = Draw(.52f, prepared);
+                    Assert.Greater(Difference(before, half), 1000, "transition");
+                    Assert.IsTrue(System.Array.Exists(half, p => p.a > 16));
+                    Assert.AreEqual(0, Difference(half, Draw(.52f, prepared, true)), "stale pulse or tint");
+                    var hidden = Draw(1f, prepared);
+                    Assert.IsFalse(System.Array.Exists(hidden, p => p.a > 0 || p.r > 0 || p.g > 0 || p.b > 0));
+                    Assert.AreEqual(0, Difference(before, Draw(-1f, prepared)), "restore");
+                }
+                Assert.Less(Difference(Draw(.52f, false), Draw(.52f, true)) / (4.0 * w * w), .05);
+                Draw(1f, true);
+                var clock = new PassageClock();
+                Assert.IsTrue(clock.Begin(60));
+                using var ribbon = new PassageRibbon(Shader.Find("Hidden/SplatXR/PassageRibbon"));
+                Assert.IsFalse(ribbon.Draw(camera, eye, eye, clock.Frame));
+                for (int i = 1; i <= 192; ++i)
+                    Assert.IsTrue(clock.Advance(60 + i / 48.0, .9f, .8f));
+                Assert.AreEqual(PassageStage.Covered, clock.Stage);
+                Assert.IsTrue(ribbon.Draw(camera, eye, eye, clock.Frame));
+                var glow = Capture();
+                Assert.IsTrue(System.Array.Exists(glow, p => p.g > 16 && p.b > 16), "missing bridge");
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = prior;
+                wide.Release();
+                Object.Destroy(wide);
+                Object.Destroy(checker);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator PreparedScanMatchesAllFieldsAndReturnsToVertexDrawing()
         {
             if (QualitySettings.activeColorSpace != ColorSpace.Linear)

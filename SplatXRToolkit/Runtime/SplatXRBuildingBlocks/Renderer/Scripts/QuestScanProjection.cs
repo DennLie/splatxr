@@ -124,6 +124,12 @@ namespace SplatXR
             this.capacity = capacity;
         }
 
+        // Reuse the same shader assets and page layout, never the live
+        // projection buffer, materials or user selection. One 64-byte record.
+        internal QuestScanProjection CreateProbe(GraphicsBuffer[] samples) =>
+            capture && Draw && project && samples.Length == pages.Length
+                ? Create(capture.shader, project, Draw.shader, samples, 1) : null;
+
         // The shared scan clips one center and then emits the same z/w for the
         // four corners. This is equivalent only if horizontal and vertical
         // offsets cannot change either depth or w. Eye rotations and asymmetric

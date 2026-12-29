@@ -219,7 +219,17 @@ void ProjectScan(uint i)
 #if defined(SPLATXR_FIELD_ACTIVE)
     // The live ray is shared by the two projections. _SplatFieldShift
     // restores the radial key used by this order, even during a step.
-    SplatField field = EvaluateField(center, FieldExtent(factor, _ScaleFactor));
+    SplatField field = (SplatField)0;
+#if defined(SPLATXR_FIELD_FLOW)
+    PassagePose passage = (PassagePose)0;
+    UNITY_BRANCH if (PassageOn())
+    {
+        passage = PassageBound(center, factor);
+        field.offset = passage.delta;
+    }
+    else
+#endif
+        field = EvaluateField(center, FieldExtent(factor, _ScaleFactor));
     float3 restColor = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
     float4 pigment = ResolvePaint(i, center, restColor, field, factor);
     center += field.offset;
@@ -259,6 +269,13 @@ void ProjectScan(uint i)
         float3 rgb = SplatInkInput(color, guard, y);
         float3 change = FieldColor(rgb, y, guard, field.ink);
         color = SplatInkResult(color, rgb, FieldFinish(rgb, guard, change, field));
+    }
+#endif
+#if defined(SPLATXR_FIELD_FLOW)
+    UNITY_BRANCH if (PassageOn())
+    {
+        alpha *= passage.alpha;
+        color = PassageShade(color, passage);
     }
 #endif
     SavePair(row, left, right, ScanVisibleRecord(color, alpha, trim, densityCode, left.state, right.state));

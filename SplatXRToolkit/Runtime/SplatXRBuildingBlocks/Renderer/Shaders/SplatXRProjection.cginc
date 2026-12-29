@@ -437,6 +437,8 @@ float3 SplatGameColor(float3 rgb, float3 world, float3 rest)
 }
 #endif
 
+#include "PassageFlow.cginc"
+
 float3 gradeColor(float3 color, float3 effectData)
 {
 #if defined(SPLATXR_EFFECT)
@@ -597,7 +599,17 @@ v2f vert (appdata v)
 #if defined(SPLATXR_FIELD_ACTIVE)
     float3 localCenter = centerPos * _ScaleFactor;
     float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
-    SplatField field = EvaluateField(localCenter, FieldExtent(L, _ScaleFactor));
+    SplatField field = (SplatField)0;
+#if defined(SPLATXR_FIELD_FLOW)
+    PassagePose passage = (PassagePose)0;
+    UNITY_BRANCH if (PassageOn())
+    {
+        passage = PassageBound(localCenter, L);
+        field.offset = passage.delta;
+    }
+    else
+#endif
+        field = EvaluateField(localCenter, FieldExtent(L, _ScaleFactor));
     float4 pigment = ResolvePaint(orderIndex, localCenter, color, field, L);
     // Both eyes and all vertices share the same two optional hit slots.
     // Avoid radial influence, shape and tint math when only the field is bound.
@@ -606,6 +618,9 @@ v2f vert (appdata v)
     float3 offset = 0;
     bool useHits = _SplatLocalGain != 0.0 || _SplatSecondGain != 0.0 ||
         _SplatHitTint.w > 0.0 || _SplatSecondTint.w > 0.0;
+    #if defined(SPLATXR_FIELD_FLOW)
+    if (PassageOn()) useHits = false;
+    #endif
     UNITY_BRANCH if (useHits)
     {
         radial = localCenter - _SplatLocalPulse.xyz;
@@ -940,6 +955,15 @@ v2f vert (appdata v)
     color = lerp(color, pigment.rgb, pigment.a);
     #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
+#if defined(SPLATXR_FIELD_FLOW) && defined(SPLATXR_FIELD_ACTIVE)
+    UNITY_BRANCH if (PassageOn())
+    {
+        // Fade after trim and LoD coverage. Even the quad stays fixed near the head.
+        o.colorOpacity.a *= passage.alpha;
+        o.colorOpacity.rgb = PassageShade(o.colorOpacity.rgb, passage);
+        return o;
+    }
+#endif
     #if defined(SPLATXR_GAME_COLOR_ACTIVE)
 #if defined(SPLATXR_HIT_COLOR)
     float tintMix = _SplatGameTint.w + _SplatHitTint.w + _SplatWaveTint.w;

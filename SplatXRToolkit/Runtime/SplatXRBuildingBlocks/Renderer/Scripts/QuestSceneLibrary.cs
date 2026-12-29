@@ -143,6 +143,23 @@ namespace SplatXR
         }
 
         /// <summary>
+        /// Request one invisible draw in the next scan pass of this frame.
+        /// Call once in early Update after a scene has been published. Off selects
+        /// the base program. Shared projection needs PrepareScanProjection and a
+        /// compatible isolated view. Neither request changes UseScanProjection.
+        /// Supply a secondary painting with a motion program to exercise the
+        /// mixed writer after PreparePaintLayer. Use one style from each family.
+        /// An active effect, an incompatible draw or a missed frame consumes the
+        /// request. True indicates acceptance only. See LastScanWarmup.
+        /// </summary>
+        public bool RequestScanWarmup(QuestFieldPattern pattern, bool sharedProjection = false,
+            QuestFieldPattern painting = QuestFieldPattern.Off) =>
+            !IsLoading && Current?.RequestScanWarmup(pattern, sharedProjection, painting) == true;
+
+        /// <summary>Separate from the visible QuestSubmission and the optional flight.</summary>
+        public QuestScanWarmup LastScanWarmup => Current?.LastScanWarmup ?? default;
+
+        /// <summary>
         /// Optionally build one reusable mesh of flying pieces for the current scan.
         /// Call once after sceneChanged, on the main thread. The entry point is in
         /// original scan units before the material scale. Zero means unavailable.
