@@ -35,6 +35,9 @@ namespace SplatXR
             int instances, int side, MaterialPropertyBlock flight, bool warmup) fallback;
         internal bool PreparedFlight { get; private set; }
         internal bool PreparedProjection { get; private set; }
+        private static readonly int WingDepthId = Shader.PropertyToID("_SxrWingOwnDepth");
+        private int wingCount;
+        internal int SubmittedWingCount => frame == Time.frameCount && attached ? wingCount : 0;
         private int brushCount;
         internal int SubmittedBrushCount => frame == Time.frameCount && attached ? brushCount : 0;
         internal QuestScanWarmup Warmup { get; private set; }
@@ -134,7 +137,15 @@ namespace SplatXR
                 material.shader.keywordSpace.FindKeyword(FocusKeyword).isValid &&
                 SystemInfo.IsFormatSupported(GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormatUsage.Linear);
             if (group != null && !isolated) return false;
+            var wings = isolated && group == null && brush != null ? brush.Wings : null;
+            bool ready = wings != null && wings.VisibleLimit > 0 && QuestScanProjection.Compatible(camera) &&
+                SystemInfo.IsFormatSupported(GraphicsFormat.D16_UNorm, GraphicsFormatUsage.Render);
+            // Use one complete route per frame. Keep the existing isolated
+            // route for old materials and callers that did not opt in.
+            bool directWings = ready && wings.WantsFullResolution;
+            bool surface = ready && !directWings;
             var layerDesc = desc;
+            if (surface) layerDesc.depthStencilFormat = GraphicsFormat.D16_UNorm;
             if (isolated)
             {
                 // Only an explicitly isolated scan can forgo camera depth.
@@ -168,7 +179,7 @@ namespace SplatXR
             commands.GetTemporaryRT(LayerId, layerDesc, isolated ? FilterMode.Bilinear : FilterMode.Point);
             if (isolated) commands.SetRenderTarget(scan);
             else commands.SetRenderTarget(scan, target);
-            commands.ClearRenderTarget(false, true, Color.clear);
+            commands.ClearRenderTarget(surface, true, Color.clear);
             properties.SetFloat(EncodedId, 1f);
             try
             {
@@ -178,9 +189,33 @@ namespace SplatXR
             finally { properties.SetFloat(EncodedId, 0f); }
             int marks = isolated && group == null && brush != null
                 ? brush.Record(commands, camera, mesh, material, properties, raster, brushField) : 0;
-            commands.SetRenderTarget(target);
+            int shapes = surface ? wings.Record(commands, mesh, material, properties, raster, brushField) : 0;
+            if (directWings)
+            {
+                // desc already matches the full XR array or mono target, 1x MSAA.
+                // Do not use the downsampled layerDesc or the camera depth.
+                var depthDesc = desc;
+                depthDesc.graphicsFormat = GraphicsFormat.None;
+                depthDesc.depthStencilFormat = GraphicsFormat.D16_UNorm;
+                commands.GetTemporaryRT(WingDepthId, depthDesc, FilterMode.Point);
+                var ownDepth = new RenderTargetIdentifier(WingDepthId, 0, CubemapFace.Unknown, slice);
+                commands.SetRenderTarget(target, RenderBufferLoadAction.Load, RenderBufferStoreAction.Store,
+                    ownDepth, RenderBufferLoadAction.DontCare, RenderBufferStoreAction.DontCare);
+                // Keep Unity's depth clear convention, including reversed Z.
+                commands.ClearRenderTarget(true, false, Color.clear);
+            }
+            else commands.SetRenderTarget(target);
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
+            if (directWings)
+            {
+                // The scan was composited once. Its real anchor discs now
+                // write depth only, the surfaces blend only covered samples.
+                var fullRaster = new Vector4(desc.width, desc.height, desc.width, desc.height);
+                shapes = wings.Record(commands, mesh, material, properties, fullRaster, brushField);
+                commands.SetRenderTarget(target);
+                commands.ReleaseTemporaryRT(WingDepthId);
+            }
             // A late camera target change must discard both draws.
             pieces?.Queue(commands, flight, prepared);
             var hidden = probe?.Record(commands, camera, layerDesc, LayerId, scan, target, mesh,
@@ -199,8 +234,9 @@ namespace SplatXR
             PreparedFlight = prepared;
             PreparedProjection = projected;
             Warmup = hidden;
+            wingCount = shapes;
             brushCount = marks;
-            fallback = group == null && (projected || hidden.SharedProjection || marks > 0) ? (layer, mesh, material, properties, instances, isolatedScanSide,
+            fallback = group == null && (projected || hidden.SharedProjection || marks > 0 || shapes > 0) ? (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
             frame = Time.frameCount;
             layerMask = group?.LayerMask ?? (1 << layer);
@@ -219,7 +255,7 @@ namespace SplatXR
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
-            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection || brushCount > 0) &&
+            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection || brushCount > 0 || wingCount > 0) &&
                 !QuestScanProjection.Compatible(camera))
             {
                 var draw = fallback;
@@ -240,7 +276,7 @@ namespace SplatXR
             attached = null;
             PreparedFlight = false;
             PreparedProjection = false;
-            brushCount = 0;
+            brushCount = wingCount = 0;
             Warmup = default;
             fallback = default;
             destination = null;

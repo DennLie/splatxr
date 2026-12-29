@@ -1,0 +1,81 @@
+# Motion attached to a scan
+
+The optional surface layer uses the same [SXRB anchors](BrushMarks.md)
+as the brush renderer. The field moves the scan itself. Three programs
+also draw geometry sampled from that scan.
+
+| Pattern | Shape | Initial limit |
+| --- | --- | ---: |
+| `VoxelWave` (7) | Coloured cells that open along local hinges | 1,792 |
+| `Fireworks` (22) | Separate launches at up to six surface sites with drag and gravity | 1,024 |
+| `Strings` (121) | Translucent fans attached to moving surface samples | 192 |
+
+## Prepare once per scan
+
+Keep serialized shader references to `Hidden/SplatXR/QuestBrushMarks` and
+`Hidden/SplatXR/QuestScanWings`. Keep the projection shader, compute kernels
+and drawing materials from the same package version. Build and verify the
+brush set off the main thread as described in the brush guide. Check the
+scene ID and generation. Then publish it on the main thread.
+
+```csharp
+if (library.PrepareBrushLayer(brushShader, data, stageWings: true))
+{
+    var brush = library.BrushLayer;
+    if (brush.PrepareWings(surfaceShader, isObject, pivot, span))
+    {
+        brush.Wings.CellLimit = 1024;
+        brush.Wings.SparkLimit = 768;
+        brush.Wings.FanLimit = 128;
+    }
+}
+```
+
+Supply a pivot in **unscaled scan coordinates**. For an isolated subject
+use its centre and a positive characteristic half extent. For a room use
+the authored focal point and a positive reference size in scan units.
+The room field also adapts the size to each sample's distance from the scan
+origin. Keep the model upright with uniform scale.
+
+The two-argument brush loader omits the CPU data needed to build these
+attachments. With staging enabled the brush retains the source set until
+preparation succeeds or the scene is released. The layers share the GPU
+anchor buffer. Releasing the scene disposes of both layers. Prepare outside
+the music loop to avoid allocation and shader setup during playback.
+
+## Drive and inspect
+
+* Assign a matching field with `WithQuietZone(2f)` or a larger radius.
+  Both eyes share the pose, the music samples and the cylinder about the
+  live head position. A custom field palette affects both layers. A field
+  emitter directs a subset of launches toward the chosen start point.
+* The wing layer starts enabled. Brush visibility is independent. Use
+  `Wings.Reset()` after explicit seeks and track changes. The history
+  samples the previous 375 ms. Reset it on a hard mute and omit that
+  field. A gradual release can use the normal signal decay.
+* For comparisons set `Wings.Opacity` to zero or the matching limit to zero
+  to retain the surface motion and skip the additional draw. Disabling
+  `Wings.Enabled` opts out of the surface version of the program. Without
+  a prepared layer the existing field and fragment behaviour apply on
+  single scans. On a prepared layer a disabled surface controls motion
+  without restoring the older decorative fragments.
+* The extra draw needs the isolated single-scan path, a compatible forward
+  camera and a renderable D16 depth buffer. With an active surface field
+  and no compatible depth target the new base motion can still run alone.
+  The cover pass estimates occlusion from a subset of scan samples.
+  Thin edges can show gaps. Attachments have no separate colliders,
+  selection targets or shadow casters. Groups can use the surface field
+  on a scan but omit attachments and legacy pieces for these three modes.
+* `Wings.FullResolution` defaults to false. For wide translucent fans, set
+  it to true to project their triangles directly in the final eye raster.
+  This avoids interpolating a straight edge across the nonlinear focus
+  transition. It uses a private, full-sized D16 depth target for this draw
+  and linear-light blending on the camera colour target. The original
+  camera depth buffer is left intact. Compare the extra depth coverage and
+  GPU cost before enabling it for a scene. Older surface shaders without
+  the matching target tag retain the isolated path.
+* Read `library.SubmittedWingCount` and `library.SubmittedBrushCount` in
+  the camera callback. Both counts precede GPU visibility tests. Compare
+  the same view, effect time, scan limit, thermal state and focus level.
+  Record app frames, GPU times and switch costs separately. The limits
+  count different shapes with different costs. They imply no frame rate.

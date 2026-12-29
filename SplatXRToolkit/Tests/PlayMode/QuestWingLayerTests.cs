@@ -1,0 +1,282 @@
+using System.Collections;
+using System.Runtime.InteropServices;
+using NUnit.Framework;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.TestTools;
+
+namespace SplatXR.Tests
+{
+    public sealed class QuestWingLayerTests
+    {
+        private static QuestBrushSet Sample(float distance)
+        {
+            var rows = new QuestBrushAnchor[120];
+            var bits = MemoryMarshal.Cast<QuestBrushAnchor, int>(rows);
+            for (int i = 0; i < rows.Length; ++i)
+            {
+                int group = i / 4;
+                float x = ((group % 6) - 2.5f) * .2f + .035f + ((i % 2) - .5f) * .008f;
+                float y = ((group / 6) - 1.5f) * .2f + .035f + ((i % 4) / 2 - .5f) * .008f;
+                bits[i * 8] = System.BitConverter.SingleToInt32Bits(x);
+                bits[i * 8 + 1] = System.BitConverter.SingleToInt32Bits(y);
+                bits[i * 8 + 2] = System.BitConverter.SingleToInt32Bits(distance + .03f);
+                bits[i * 8 + 3] = System.BitConverter.SingleToInt32Bits(.025f);
+                bits[i * 8 + 4] = unchecked((int)0xfa2e3af5);
+                bits[i * 8 + 5] = 0x00483abd;
+                bits[i * 8 + 6] = 0x7f7f7fff;
+                bits[i * 8 + 7] = unchecked(0x194eb17a + 1511271 * i);
+            }
+            return QuestBrushSet.Select("test", rows, rows.Length, QuestBrushLevels.All, default);
+        }
+
+        [Test]
+        public void SixNodesAndCellsUseRealPointsInRawSpace()
+        {
+            var data = Sample(4f);
+            var nodes = QuestWingNodes.Build(data, true, 0, 0, 4, 1.3f);
+            Assert.AreEqual(24, nodes.Length);
+            for (int i = 0; i < 6; ++i)
+            {
+                Assert.AreEqual(4.03f, nodes[4*i+2], .0001f);
+                Assert.Greater(nodes[4*i+3], .10f);
+                for (int j = 0; j < i; ++j)
+                    Assert.IsTrue(nodes[4*i] != nodes[4*j] || nodes[4*i+1] != nodes[4*j+1]);
+            }
+            var cells = QuestWingBlocks.Build(data, true, 0, 0, 4, 1.3f);
+            Assert.AreEqual(30, cells.Length);
+            Assert.AreEqual(32, Marshal.SizeOf<QuestWingBlock>());
+            Assert.AreEqual(7, QuestWingBlocks.Build(data, true, 0, 0, 4, 1.3f, 7).Length);
+            Assert.Zero(QuestWingBlocks.Build(data, true, 0, 0, 4, 1.3f, 0).Length);
+            foreach (var b in cells)
+            {
+                Assert.AreEqual(.1f, b.Size, .00001f);
+                Assert.AreEqual(4.03f, b.Z, .00001f);
+                Assert.AreEqual(245f / 255, b.R, .00001f);
+            }
+            Assert.Throws<System.ArgumentOutOfRangeException>(() =>
+                QuestWingBlocks.Build(data, false, 0, 0, 4, float.NaN));
+            Assert.Throws<System.OperationCanceledException>(() =>
+                QuestWingNodes.Build(data, true, 0, 0, 4, 1.3f, cancellation: new System.Threading.CancellationToken(true)));
+        }
+
+        [TestCase(7)]
+        [TestCase(22)]
+        [TestCase(121)]
+        public void PaletteDetectsAnAuthoredChangeWithoutEatingTheMask(int id)
+        {
+            var field = QuestSplatField.Sample((QuestFieldPattern)id, default, 0, Vector3.one, 0)
+                .WithQuietZone(2f).WithInfluence(Vector3.right, 10f);
+            Assert.IsFalse(field.CustomPalette);
+            var custom = field.WithPalette(Vector3.up, Vector3.up);
+            Assert.IsTrue(custom.CustomPalette);
+            Assert.AreEqual(field.Influence, custom.Influence);
+            Assert.IsTrue(custom.WithEmitter().WithQuietZone(3f).CustomPalette);
+            Assert.IsFalse(default(QuestSplatField).CustomPalette);
+        }
+
+        [Test]
+        public void SampledTimeTracksTempoWithoutASeamAt64()
+        {
+            var h = new QuestWingHistory();
+            for (int i = 0; i <= 144; ++i)
+            {
+                double t = i / 90.0;
+                Assert.IsTrue(h.Push(t, new Vector4(.7f, .3f, .08f, .1f), (float)((60.1 + t * 2.5) % 64.0)));
+            }
+            for (int i = 0; i < 13; ++i)
+            {
+                Assert.AreEqual(.1 - i * (2.5 / 32), h.Ticks[i].x, .00001);
+                Assert.Greater(h.Signals[i].x, .6f);
+            }
+            Assert.IsFalse(h.Push(1.7, Vector4.one, float.NaN));
+            for (int i = 0; i < 13; ++i) Assert.AreEqual(Vector4.zero, h.Signals[i]);
+            Assert.IsTrue(h.Push(.2, Vector4.one, 4.1f));
+            Assert.IsTrue(h.Push(6, Vector4.zero, 18.3f));
+            Assert.AreEqual(18.3f, h.Ticks[12].x);
+            Assert.IsTrue(h.Push(6, Vector4.one, 18.5f));
+            Assert.AreEqual(18.5f, h.Ticks[0].x);
+            Assert.Greater(h.Signals[0].x, .9f);
+            Assert.IsTrue(h.Push(6, Vector4.zero, 18.6f));
+            Assert.AreEqual(Vector4.zero, h.Signals[0]);
+        }
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator DisplacementAndPatchesRespectTheSameQuietCylinder() =>
+            CaptureWings(false);
+
+        [UnityTest]
+        public IEnumerator FullResolutionPreservesTheCylinderAndCameraContract() =>
+            CaptureWings(true);
+
+        private static IEnumerator CaptureWings(bool fullResolution)
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear ||
+                SystemInfo.maxComputeBufferInputsVertex < 2 ||
+                (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan &&
+                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11))
+                Assert.Ignore("Needs the linear Built-in scan path.");
+
+            const int size = 512;
+            var camera = new GameObject("Surface test").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            camera.cullingMask = 1 << 29;
+            var go = new GameObject("Surface source") { layer = 29 };
+            var source = new Material(Shader.Find("SplatXR/SplatShader"));
+            var composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var shader = Shader.Find("Hidden/SplatXR/QuestBrushMarks");
+            var rt = new RenderTexture(size, size, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var pixel = new Texture2D(size, size, TextureFormat.RGBA32, false, true);
+            using var gpu = new QuestSplatRenderer(source, 3, true, null);
+            void Submit(QuestSplatField field, int focus = 400) =>
+                gpu.Render(camera, source, go.transform, 0, 0, false, default, default, default, 0, 0,
+                    trimEdges: true, denseProxies: true, scanComposite: composite,
+                    gameColor: default(QuestSplatColor).WithField(field), isolatedScanSide: focus);
+            Color32[] Capture()
+            {
+                camera.Render();
+                var old = RenderTexture.active;
+                try
+                {
+                    RenderTexture.active = rt;
+                    pixel.ReadPixels(new Rect(0, 0, size, size), 0, 0, false);
+                    return pixel.GetPixels32();
+                }
+                finally { RenderTexture.active = old; }
+            }
+            int Differences(Color32[] a, Color32[] b)
+            {
+                int n = 0;
+                for (int i = 0; i < a.Length; ++i)
+                    if (a[i].r != b[i].r || a[i].g != b[i].g || a[i].b != b[i].b || a[i].a != b[i].a) ++n;
+                return n;
+            }
+            const float distance = 4f;
+            Vector3 center = new Vector3(0, 0, distance);
+            QuestSplatField Motion(int id, double beat, float quiet = 2f) => QuestSplatField.Sample(
+                (QuestFieldPattern)id, center, beat, new Vector3(.84f, .56f, .73f), .7f).WithQuietZone(quiet);
+            try
+            {
+                Assert.IsTrue(rt.Create());
+                camera.targetTexture = rt;
+                var a = new Vector3(.003f, 0, 0);
+                var b = new Vector3(.003f, 0, .003f);
+                Assert.IsTrue(gpu.Prepare(default, new[] { center, center + .2f * Vector3.right,
+                        center + .2f * Vector3.up }, new[] { Vector3.right, Vector3.up, Vector3.forward },
+                    new[] { .75f, .8f, .65f }, new[] { a, a, a }, new[] { b, b, b }, 0));
+                var data = Sample(distance);
+                Assert.IsTrue(gpu.PrepareBrushLayer(shader, data, true));
+                var layer = gpu.BrushLayer;
+                var tool = Shader.Find("Hidden/SplatXR/QuestScanWings");
+                Assert.IsNotNull(tool);
+                Assert.IsFalse(layer.PrepareWings(shader, true, center, 1.3f));
+                Assert.IsFalse(layer.PrepareWings(tool, false, center, float.NaN));
+                Assert.IsTrue(layer.PrepareWings(tool, true, center, 1.3f));
+                Assert.IsFalse(layer.PrepareWings(tool, true, center, 1.3f));
+                var wing = layer.Wings;
+                Assert.IsFalse(wing.FullResolution);
+                wing.FullResolution = fullResolution;
+                Assert.AreEqual(fullResolution, wing.WantsFullResolution);
+                Assert.AreEqual(30, wing.CellCount);
+                for (int i = 0; i < 100; ++i)
+                {
+                    Submit(default);
+                    if (gpu.SubmittedCount == 3) break;
+                    yield return null;
+                }
+                Assert.AreEqual(3, gpu.SubmittedCount);
+                string path = UnityEditor.AssetDatabase.GUIDToAssetPath("df7104a321fe4977b634b76f242af262");
+                var project = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+                Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"), project,
+                    Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 3));
+                foreach (int id in new[] { 7, 22, 121 })
+                {
+                    wing.Enabled = true;
+                    wing.Reset();
+                    gpu.Projection.Enabled = id != 7;
+                    // Inside the protected cylinder no animated geometry, depth edge
+                    // or additive fragment may remain, even on a transient.
+                    var quiet = Motion(id, 4.12, 6f);
+                    wing.Opacity = 0;
+                    Submit(quiet);
+                    var still = Capture();
+                    wing.Opacity = 1;
+                    Submit(quiet);
+                    Assert.Zero(Differences(still, Capture()), "Quiet " + id);
+                    wing.Reset();
+                    int maximum = 0, tint = 0, placed = 0;
+                    for (int step = 0; step < 13; ++step)
+                    {
+                        yield return null;
+                        var field = Motion(id, 8.2 + step * .14);
+                        wing.Opacity = 0;
+                        Submit(field);
+                        Assert.Zero(gpu.SubmittedWingCount);
+                        var baseImage = Capture();
+                        wing.Opacity = 1;
+                        Submit(field);
+                        var decorated = Capture();
+                        Assert.AreEqual(id == 7 ? 30 : 120, gpu.SubmittedWingCount, "Submit " + id);
+                        Assert.Zero(gpu.SubmittedBrushCount);
+                        Assert.AreEqual(gpu.Projection.Enabled, gpu.LastSubmission.PreparedProjection);
+                        maximum = Mathf.Max(maximum, Differences(baseImage, decorated));
+                        if (step % 4 == 2)
+                        {
+                            Submit(field.WithPalette(Vector3.up, Vector3.up));
+                            tint = Mathf.Max(tint, Differences(decorated, Capture()));
+                            if (QuestFieldFragments.Supports((QuestFieldPattern)id))
+                            {
+                                Submit(field.WithEmitter());
+                                placed = Mathf.Max(placed, Differences(decorated, Capture()));
+                            }
+                        }
+                    }
+                    Assert.Greater(maximum, 32, "Visible " + id);
+                    Assert.Greater(tint, 16, "Palette " + id);
+                    if (QuestFieldFragments.Supports((QuestFieldPattern)id))
+                        Assert.Greater(placed, 1, "Placement " + id);
+                    Submit(Motion(id, 9.9), 0);
+                    Assert.Zero(gpu.SubmittedWingCount);
+                    Submit(Motion(id, 9.9, 1f));
+                    Assert.Zero(gpu.SubmittedWingCount);
+                    Submit(Motion(id, 9.9));
+                    Assert.Greater(gpu.SubmittedWingCount, 0);
+                    wing.Enabled = false;
+                    Submit(Motion(id, 9.9));
+                    Assert.Zero(gpu.SubmittedWingCount);
+                }
+                wing.Enabled = true;
+                Submit(Motion(7, 6.2));
+                Assert.AreEqual(30, gpu.SubmittedWingCount);
+                var lens = camera.projectionMatrix;
+                lens.m20 = .01f;
+                camera.projectionMatrix = lens;
+                Capture();
+                Assert.Zero(gpu.SubmittedWingCount);
+                camera.ResetProjectionMatrix();
+                Submit(Motion(8, 6.2));
+                Assert.Zero(gpu.SubmittedWingCount);
+                yield return null;
+                Assert.Zero(gpu.SubmittedWingCount);
+                Capture();
+                Assert.Zero(camera.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(rt);
+                Object.Destroy(pixel);
+                Object.Destroy(source);
+                Object.Destroy(go);
+                Object.Destroy(camera.gameObject);
+            }
+        }
+#endif
+    }
+}

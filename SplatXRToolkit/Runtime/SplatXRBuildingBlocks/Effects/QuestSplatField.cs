@@ -91,6 +91,19 @@ namespace SplatXR
         public QuestFieldPattern Pattern { get; }
         /// <summary>Some prepared pieces will launch at the field origin.</summary>
         public bool HasEmitter { get; }
+
+        internal bool CustomPalette
+        {
+            get
+            {
+                if (Pattern == QuestFieldPattern.Off) return false;
+                int first = 3 * ((int)Pattern - 1);
+                return !((Vector3)Cool).Equals((Vector3)Colors[first]) ||
+                    !((Vector3)Mid).Equals((Vector3)Colors[first + 1]) ||
+                    !((Vector3)Warm).Equals((Vector3)Colors[first + 2]);
+            }
+        }
+
         /// <summary>A second pigment layer, requested only for a motion program.</summary>
         public QuestFieldPattern Painting { get; }
         public bool Active => Pattern != QuestFieldPattern.Off || QuietRadius > 0;

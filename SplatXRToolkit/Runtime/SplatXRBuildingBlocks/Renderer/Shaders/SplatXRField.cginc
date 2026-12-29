@@ -14,6 +14,8 @@ float4x4 _SplatFieldClip;
 float4 _SplatFieldShift;  // Current minus sorting eye, squared length in w. Zero for a fresh order.
 float4 _SplatQuietZone;   // Unit world up in scan space, protected horizontal radius in metres
 
+#include "WingKinematics.cginc"
+
 // This is a cylinder about the live cyclopean position, including behind
 // the viewer and directly above and below them. Never use view direction.
 float QuietClearance(float3 ray)
@@ -345,15 +347,45 @@ FieldSample FieldProgram(float3 q)
         f.hue = .5 + .5 * helix;
         f.glow = .18 + .82 * helix * helix;
     }
-    else if (index < 2.5) // A gravity well inhales, then releases from the outside in.
+    else if (index < 2.5) // Binary tide
     {
-        float age = frac(.25 * t + .105 * radius);
-        float pull = FieldBand((age - .56) * 2.55);
-        float ring = FieldBand((age - .28) * 5);
-        f.offset = float3(-n * (.43 * pull) + side * (.14 * ring), -.19 * pull);
-        f.shrink = .24 * pull;
-        f.hue = saturate(.72 - pull + ring);
-        f.glow = saturate(.32 * pull + ring);
+        // A tilted tidal saddle turns at closest approach. Its wake trails outward.
+        float3 east = float3(.8, 0, .6), normalAxis = float3(-.6, 0, .8);
+        float invR = rsqrt(dot(q, q) + .25);
+        float3 dir = q * invR;
+        float2 sheet = float2(dot(east, dir), dir.y);
+        float age = frac(.125 * t - .046875 * (rcp(invR) - .5));
+        float a0 = (age - .265) * 4.1, a1 = (age - .495) * 3.0, a2 = (age - .746) * 4.5;
+        float catchIn = FieldBand(a0), passBy = FieldBand(a1), wake = FieldBand(a2);
+        float turn = age - .125 * FieldSin(age) + .0625;
+        float2 axis = FieldOrbit(turn);
+        float2 tide = float2(dot(axis, sheet), axis.y * sheet.x - axis.x * sheet.y);
+        float crest = dot(sheet, tide);
+        float grip = .12 + .06 * bass, swing = .255 + .075 * beat, trail = .075 + .048 * mid;
+        float stretch = grip * catchIn + swing * passBy - trail * wake;
+        float lean = .12 * catchIn - (.105 + .045 * high) * passBy + .074 * wake;
+        float3 tangent = east * tide.x + float3(0, tide.y, 0);
+        f.offset = stretch * tangent + normalAxis * (lean * crest);
+        f.shrink = .076 * abs(crest) * passBy;
+        f.hue = saturate(.43 + .48 * crest + .12 * wake);
+        f.glow = saturate(.11 + (.35 * catchIn + .76 * passBy + .38 * wake) * (.22 + .78 * abs(crest)));
+
+        // Differentiate the delayed strain including the moving principal axes.
+        float3 du = (east - sheet.x * dir) * invR;
+        float3 dv = (float3(0, 1, 0) - sheet.y * dir) * invR;
+        float3 da = -.046875 * dir;
+        float2 spin = float2(FieldSlope(turn + .25), FieldSlope(turn)) * (1.0 - .125 * FieldSlope(age));
+        float3 dh = axis.x * du + axis.y * dv + dot(spin, sheet) * da;
+        float3 dk = axis.y * du - axis.x * dv + (spin.y * sheet.x - spin.x * sheet.y) * da;
+        float3 slope = -4.0 * float3(4.1 * a0, 3.0 * a1, 4.5 * a2)
+                     * saturate(1.0 - float3(a0 * a0, a1 * a1, a2 * a2));
+        float3 ds = dot(float3(grip, swing, -trail), slope) * da;
+        float3 dl = dot(float3(.12, -.105 - .045 * high, .074), slope) * da;
+        float3 depthGrad = crest * dl + lean * (sheet.x * dh + sheet.y * dk + tide.x * du + tide.y * dv);
+        float3 alongGrad = stretch * dh + tide.x * ds;
+        f.dx = east.x * alongGrad + normalAxis.x * depthGrad;
+        f.dy = stretch * dk + tide.y * ds;
+        f.dz = east.z * alongGrad + normalAxis.z * depthGrad;
     }
     else if (index < 3.5) // Six moving petals. Evaluate the harmonics without atan2.
     {
@@ -517,13 +549,53 @@ SplatField EvaluateField(float3 p, float extent)
     float2 edge = 1.0 - smoothstep(.76, 1.03, ndc);
     float border = edge.x * edge.y;
     float amount = _SplatFieldClock.z * mask * mask * nearFade;
-    UNITY_BRANCH if (amount > 0.0 && f.quiet < 1.0)
+    // Make the geometric gate a single product. FXC /Gfa can discard the
+    // second condition of a compound branch in the Resonance variant.
+    float motionAmount = amount * (1.0 - f.quiet);
+    UNITY_BRANCH if (motionAmount > 0.0)
     {
         float invSize = _SplatFieldOrigin.w;
+#if defined(SXR_WING_PROGRAM)
+        // The detached patch and the packed splat use one normalized rest space.
+        // Fall back to the original field when the caller supplied no surface.
+        bool sail = _SplatWingRoot.w != 0. && abs(_SplatFieldClock.y - SXR_WING_SLOT) < .25;
+        FieldSample shape = (FieldSample)0;
+        UNITY_BRANCH if (sail)
+        {
+            float3 raw = p / _ScaleFactor;
+            float unit = silkSpan(raw);
+            float3 q = (raw - _SplatWingRoot.xyz) / unit;
+            float4 state;
+            shape.offset = silkBend(SXR_WING_PROGRAM, q, _SplatFieldSignal, _SplatFieldClock.x, state);
+            shape.shrink = state.x;
+            shape.hue = state.y;
+            shape.glow = saturate(state.z);
+            invSize = rcp(unit * _ScaleFactor);
+#if defined(SPLATXR_FIELD_CELLS)
+            // Within a folding cell the derivative is R - I. Build its rows
+            // from rotated basis vectors so the covariance follows the hinge.
+            float3 residual, target;
+            float2 spin;
+            float hinge, edgeAmount;
+            silkFold(q, _SplatFieldSignal, _SplatFieldClock.x, residual, target, spin, hinge, edgeAmount);
+            float3 a = silkHinge(float3(1,0,0), spin);
+            float3 b = silkHinge(float3(0,1,0), spin);
+            float3 c = silkHinge(float3(0,0,1), spin);
+            shape.dx = float3(a.x - 1., b.x, c.x);
+            shape.dy = float3(a.y, b.y - 1., c.y);
+            shape.dz = float3(a.z, b.z, c.z - 1.);
+#endif
+        }
+        else shape = FieldProgram(rel * invSize);
+#else
         FieldSample shape = FieldProgram(rel * invSize);
+#endif
         float4 music = _SplatFieldSignal;
         float energy = saturate(dot(music, float4(.42, .37, .25, .48)));
         float response = amount * sqrt(energy);
+#if defined(SXR_WING_PROGRAM)
+        if (sail) response = amount * silkDrive(music);
+#endif
 #if defined(SPLATXR_FIELD_RESONANCE)
         // The last program drives only a small resonant sphere around the anchor.
         if (_SplatFieldClock.y > 4.5)
@@ -624,11 +696,33 @@ float3 FieldJacobian(float3 row, SplatField f)
     return (adjusted + f.sourceSlope * z) * (1.0 - f.shrink);
 }
 
-float3 FieldRow(float3 row, SplatField f)
+#if defined(SPLATXR_FIELD_ACTIVE)
+// The same local shape serves both eyes. Build it once in the projection
+// kernel. A vertex draw can add two radial derivatives to the same basis.
+float3x3 FieldBasis(SplatField f)
 {
-    if (f.ratio == 0.0) return row;
-    return FieldJacobian(row, f);
+    return float3x3(FieldJacobian(float3(1, 0, 0), f),
+                    FieldJacobian(float3(0, 1, 0), f),
+                    FieldJacobian(float3(0, 0, 1), f));
 }
+
+// Restrict the final support. A rotated paint stroke close to the quiet
+// cylinder can grow again under spherical projection or a controller hit.
+// Only call this for moving samples. A resting splat, including one that
+// already overlaps the cylinder, must retain its authored covariance.
+float3x3 FieldFootprint(float3x3 factor, float3x3 jacobian, float3 movedPosition)
+{
+    float3x3 shaped = mul(jacobian, factor);
+    if (_SplatQuietZone.w > 0.0)
+    {
+        float free = max(0.0, QuietClearance(movedPosition - _SplatFieldEye.xyz));
+        float extent = FieldExtent(shaped, _ScaleFactor);
+        float cap = saturate(free * .99999 / max(extent, 1.0e-12));
+        shaped *= cap;
+    }
+    return shaped;
+}
+#endif
 
 // Apply the same gate after all hit, wave and palette operations. A beat
 // cannot turn a nearby surface into a flash. Keep the underlying color
@@ -649,17 +743,31 @@ float3 FieldFinish(float3 pigment, float guard, float3 change, SplatField f)
 // surface detail. Neither the blend mode nor authored alpha is changed.
 float3 FieldColor(float3 pigment, float luminance, float guard, float3 ink)
 {
-    // Crossing ribbons pick up the middle stop. Change their phase with
-    // midrange energy, keeping brightness tied to the local wave crest.
-    float split = saturate(ink.y + .14 * (_SplatFieldSignal.y - .5));
-    float3 dye = lerp(_SplatFieldCool.xyz, _SplatFieldMid.xyz, smoothstep(.10,.47,split));
-    dye = lerp(dye, _SplatFieldWarm.xyz, smoothstep(.53,.90,split));
-    float peak = ink.z * ink.z;
-    float rim = FieldBand((ink.z - .76) * 7.5);
-    float3 shaded = (.045 + .17 * (1.0 - ink.z)) * pigment;
-    float light = (.15 + .63 * peak + .33 * rim) + (.44 + .65 * ink.z) * saturate(luminance);
-    float3 finish = saturate(shaded + light * dye + rim * .13 * _SplatFieldSignal.z);
-    float weight = 1.0 - (1.0 - ink.x) * (1.0 - ink.x);
-    return (finish - pigment) * (guard * weight);
+    float3 result = 0.;
+#if defined(SXR_WING_PROGRAM)
+    UNITY_BRANCH if (_SplatWingRoot.w != 0. && abs(_SplatFieldClock.y - SXR_WING_SLOT) < .25 &&
+        _SplatWingUsePalette < .5)
+    {
+        float4 patchValues = float4(0., ink.y, ink.z, saturate((ink.z - .48) * 2.));
+        float3 tinted = silkPigment(SXR_WING_PROGRAM, pigment, patchValues, ink.x);
+        result = (tinted - pigment) * guard;
+    }
+    else
+#endif
+    {
+        // Crossing ribbons pick up the middle stop. Change their phase with
+        // midrange energy, keeping brightness tied to the local wave crest.
+        float split = saturate(ink.y + .14 * (_SplatFieldSignal.y - .5));
+        float3 dye = lerp(_SplatFieldCool.xyz, _SplatFieldMid.xyz, smoothstep(.10,.47,split));
+        dye = lerp(dye, _SplatFieldWarm.xyz, smoothstep(.53,.90,split));
+        float peak = ink.z * ink.z;
+        float rim = FieldBand((ink.z - .76) * 7.5);
+        float3 shaded = (.045 + .17 * (1.0 - ink.z)) * pigment;
+        float light = (.15 + .63 * peak + .33 * rim) + (.44 + .65 * ink.z) * saturate(luminance);
+        float3 finish = saturate(shaded + light * dye + rim * .13 * _SplatFieldSignal.z);
+        float weight = 1.0 - (1.0 - ink.x) * (1.0 - ink.x);
+        result = (finish - pigment) * (guard * weight);
+    }
+    return result;
 }
 #endif

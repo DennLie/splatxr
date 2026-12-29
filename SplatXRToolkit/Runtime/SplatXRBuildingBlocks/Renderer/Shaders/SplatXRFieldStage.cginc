@@ -34,34 +34,56 @@ FieldSample Accent43(float3 q, float t, float4 music)
 }
 
 // 44. Ribbon
-// Twin satin loops cinch at a fixed knot. The return folds lift in depth.
+// Fixed satin knot with two successively rolled wings.
 FieldSample Accent44(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
     float3 u = float3(.125, 0, .0625);
     float3 v = float3(0, .25, -.125);
     float2 tile = float2(dot(q, u), dot(q, v)) + .5;
-    float phase = .125 * t + dot(floor(tile), float2(.125, .1875));
-    float pull = FieldSin(2.0 * phase) * (.58 + .42 * music.x);
-    float lift = FieldSin(phase + .125) * (.42 + .58 * music.y);
-    float2 span = float2(2.95, 2.4) + .27 * pull;
-    float2 p = (frac(tile) - .5) * span;
-    float xx = p.x * p.x;
-    p.y -= .18 * lift * xx;
-    float curve = p.y * p.y + xx * (xx - 1.0);
+    float2 p = (frac(tile) - .5) * float2(2.95, 2.4);
+    float xx = p.x * p.x, yy = p.y * p.y;
+    float curve = yy + xx * (xx - 1.0);
     float waist = 2.4 * curve;
-    float cloth = saturate(1.0 - waist * waist);
-    float3 gx = u * span.x;
-    float3 gy = v * span.y - .36 * lift * p.x * gx;
-    float3 grad = (-19.2 * waist * cloth) * (p.y * gy + p.x * (2.0 * xx - 1.0) * gx);
-    cloth *= cloth;
-    FieldShear(f, float3(-.17 * pull, .055 * lift, 0), p.x * cloth, cloth * gx + p.x * grad);
-    FieldShear(f, float3(0, -.16 * pull, .17 * lift), p.y * cloth, cloth * gy + p.y * grad);
+    float edgeFade = saturate(1.0 - waist * waist);
+    float inner = saturate(1.0 - 1.55 * xx - 1.65 * yy);
+    float pleat = .82 + .93 * inner * inner;
+    float cloth = edgeFade * edgeFade * pleat;
+    // A soft sign lets the two wings turn over in succession without a seam.
+    float invArm = rsqrt(xx + .0484);
+    float wing = p.x * invArm;
+    float reach = p.x * wing + .30 * yy;
+    float age = frac(.125 * t + dot(floor(tile), float2(.125, .1875)) - .182 * wing - .11 * reach);
+    float a0 = (age - .305) * 3.65, a1 = (age - .48) * 3.55, a2 = (age - .69) * 3.65;
+    float lift = FieldBand(a0), curl = FieldBand(a1), settle = FieldBand(a2);
+    float pinch = .14 + .09 * music.x, upGain = .235 + .11 * music.y;
+    float downGain = .13 + .073 * music.z, twist = .15 + .065 * music.w;
+    float draw = pinch * curl;
+    float flip = upGain * lift - downGain * settle;
+    float roll = twist * (.5 * (lift + settle) - curl);
+    float3 fold = float3(.96 * roll * p.y - .38 * draw * p.x, flip * reach - .21 * draw * p.y,
+                         .87 * roll * p.x + .61 * draw * p.y);
+    f.offset = cloth * fold;
     float bow = FieldBand(5.2 * curve);
-    float knot = FieldBand(8.0 * xx + 12.0 * p.y * p.y);
-    float sheen = bow * FieldBand(8.5 * curve + .5 * lift + .35 * p.x * p.y);
+    float knot = FieldBand(8.0 * xx + 12.0 * yy);
+    float sheen = bow * FieldBand(8.5 * curve + .7 * (lift - settle) + .35 * p.x * p.y);
     f.hue = .07 + .42 * bow + .32 * sheen + .17 * knot;
     f.glow = .15 + .45 * bow + (.20 + .06 * music.z) * sheen + .10 * knot;
+
+    float3 gx = u * 2.95, gy = v * 2.4;
+    float3 edgeGrad = (-19.2 * waist * edgeFade) * (p.y * gy + p.x * (2.0 * xx - 1.0) * gx);
+    edgeGrad = pleat * edgeGrad - (3.72 * inner * edgeFade * edgeFade) * (1.55 * p.x * gx + 1.65 * p.y * gy);
+    float3 wingGrad = (.0484 * invArm * invArm * invArm) * gx;
+    float3 reachGrad = wing * gx + p.x * wingGrad + .60 * p.y * gy;
+    float3 da = -.182 * wingGrad - .11 * reachGrad;
+    float3 slope = -4.0 * float3(3.65 * a0, 3.55 * a1, 3.65 * a2)
+                 * saturate(1.0 - float3(a0 * a0, a1 * a1, a2 * a2));
+    float3 dd = pinch * slope.y * da;
+    float3 df = (upGain * slope.x - downGain * slope.z) * da;
+    float3 dr = twist * (.5 * (slope.x + slope.z) - slope.y) * da;
+    f.dx = fold.x * edgeGrad + cloth * (.96 * (roll * gy + p.y * dr) - .38 * (draw * gx + p.x * dd));
+    f.dy = fold.y * edgeGrad + cloth * (flip * reachGrad + reach * df - .21 * (draw * gy + p.y * dd));
+    f.dz = fold.z * edgeGrad + cloth * (.87 * (roll * gx + p.x * dr) + .61 * (draw * gy + p.y * dd));
     return f;
 }
 
@@ -128,35 +150,39 @@ FieldSample Accent46(float3 q, float t, float4 music)
 }
 
 // 47. Weave
-// A tilted plain weave with alternating warp and weft at each crossing.
-// The shed opens as paired amber shuttles pass in opposite directions.
+// Open opposing warp banks, pass a shuttle, then beat the weft into place.
+// The return pick reverses the shed and the direction of each row.
 FieldSample Accent47(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 across = float3(.8, 0, .6);
-    float3 along = float3(-.36, .8, .48);
-    float u = dot(q, across);
-    float a = .4375 * u + .25;
-    float b = .5 * dot(q, along) + .25;
-    float warp = FieldSin(a);
-    float weft = FieldSin(b);
-    float over = .5 + .5 * warp * weft;
-    float overlap = warp * warp * weft * weft;
-    float silk = warp * warp - overlap * (1.0 - over);
-    float linen = weft * weft - overlap * over;
-    float2 stroke = FieldOrbit(.25 * t);
-    float shed = (.09 + .095 * music.x) * stroke.x;
-    float bend = .05 + .025 * music.y;
-    float lift = shed + bend * weft;
-    float3 slope = across * (.4375 * FieldSlope(a) * lift) + along * (.5 * FieldSlope(b) * bend * warp);
-    FieldShear(f, float3(.48, .6, -.64), warp * lift, slope);
-    FieldRipple(f, across * ((.04 + .065 * music.z) * stroke.x), b, .5 * along);
-    float track = .25 * u - .36 * stroke.y * sign(weft);
-    float shuttle = weft * weft * FieldBand(4.5 * (frac(track + .5) - .5));
-    float cloth = saturate(silk + linen);
-    f.shrink = .14 * (1.0 - cloth);
-    f.hue = lerp(.28 - .23 * silk + .29 * linen, 1.0, shuttle);
-    f.glow = .09 + .36 * cloth + .11 * abs(warp * stroke.x) + (.31 + .12 * music.w) * shuttle;
+    float3 rail = float3(6.0, 0.0, 2.0);
+    float rib = dot(q, rail);
+    float row = floor(dot(q, float3(-.5, 5.5, 1.5)));
+    float stroke = 2.0 * frac(.125 * t);
+    float hand = 1.0 - 2.0 * step(1.0, stroke);
+    float warp = hand * (1.0 - 4.0 * frac(.5 * floor(rib)));
+    float weft = hand * (1.0 - 4.0 * frac(.5 * row));
+    float age = frac(stroke) - .0625 * frac(.25 * (row + .5));
+    float travel = weft * (frac(.125 * (rib + 4.0)) - .5);
+    float localAge = age - .365 - .375 * travel;
+    float shed = smoothstep(.01, .16, age) - smoothstep(.565, .68, age);
+    float head = 7.5 * localAge;
+    float trail = 7.25 * (localAge - .09);
+    float pick = saturate(1.0 - head * head);
+    float tail = saturate(1.0 - trail * trail);
+    float reed = FieldBand(8.0 * (age - .724));
+    float recoil = FieldBand(11.0 * (age - .851));
+    float depth = warp * (.058 + .084 * music.x) * shed;
+    float push = (.115 + .085 * music.y) * pick;
+    float drag = (.026 + .054 * music.z) * tail;
+    float pull = weft * (push * pick - drag * tail);
+    float tamp = (.052 + .061 * music.w) * reed - (.018 + .027 * music.z) * recoil;
+    f.offset = float3(-.34375 * depth, .036 * warp * shed - tamp, .9375 * depth);
+    float3 axis = float3(.9375, 0.0, .34375);
+    FieldShear(f, axis, pull, .1875 * (7.5 * head * push - 7.25 * trail * drag) * rail);
+    f.shrink = .067 * shed + (.084 + .058 * music.w) * pick * pick + .032 * reed;
+    f.hue = .25 + .115 * warp * weft + .13 * warp * shed + .38 * pick * pick + .12 * reed;
+    f.glow = .14 + .18 * shed + (.25 + .16 * music.z) * pick * pick + .15 * tail * tail + .19 * reed;
     return f;
 }
 

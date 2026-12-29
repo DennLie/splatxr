@@ -2884,6 +2884,12 @@ namespace SplatXR.Tests
                 Project.SetBuffer(kernel, "_SplatData", data);
                 Project.SetBuffer(kernel, "_SplatOrder", order);
                 Project.SetBuffer(kernel, "_SplatProjected", buffer);
+                // Explicitly request an ungrouped scan, without a shared
+                // paint plane, attached surfaces or a preceding target list.
+                Project.SetInt("_SplatTargetStart", 0);
+                Project.SetInt("_SplatPaintOffset", 0);
+                Project.SetVector("_SplatWingRoot", Vector4.zero);
+                Project.SetFloat("_SplatWingUsePalette", 0);
                 Project.SetInt("_SplatOrderCount", alpha.Length);
                 Project.SetInt("_SplatOriginalCount", 0);
                 Project.SetInt("_SplatProjectionEyes", 2);
@@ -2972,6 +2978,32 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void QuietDefaultsRetainBothEyeCentersAcrossKernels()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var plain = new StereoProjectionProbe("SplatXRProjectV3Base", 1f);
+            var baseline = plain.Render();
+            var misses = new System.Collections.Generic.List<string>();
+            for (int p = QuestSplatField.Families.Length - 1; p >= 0; --p)
+            {
+                string family = QuestSplatField.Families[p];
+                using var probe = new StereoProjectionProbe("SplatXRProjectV3" + family, 1f);
+                var shader = probe.Project;
+                shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+                shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+                shader.SetVector("_SplatFieldShift", Vector4.zero);
+                shader.SetVector("_SplatFieldOrigin", new Vector4(.375f, .125f, 1.25f, 1));
+                shader.SetVector("_SplatFieldClock", new Vector4(15.375f, 0, 1, 0));
+                shader.SetVector("_SplatFieldSignal", Vector4.one);
+                shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 2));
+                var high = probe.Render();
+                if ((baseline[0] - high[0]).magnitude >= .00005f)
+                    misses.Add(family + ": " + high[0] + " color " + RecordColor(high[3]));
+            }
+            Assert.IsEmpty(misses, string.Join(", ", misses));
+        }
+
+        [Test]
         public void AllFamiliesRespectTheQuietCylinderAndPaintSurvivesSilence()
         {
             if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
@@ -3016,7 +3048,8 @@ namespace SplatXR.Tests
                         // Different kernels may fuse projection arithmetic differently.
                         float delta = (baseline[j] - high[j]).magnitude;
                         peak = Mathf.Max(peak, delta);
-                        Assert.Less(delta, .00005f, "Projected pixel difference " + mode);
+                        Assert.Less(delta, .00005f, $"Projected pixel difference {mode} row {j} " +
+                            $"{baseline[j]} vs {high[j]} ({high[1]}, {high[2]})");
                     }
                     Assert.AreEqual(RecordColor(low[3]), RecordColor(high[3]), "Attack reached the viewer " + mode);
                     ++total;

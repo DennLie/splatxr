@@ -121,6 +121,8 @@ namespace SplatXR
         private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
         private static readonly string[] FieldKeywords = Array.ConvertAll(QuestSplatField.Families,
             name => "SPLATXR_FIELD_" + name.ToUpperInvariant());
+        internal static readonly int WingPaletteId = Shader.PropertyToID("_SplatWingUsePalette");
+        private static readonly int WingRootId = Shader.PropertyToID("_SplatWingRoot");
         private static readonly int FieldOriginId = Shader.PropertyToID("_SplatFieldOrigin");
         private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
         private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");
@@ -976,6 +978,7 @@ namespace SplatXR
         internal static void SetFieldFrame(MaterialPropertyBlock properties, in QuestSplatField field,
             Vector4 eye, in Matrix4x4 localToWorld)
         {
+            properties.SetVector(WingRootId, Vector4.zero);
             properties.SetVector(FieldOriginId, field.Origin);
             properties.SetVector(FieldSignalId, field.Signal);
             properties.SetVector(FieldClockId, field.Clock);
@@ -1605,9 +1608,20 @@ namespace SplatXR
                     submittedSphere = submittedSecond = default;
                     gameColor = default;
                 }
+                bool surface = false;
                 if (field)
                 {
                     BindField(gameColor.Field, fieldEye, shift, materialScale, deform, dual, view);
+                    var wings = BrushLayer?.Wings;
+                    // Groups share the surface field but draw no attachments.
+                    // Keep the new motion and never reintroduce legacy pieces.
+                    if (wings != null && wings.Begin(gameColor.Field, Time.unscaledTimeAsDouble))
+                    {
+                        surface = true;
+                        properties.SetVector(WingRootId, wings.Root);
+                        properties.SetFloat(WingPaletteId, gameColor.Field.CustomPalette ? 1f : 0f);
+                        properties.SetVector(FieldSignalId, wings.Filtered);
+                    }
                     // The live ray is limited to 0.45 world units. The sphere
                     // intersection stays inside twice that at the guarded offset.
                     float stretch = Mathf.Sqrt(Mathf.Max(model.GetColumn(0).sqrMagnitude,
@@ -1694,7 +1708,9 @@ namespace SplatXR
                 // The optional mesh lives outside the sort and scan texture. Do not
                 // draw it on a cropped view, through an unready list or in a backdrop pass.
                 float opacity = field && Fragments != null ? Mathf.Clamp01(source.GetFloat(TransparencyId)) : 0f;
-                var pieces = opacity > 0f && !gameColor.Field.IsPassage && !view.Crop && !TemporaryCoverage && backdropStart <= 0f &&
+                bool suppressLegacy = surface || ((groupSlot != null || BrushLayer?.Wings != null) &&
+                    QuestWingLayer.Program(gameColor.Field.Pattern) >= 0);
+                var pieces = !suppressLegacy && opacity > 0f && !gameColor.Field.IsPassage && !view.Crop && !TemporaryCoverage && backdropStart <= 0f &&
                     QuestFieldFragments.Supports(gameColor.Field.Pattern) ? Fragments : null;
                 if (pieces != null)
                 {

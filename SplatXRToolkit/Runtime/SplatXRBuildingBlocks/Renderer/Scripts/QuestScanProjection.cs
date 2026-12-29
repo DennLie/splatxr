@@ -51,7 +51,7 @@ namespace SplatXR
             Shader.PropertyToID("_SplatFieldClock"), Shader.PropertyToID("_SplatFieldSignal"),
             Shader.PropertyToID("_SplatFieldCool"), Shader.PropertyToID("_SplatFieldMid"),
             Shader.PropertyToID("_SplatFieldWarm"), Shader.PropertyToID("_SplatFieldShift"),
-            Shader.PropertyToID("_SplatQuietZone")
+            Shader.PropertyToID("_SplatQuietZone"), Shader.PropertyToID("_SplatWingRoot")
         };
 
         private readonly GraphicsBuffer[] pages;
@@ -245,6 +245,8 @@ namespace SplatXR
             {
                 commands.SetComputeFloatParam(project, EncodedId, 1f);
                 commands.SetComputeMatrixParam(project, FieldClipId, properties.GetMatrix(FieldClipId));
+                int palette = QuestSplatRenderer.WingPaletteId;
+                commands.SetComputeFloatParam(project, palette, properties.GetFloat(palette));
                 foreach (int id in Field)
                     commands.SetComputeVectorParam(project, id, properties.GetVector(id));
             }

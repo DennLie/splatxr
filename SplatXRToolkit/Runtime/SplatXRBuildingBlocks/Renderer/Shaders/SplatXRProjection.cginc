@@ -640,7 +640,24 @@ v2f vert (appdata v)
         }
         gainAB = stretch * w + stretchB * wB;
     }
-    float4 worldCenter = mul(localToWorld, float4(localCenter + (offset + field.offset), 1.0));
+    // Each displacement starts in the rest pose. Add both hit derivatives
+    // to the field basis before bounding the final shape in world metres.
+    float3 moved = localCenter + (offset + field.offset);
+    UNITY_BRANCH if (field.ratio != 0.0 || stretch != 0.0 || stretchB != 0.0)
+    {
+        float3x3 jacobian = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+        if (field.ratio != 0.0) jacobian = FieldBasis(field);
+        UNITY_BRANCH if (useHits)
+        {
+            float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
+            float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
+            jacobian += float3x3(gainAB, 0, 0, 0, gainAB, 0, 0, 0, gainAB);
+            jacobian += float3x3(radial.x * gradient, radial.y * gradient, radial.z * gradient);
+            jacobian += float3x3(radialB.x * gradientB, radialB.y * gradientB, radialB.z * gradientB);
+        }
+        L = FieldFootprint(L, jacobian, moved);
+    }
+    float4 worldCenter = mul(localToWorld, float4(moved, 1.0));
 #elif defined(SPLATXR_LOCAL_PULSE)
     float3 localCenter = centerPos * _ScaleFactor;
     float3 radial = localCenter - _SplatLocalPulse.xyz;
@@ -719,20 +736,7 @@ v2f vert (appdata v)
     float3 J1 = float3(0, focal * invZ, -(focal * viewCenter.y) * s);
     float3 T0 = mul(J0, MV);
     float3 T1 = mul(J1, MV);
-#if defined(SPLATXR_FIELD_ACTIVE)
-    // Each displacement is defined on the rest position. Apply the field
-    // Jacobian once, then add derivatives of both contacts to those rows.
-    float3 dT0 = FieldRow(T0, field), dT1 = FieldRow(T1, field);
-    UNITY_BRANCH if (useHits)
-    {
-        float3 gradient = (-4.0 * stretch * _SplatLocalPulse.w) * radial;
-        float3 gradientB = (-4.0 * stretchB * _SplatSecondPulse.w) * radialB;
-        dT0 = dT0 + gainAB * T0 + dot(T0, radial) * gradient + dot(T0, radialB) * gradientB;
-        dT1 = dT1 + gainAB * T1 + dot(T1, radial) * gradient + dot(T1, radialB) * gradientB;
-    }
-    T0 = dT0;
-    T1 = dT1;
-#elif defined(SPLATXR_LOCAL_PULSE)
+#if defined(SPLATXR_LOCAL_PULSE) && !defined(SPLATXR_FIELD_ACTIVE)
     // Chain the local deformation Jacobian into both projection rows.
     // Works on thin and singular Gaussians without inverting covariance.
 #if defined(SPLATXR_GAME_TWIST)

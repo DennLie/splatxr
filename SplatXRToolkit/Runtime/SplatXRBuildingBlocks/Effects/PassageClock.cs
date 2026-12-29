@@ -155,14 +155,33 @@ namespace SplatXR
             return true;
         }
 
+        /// <summary>
+        /// End a released swap without animation after the host verifies the
+        /// new resident scan. For example, tracking may have been lost during
+        /// loading. Restore the material and clear the field in the same frame.
+        /// Never call this on an IO failure or on a simulated cover receipt.
+        /// </summary>
+        public bool FinishVerifiedLoad(ulong ticket)
+        {
+            if (ticket == 0 || ticket != Pending ||
+                (Stage != PassageStage.Loading && Stage != PassageStage.Restoring)) return false;
+            ResetKeepingSerial();
+            return true;
+        }
+
+        void ResetKeepingSerial()
+        {
+            ulong keep = serial;
+            this = default;
+            serial = keep;
+        }
+
         // Emergency stop for teardown with a valid scan. Reset the field and
         // restore the owner's material opacity in the same frame.
         public bool FinishResident()
         {
             if (!Resident) return false;
-            ulong keep = serial;
-            this = default;
-            serial = keep;
+            ResetKeepingSerial();
             return true;
         }
     }

@@ -112,14 +112,24 @@ namespace SplatXR
         /// The scene owns the resources. The layer starts disabled.
         /// </summary>
         public bool PrepareBrushLayer(Shader shader, QuestBrushSet data) =>
+            PrepareBrushLayer(shader, data, false);
+
+        /// <summary>
+        /// Set stageWings to retain the selected CPU anchors for a subsequent
+        /// BrushLayer.PrepareWings call. Standard brush-only scans retain no copy.
+        /// </summary>
+        public bool PrepareBrushLayer(Shader shader, QuestBrushSet data, bool stageWings) =>
             !IsLoading && Current != null && data != null && !string.IsNullOrEmpty(CurrentContentId) &&
             string.Equals(CurrentContentId, data.SceneId, StringComparison.OrdinalIgnoreCase) &&
-            Current.PrepareBrushLayer(shader, data);
+            Current.PrepareBrushLayer(shader, data, stageWings);
 
         public QuestBrushLayer BrushLayer => Current?.BrushLayer;
 
         /// <summary>Marks submitted this frame, before GPU visibility tests.</summary>
         public int SubmittedBrushCount => Current?.SubmittedBrushCount ?? 0;
+
+        /// <summary>Visible-limit count for attached cells, sparks or sheets, before clipping. Excludes occluders.</summary>
+        public int SubmittedWingCount => Current?.SubmittedWingCount ?? 0;
         internal Vector3[] Centers { get; private set; }
         internal int? OriginalCount => sourceIds?.Length;
 

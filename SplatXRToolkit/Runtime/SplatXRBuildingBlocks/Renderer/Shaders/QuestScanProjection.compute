@@ -90,11 +90,7 @@ float4 EyeColumn(uint column, uint eye)
     return _SplatEyeColumns.Load(int4(column, 0, eye, 0));
 }
 
-void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, float trim
-#if defined(SPLATXR_FIELD_ACTIVE)
-    , SplatField field
-#endif
-)
+void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, float trim)
 {
     result = (Footprint)0;
     float3 x = EyeColumn(4, eye).xyz;
@@ -114,13 +110,6 @@ void ProjectEye(out Footprint result, uint eye, float4 world, float3x3 factor, f
     float inv2 = inv * inv;
     float3 tx = mul(float3(focal * inv, 0.0, -(focal * view.x) * inv2), mv);
     float3 ty = mul(float3(0.0, focal * inv, -(focal * view.y) * inv2), mv);
-#if defined(SPLATXR_FIELD_ACTIVE)
-    if (field.ratio != 0.0)
-    {
-        tx = FieldJacobian(tx, field);
-        ty = FieldJacobian(ty, field);
-    }
-#endif
     tx = mul(tx, factor);
     ty = mul(ty, factor);
     float s = _ScaleFactor * _ScaleFactor;
@@ -247,19 +236,16 @@ void ProjectScan(uint i)
     float3 restColor = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
     float4 pigment = ResolvePaint(i, center, restColor, field, factor);
     center += field.offset;
+    UNITY_BRANCH if (field.ratio != 0.0)
+        factor = FieldFootprint(factor, FieldBasis(field), center);
 #endif
     float4 world = mul(_SplatLocalToWorld, float4(center, 1.0));
     uint densityCode = ScanDensityCode(opacityBits, id >= _SplatOriginalCount);
     float coverage = ScanCoverageFromCode(densityCode);
     float trim = sqrt(saturate(0.25 * log(510.0 * (alpha * coverage)) + 1e-5));
     Footprint left, right;
-#if defined(SPLATXR_FIELD_ACTIVE)
-    ProjectEye(left, 0, world, factor, trim, field);
-    ProjectEye(right, _SplatProjectionEyes - 1u, world, factor, trim, field);
-#else
     ProjectEye(left, 0, world, factor, trim);
     ProjectEye(right, _SplatProjectionEyes - 1u, world, factor, trim);
-#endif
     UNITY_BRANCH if ((left.state | right.state) == 0u)
     {
         SavePair(row, empty, empty, uint4(0u, 0u, 0u, 0u));

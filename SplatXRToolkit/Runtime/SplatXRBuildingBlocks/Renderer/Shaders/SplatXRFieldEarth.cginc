@@ -160,31 +160,42 @@ FieldSample Accent96(float3 q, float t, float4 music)
 }
 
 // 97. Basalt
-// Basalt pipes. Distorted polygonal columns rise in two ledges per
-// terrace. Adjacent columns lean apart, exposing the hot joints below.
+// Start at the bass pipes and fan out in mirrored ranks. Each hexagonal
+// shaft unseats, climbs two stops and rings once as it returns to its bed.
 FieldSample Accent97(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float2 grid = float2(2.16 * q.x + .27 * q.z, 1.31 * q.z);
-    grid += .115 * float2(FieldSin(.31 * q.z), FieldSin(.49 * q.x));
+    float2 grid = q.xz * float2(6.0, 3.5);
     float2 a = frac(grid + .5) - .5;
     float2 b = frac(grid) - .5;
-    float2 p = dot(a, a * float2(1, 3)) < dot(b, b * float2(1, 3)) ? a : b;
+    float2 p = dot(a, a * float2(1.0, 3.0)) < dot(b, b * float2(1.0, 3.0)) ? a : b;
     float2 id = floor(2.0 * (grid - p) + .5);
-    float3 seed = FieldSeed(float3(id, 0));
-    float terrace = floor(.31 * id.x + .46 * id.y);
-    float age = frac(frac(.125 * t) - .084 * terrace + .065 * seed.x + .18);
-    float lower = smoothstep(.015, .18, age);
-    float upper = smoothstep(.23, .42, age);
-    float rise = .46 * lower + .54 * upper - smoothstep(.62, .99, age);
-    float height = .148 + .091 * music.x + .044 * seed.z;
-    f.offset.y = height * rise - .026 * (1.0 - rise);
-    f.offset.xz = (.034 + .084 * music.y) * (seed.xy - .5) * rise;
-    f.shrink = (.04 + .063 * music.w) * rise;
+    float lane = .125 * id.x + .0625 * id.y;
+    float rank = abs(2.0 * frac(lane + .5) - 1.0);
+    float voice = rank < .25 ? music.x : (rank < .625 ? music.y : music.z);
+    float age = 2.0 * frac(.125 * t) - 1.25 * rank;
+    float windup = FieldBand(22.0 * (age - .049));
+    float retract = smoothstep(.414, .574, age);
+    float stem = smoothstep(.059, .157, age) - retract;
+    float cap = smoothstep(.204, .298, age) - retract;
+    float strike = FieldBand(11.0 * (age - .313));
+    float seat = FieldBand(10.4 * (age - .578));
+    float ring = FieldBand(13.75 * (age - .665));
+    float height = (.058 + .036 * music.x) * stem + (.061 + .091 * voice) * cap;
+    height += (.009 + .018 * music.w) * strike - .042 * windup - .043 * seat + (.014 + .017 * music.z) * ring;
+    float fan = smoothstep(.105, .273, age) - smoothstep(.318, .492, age);
+    float bend = (.046 + .060 * music.y) * fan - (.014 + .034 * music.z) * FieldBand(10.0 * (age - .50));
+    float2 compass = FieldOrbit(.25 - lane);
+    float3 axis = float3(compass.x, 0.0, compass.y) * bend;
+    float inv = rsqrt(.0625 + q.y * q.y);
+    float lever = .55 + .45 * q.y * inv;
+    f.offset.y = height;
+    FieldShear(f, axis, lever, float3(0.0, .028125 * inv * inv * inv, 0.0));
     float edge = max(2.0 * abs(p.x), abs(p.x) + 3.0 * abs(p.y));
-    float joint = FieldBand(5.4 * (1.0 - edge)) * rise;
-    f.hue = .06 + .17 * seed.y + .32 * rise + .43 * joint;
-    f.glow = .12 + .14 * seed.x + .22 * rise + (.24 + .14 * music.z) * joint;
+    float joint = FieldBand(5.4 * (1.0 - edge)) * stem;
+    f.shrink = .044 * stem + .068 * fan + .032 * seat;
+    f.hue = .12 + .26 * rank + .22 * cap + .31 * joint + .08 * strike;
+    f.glow = .13 + .15 * stem + (.13 + .15 * voice) * cap + .24 * joint + .16 * strike + .10 * ring;
     return f;
 }
 

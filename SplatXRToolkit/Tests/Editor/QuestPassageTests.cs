@@ -36,6 +36,39 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void AVerifiedFallbackCanCutOnlyOnItsOwnCurrentTicket()
+        {
+            PassageClock clock = default;
+            Assert.IsFalse(clock.FinishVerifiedLoad(0));
+            ulong prior = 0;
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                Assert.IsTrue(clock.Begin(0));
+                for (int i = 0; i < 250; ++i) Assert.IsTrue(clock.AdvanceWithoutAudio(1.0 / 72));
+                ulong ticket = clock.ReleaseConfirmed();
+                Assert.AreNotEqual(0, ticket);
+                Assert.IsFalse(clock.FinishVerifiedLoad(prior));
+                if (pass == 0)
+                {
+                    Assert.IsTrue(clock.Failed(ticket));
+                    Assert.IsTrue(clock.Failed(clock.Pending));
+                    Assert.IsFalse(clock.FinishVerifiedLoad(ticket));
+                    Assert.IsFalse(clock.FinishVerifiedLoad(0));
+                    Assert.IsFalse(clock.FinishResident());
+                    Assert.IsTrue(clock.Retry());
+                    Assert.IsFalse(clock.FinishVerifiedLoad(ticket));
+                    ticket = clock.Pending;
+                }
+                Assert.IsTrue(clock.FinishVerifiedLoad(ticket));
+                Assert.Zero(clock.Pending);
+                Assert.IsFalse(clock.Active);
+                Assert.IsFalse(clock.FinishVerifiedLoad(ticket));
+                Assert.IsFalse(clock.Ready(ticket, 5));
+                prior = ticket;
+            }
+        }
+
+        [Test]
         public void ReleaseRequiresAFullFadeAndStaleCallbacksCannotPublish()
         {
             PassageClock clock = default;

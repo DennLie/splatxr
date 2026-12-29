@@ -49,7 +49,23 @@ namespace SplatXR
         private readonly MaterialPropertyBlock block = new MaterialPropertyBlock();
         private GraphicsBuffer anchors, indices;
         private QuestBrushOrder order;
+        private QuestBrushSet source;
         private bool failed;
+
+
+        /// <summary>
+        /// Attach a surface frame to this scan, once, before the next submission.
+        /// Pivot and span are in the same reflected, unscaled coordinates as the
+        /// verified anchors. A room uses a depth-dependent span at each point.
+        /// </summary>
+        public bool PrepareWings(Shader shader, bool solo, Vector3 pivot, float span)
+        {
+            if (!Available || Wings != null || source == null) return false;
+            Wings = QuestWingLayer.Create(shader, source, anchors, solo, pivot, span);
+            if (Wings != null) source = null;
+            return Wings != null;
+        }
+        public QuestWingLayer Wings { get; private set; }
 
         public int Capacity { get; }
         /// <summary>Zero suppresses the extra draw. Larger values are capped at Capacity.</summary>
@@ -84,7 +100,7 @@ namespace SplatXR
 
         private QuestBrushLayer(int count) { Capacity = Limit = count; }
 
-        internal static QuestBrushLayer Create(Shader shader, QuestBrushSet data)
+        internal static QuestBrushLayer Create(Shader shader, QuestBrushSet data, bool stageWings = false)
         {
             var backend = SystemInfo.graphicsDeviceType;
             if (data == null || data.Count < 1 || data.Count > QuestBrushArchive.MaxAnchors ||
@@ -108,6 +124,7 @@ namespace SplatXR
                     if (i != 0) mat.EnableKeyword(Families[i]);
                 }
                 layer.order = new QuestBrushOrder(data);
+                layer.source = stageWings ? data : null;
                 layer.anchors = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
                     data.Count, QuestBrushAnchor.Stride);
                 layer.indices = new GraphicsBuffer(GraphicsBuffer.Target.Structured, data.Count, sizeof(int));
@@ -191,6 +208,8 @@ namespace SplatXR
         internal void Release()
         {
             Enabled = false;
+            Wings?.Release(); Wings = null;
+            source = null;
             indices?.Dispose(); indices = null;
             anchors?.Dispose(); anchors = null;
             order = null;
@@ -208,11 +227,12 @@ namespace SplatXR
     {
         internal QuestBrushLayer BrushLayer { get; private set; }
         internal int SubmittedBrushCount => scanPass?.SubmittedBrushCount ?? 0;
+        internal int SubmittedWingCount => scanPass?.SubmittedWingCount ?? 0;
 
-        internal bool PrepareBrushLayer(Shader shader, QuestBrushSet data)
+        internal bool PrepareBrushLayer(Shader shader, QuestBrushSet data, bool stageWings = false)
         {
             if (!Ready || !Packed || !baseShader || !supportsField || BrushLayer != null) return false;
-            BrushLayer = QuestBrushLayer.Create(shader, data);
+            BrushLayer = QuestBrushLayer.Create(shader, data, stageWings);
             return BrushLayer != null;
         }
     }
