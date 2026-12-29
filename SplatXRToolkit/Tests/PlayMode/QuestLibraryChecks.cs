@@ -267,9 +267,30 @@ namespace SplatXR.Tests
             Assert.IsTrue(gpu.TemporaryCoverage);
             Assert.AreEqual(3, gpu.SubmittedCount);
             Assert.IsFalse(gpu.UsingDetailView);
-            gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default,
-                2, 0, trimEdges: true, denseProxies: true, preciseDistance: true, submit: false);
-            Assert.LessOrEqual(gpu.SubmittedCount, 2, "an explicit limit must still cap the fallback");
+            void Limited() => gpu.Render(camera, material, scene.transform, 0, 0, false,
+                default, default, default, 2, 0, trimEdges: true, denseProxies: true,
+                preciseDistance: true, submit: false);
+
+            // Move beyond the in-flight job's .5 m reuse radius. At the same
+            // pose a fast worker could already publish a *live* order with
+            // the same target (2), which permits a complete coarsest cell.
+            camera.transform.position = -.4f * Vector3.right;
+            Limited();
+            Assert.IsFalse(gpu.TemporaryCoverage);
+            Assert.AreEqual(0, gpu.SubmittedCount, "an explicit limit must still cap the fallback");
+
+            // Check the distinct live-order policy after the worker finishes.
+            yield return WaitFor(() =>
+            {
+                Limited();
+                return gpu.HasOrder;
+            });
+            Assert.IsFalse(gpu.TemporaryCoverage);
+            Assert.IsFalse(gpu.UsingDetailView);
+            Assert.AreEqual(2, gpu.AppliedSplatBudget);
+            Assert.IsTrue(gpu.OverBudget);
+            Assert.AreEqual(3, gpu.SubmittedCount);
+            Assert.AreEqual(3, gpu.ProxyCount);
         }
 
         [UnityTest]
@@ -2296,7 +2317,12 @@ namespace SplatXR.Tests
         {
             if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
             var compute = LoadProjectionShader();
-            foreach (var group in new[] { "Base", "Flow", "Cells", "Orbit", "Burst" })
+            foreach (var group in new[] {
+                "Base", "Flow", "Cells", "Orbit", "Burst",
+                "Mechanics", "Nature", "Optics", "Stage", "Sculpture",
+                "Resonance", "Studio", "Canvas", "Kinetic", "Earth",
+                "Space", "Swarm", "Band", "Illusion", "City",
+                "Physics" })
             foreach (var layout in new[] { "", "Paged" })
             {
                 string name = "SplatXRProjectV3" + group + layout;
@@ -2438,7 +2464,7 @@ namespace SplatXR.Tests
             {
                 camera.targetTexture = wide;
                 Assert.IsTrue(wide.Create());
-                for (int pattern = 0; pattern <= 24; pattern++)
+                for (int pattern = 0; pattern <= 160; pattern++)
                 {
                     camera.transform.SetPositionAndRotation(new Vector3(.012f * (pattern % 3), 0, -.05f),
                         Quaternion.Euler(1.7f, -4.5f * (pattern % 2), 1.1f));
@@ -2648,6 +2674,77 @@ namespace SplatXR.Tests
             Assert.AreEqual(held.x + held.z, fresh.x + fresh.z, .002f);
             Assert.Greater(held.x - fresh.x, .15f);
             Assert.Less(held.z - fresh.z, -.15f);
+        }
+
+        [Test]
+        public void AllFamiliesRespectTheQuietCylinderAndPaintSurvivesSilence()
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var plain = new StereoProjectionProbe("SplatXRProjectV3Base", 1f);
+            var baseline = plain.Render();
+            int first = 1, total = 0, paintings = 0;
+            float peak = 0f;
+            foreach (string family in QuestSplatField.Families)
+            {
+                using var probe = new StereoProjectionProbe("SplatXRProjectV3" + family, 1f);
+                var shader = probe.Project;
+                shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+                shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+                shader.SetVector("_SplatFieldShift", Vector4.zero);
+                Vector4[] Render(QuestFieldPattern mode, float quiet, float envelope, float phase)
+                {
+                    var anchor = new Vector3(.375f, .125f, 1.25f);
+                    var f = QuestSplatField.Sample(mode, anchor, phase,
+                        Vector3.one * envelope, envelope);
+                    Assert.IsTrue(f.Active);
+                    shader.SetVector("_SplatFieldOrigin", f.Origin);
+                    shader.SetVector("_SplatFieldClock", f.Clock);
+                    shader.SetVector("_SplatFieldSignal", f.Signal);
+                    shader.SetVector("_SplatFieldCool", f.Cool);
+                    shader.SetVector("_SplatFieldMid", f.Mid);
+                    shader.SetVector("_SplatFieldWarm", f.Warm);
+                    shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, quiet));
+                    return probe.Render();
+                }
+                int count = first <= 60 ? 6 : 10;
+                for (int i = first; i < first + count; ++i)
+                {
+                    var mode = (QuestFieldPattern)i;
+                    bool paint = QuestSplatField.IsPainting(mode);
+                    var high = Render(mode, 2, 1, 15.375f);
+                    var low = Render(mode, 2, paint ? 0 : .01f, 15.375f);
+                    var next = Render(mode, 2, .44f, 60.625f);
+                    for (int j = 0; j < 3; j++)
+                    {
+                        Assert.AreEqual(low[j], high[j], "Geometry on attack " + mode);
+                        Assert.AreEqual(low[j], next[j], "Geometry with a new phase " + mode);
+                        // Different kernels may fuse projection arithmetic differently.
+                        float delta = (baseline[j] - high[j]).magnitude;
+                        peak = Mathf.Max(peak, delta);
+                        Assert.Less(delta, .00005f, "Projected pixel difference " + mode);
+                    }
+                    Assert.AreEqual(RecordColor(low[3]), RecordColor(high[3]), "Attack reached the viewer " + mode);
+                    ++total;
+                    if (!paint) continue;
+                    ++paintings;
+                    var idle = Render(mode, 0, 0, 0);
+                    var later = Render(mode, 0, 0, 49.25f);
+                    for (int j = 0; j < 3; ++j)
+                        Assert.AreEqual(idle[j], later[j], "Moving brush in silence " + mode);
+                    var pigment = RecordColor(idle[3]);
+                    Assert.AreEqual(pigment, RecordColor(later[3]), "Color cycling in silence " + mode);
+                    Assert.AreEqual(pigment.w, RecordColor(baseline[3]).w);
+                    Assert.Greater((pigment - RecordColor(baseline[3])).sqrMagnitude, 1e-6f, mode.ToString());
+                    var live = Render(mode, 0, 1, 0);
+                    bool changes = (RecordColor(live[3]) - pigment).sqrMagnitude > 1e-8f ||
+                        live[1] != idle[1] || live[2] != idle[2];
+                    Assert.IsTrue(changes, "No audio modulation " + mode);
+                }
+                first += count;
+            }
+            TestContext.WriteLine("Largest cross-kernel pixel difference " + peak);
+            Assert.AreEqual(160, total);
+            Assert.AreEqual(20, paintings);
         }
 
         [Test]
@@ -3841,6 +3938,7 @@ namespace SplatXR.Tests
                 int order = gpu.LastSubmission.Order;
                 var rest = new[] { Capture(0), Capture(1) };
                 Vector3 center = new Vector3(.11f, -.26f, 1.65f);
+                var failures = new List<string>();
                 foreach (QuestFieldPattern mode in System.Enum.GetValues(typeof(QuestFieldPattern)))
                 {
                     if (mode == QuestFieldPattern.Off) continue;
@@ -3848,7 +3946,11 @@ namespace SplatXR.Tests
                     var colored = new int[2];
                     for (int sample = 0; sample < 8; ++sample)
                     {
-                        var field = QuestSplatField.Sample(mode, center, .13 + sample * .543, Vector3.one, .92f);
+                        // Local masks and moving seams can miss a two-splat fixture.
+                        // Probe several rest coordinates as well as several phases.
+                        Vector3 point = (int)mode <= 24 || sample < 4 ? center :
+                            new Vector3(.92f * Mathf.Cos(sample * 3.17f), .69f * Mathf.Sin(sample * 1.49f), 1.2f + .27f * (sample - 4));
+                        var field = QuestSplatField.Sample(mode, point, .13 + sample * .543, Vector3.one, .92f);
                         Assert.IsTrue(input.SetFieldFrame(field));
                         Draw();
                         Assert.AreEqual(mode, gpu.LastSubmission.GameField);
@@ -3861,16 +3963,20 @@ namespace SplatXR.Tests
                             for (int i = 0; i < image.Length; ++i)
                             {
                                 if (System.Math.Abs(image[i].a - rest[eye][i].a) > 16) changed[eye]++;
-                                if (image[i].g + image[i].b > 16) colored[eye]++;
+                                // A red brush on the red fixture can change value without
+                                // adding green or blue. Compare premultiplied red to alpha.
+                                if (image[i].g + image[i].b > 16 ||
+                                    ((int)mode > 24 && System.Math.Abs(image[i].r - image[i].a) > 16)) colored[eye]++;
                             }
                         }
                     }
                     for (int eye = 0; eye < 2; ++eye)
                     {
-                        Assert.Greater(changed[eye], 20, mode + " silhouette, eye " + eye);
-                        Assert.Greater(colored[eye], 20, mode + " color, eye " + eye);
+                        if (changed[eye] <= 20 || colored[eye] <= 20)
+                            failures.Add($"{mode} eye {eye}: silhouette {changed[eye]}, color {colored[eye]}");
                     }
                 }
+                Assert.IsEmpty(failures, string.Join("\n", failures));
                 var fire = QuestSplatField.Sample(QuestFieldPattern.Fireworks, center, 1, Vector3.one, 1);
                 Assert.IsTrue(input.SetFieldFrame(fire));
                 Draw();

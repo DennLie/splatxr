@@ -76,11 +76,12 @@ namespace SplatXR
                 !SystemInfo.IsFormatSupported(EyeFormat, GraphicsFormatUsage.Render) ||
                 !SystemInfo.IsFormatSupported(EyeFormat, GraphicsFormatUsage.Sample)) return null;
 
-            string[] names = { "Base", "Flow", "Cells", "Orbit", "Burst" };
-            int[] kernels = new int[names.Length];
-            for (int i = 0; i < names.Length; ++i)
+            var families = QuestSplatField.Families;
+            int[] kernels = new int[1 + families.Length];
+            for (int i = 0; i < kernels.Length; ++i)
             {
-                string name = "SplatXRProjectV3" + names[i] + (pages.Length == 1 ? "" : "Paged");
+                string group = i == 0 ? "Base" : families[i - 1];
+                string name = "SplatXRProjectV3" + group + (pages.Length == 1 ? "" : "Paged");
                 if (!projection.HasKernel(name)) return null;
                 int kernel = projection.FindKernel(name);
                 if (kernel < 0 || !projection.IsSupported(kernel)) return null;
@@ -141,7 +142,7 @@ namespace SplatXR
             MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily)
         {
             if (!Enabled || !capture || !Draw || !project || buffer == null || !buffer.IsValid() ||
-                order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily > 3) return false;
+                order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily >= kernels.Length - 1) return false;
             int count = properties.GetInteger(OrderCountId);
             if (count < 1 || count > capacity || count > order.count) return false;
             bool stereo = camera.stereoEnabled;

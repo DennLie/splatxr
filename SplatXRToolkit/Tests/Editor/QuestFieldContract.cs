@@ -14,7 +14,11 @@ namespace SplatXR.Tests
             Assert.IsNotNull(typeof(QuestSubmission).GetField("GameField"));
             var shader = Shader.Find("SplatXR/SplatShader");
             Assert.IsTrue(shader);
-            foreach (string k in new[] { "FLOW", "CELLS", "ORBIT", "BURST" })
+            foreach (string k in new[] {
+                "FLOW", "CELLS", "ORBIT", "BURST", "MECHANICS",
+                "NATURE", "OPTICS", "STAGE", "SCULPTURE", "RESONANCE",
+                "STUDIO", "CANVAS", "KINETIC", "EARTH", "SPACE",
+                "SWARM", "BAND", "ILLUSION", "CITY", "PHYSICS" })
                 Assert.IsTrue(shader.keywordSpace.FindKeyword("SPLATXR_FIELD_" + k).isValid, k);
         }
 
@@ -310,18 +314,21 @@ namespace SplatXR.Tests
         }
 
         [Test]
-        public void TwentyFourProgramsAreFiniteBoundedAndDeterministic()
+        public void AllProgramsAreFiniteBoundedAndDeterministic()
         {
             var point = new Vector3(-2, .5f, 4);
             var variants = System.Enum.GetValues(typeof(QuestFieldPattern));
-            Assert.AreEqual(25, variants.Length);
-            var visited = new bool[4, 6];
+            Assert.AreEqual(161, variants.Length);
+            var visited = new bool[20, 10];
             foreach (QuestFieldPattern pattern in variants)
             {
                 if (pattern == QuestFieldPattern.Off) continue;
                 var bands = new Vector3(-1, .2f, 4);
                 var a = QuestSplatField.Sample(pattern, point, 1.25, bands, 2, 1.2f, 2, .5f);
                 Assert.IsTrue(a.Active);
+                int raw = (int)pattern;
+                Assert.AreEqual(raw <= 60 ? (raw - 1) / 6 : 10 + (raw - 61) / 10, a.Family);
+                Assert.AreEqual(raw <= 60 ? (raw - 1) % 6 : (raw - 61) % 10, (int)a.Clock.y);
                 Assert.IsFalse(visited[a.Family, (int)a.Clock.y]);
                 visited[a.Family, (int)a.Clock.y] = true;
                 Assert.AreEqual(pattern, a.Pattern);
@@ -331,7 +338,9 @@ namespace SplatXR.Tests
                 Assert.AreEqual(new Vector4(0, .2f, 1, 1), a.Signal);
                 Assert.AreEqual(new Vector4(-2, .5f, 4, .5f), a.Origin);
                 Assert.AreEqual(a, QuestSplatField.Sample(pattern, point, 6400001.25, bands, 2, 1.2f, 2, .5f));
-                Assert.IsFalse(QuestSplatField.Sample(pattern, point, 3, Vector3.zero, 0).Active);
+                // The twenty physical paint styles also work without a song clock.
+                Assert.AreEqual(raw >= 61 && raw <= 80,
+                    QuestSplatField.Sample(pattern, point, 3, Vector3.zero, 0).Active);
                 Assert.IsFalse(QuestSplatField.Sample(pattern, point, 3, bands, 1, 0).Active);
                 Assert.AreEqual(a, a.WithPalette(Vector3.positiveInfinity, Vector3.one));
                 var field = a.WithPalette(Vector3.up * 2, Vector3.one);
@@ -358,7 +367,7 @@ namespace SplatXR.Tests
         {
             const QuestFieldPattern p = QuestFieldPattern.Fireworks;
             Vector3 a = Vector3.one;
-            Assert.IsFalse(QuestSplatField.Sample((QuestFieldPattern)25, a, 1, a, 0).Active);
+            Assert.IsFalse(QuestSplatField.Sample((QuestFieldPattern)161, a, 1, a, 0).Active);
             Assert.IsFalse(QuestSplatField.Sample((QuestFieldPattern)(-1), a, 1, a, 0).Active);
             Assert.IsFalse(QuestSplatField.Sample(QuestFieldPattern.Off, a, 1, a, 0).Active);
             foreach (float bad in new[] { float.NaN, float.NegativeInfinity, float.PositiveInfinity })

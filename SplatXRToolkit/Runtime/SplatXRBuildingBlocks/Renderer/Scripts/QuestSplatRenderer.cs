@@ -110,8 +110,8 @@ namespace SplatXR
         private const string SphereKeyword = "SPLATXR_SPHERE_SHADOW";
         private const string GameColorKeyword = "SPLATXR_GAME_COLOR";
         private const string GamePulseKeyword = "SPLATXR_GAME_PULSE";
-        private static readonly string[] FieldKeywords =
-            { "SPLATXR_FIELD_FLOW", "SPLATXR_FIELD_CELLS", "SPLATXR_FIELD_ORBIT", "SPLATXR_FIELD_BURST" };
+        private static readonly string[] FieldKeywords = Array.ConvertAll(QuestSplatField.Families,
+            name => "SPLATXR_FIELD_" + name.ToUpperInvariant());
         private static readonly int FieldOriginId = Shader.PropertyToID("_SplatFieldOrigin");
         private static readonly int FieldSignalId = Shader.PropertyToID("_SplatFieldSignal");
         private static readonly int FieldClockId = Shader.PropertyToID("_SplatFieldClock");

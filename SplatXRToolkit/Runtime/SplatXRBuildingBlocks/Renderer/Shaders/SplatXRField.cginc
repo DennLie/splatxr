@@ -1,5 +1,5 @@
 // Local fields for the packed scan. No per-eye uniforms, frame counters or draw IDs.
-// Each keyword compiles just six related programs. Program selection is uniform per draw.
+// Each keyword compiles one family. Program selection is uniform per draw.
 #ifndef SPLATXR_FIELD_INCLUDED
 #define SPLATXR_FIELD_INCLUDED
 
@@ -94,6 +94,64 @@ void FieldRipple(inout FieldSample f, float3 offset, float phase, float3 gradien
 {
     FieldShear(f, offset, FieldSin(phase), FieldSlope(phase) * gradient);
 }
+
+// Each program changes pigment in linear light and reshapes the actual
+// three-dimensional Gaussian. Orient the brush on its broad face. All
+// operations use the rest point and share the same stereo frame.
+struct PaintSample
+{
+    float3 rgb;
+    float3 brush;
+    float lengthGain, narrow;
+};
+
+// The compute importer scans dependencies without per-kernel keywords.
+// Keep includes unconditional and guard the code inside each file, or
+// editing a family can leave a stale prepared projection in the cache.
+#include "SplatXRFieldMechanics.cginc"
+#include "SplatXRFieldNature.cginc"
+#include "SplatXRFieldOptics.cginc"
+#include "SplatXRFieldStage.cginc"
+#include "SplatXRFieldSculpture.cginc"
+#include "SplatXRFieldResonance.cginc"
+#include "SplatXRFieldStudio.cginc"
+#include "SplatXRFieldCanvas.cginc"
+#include "SplatXRFieldKinetic.cginc"
+#include "SplatXRFieldEarth.cginc"
+#include "SplatXRFieldSpace.cginc"
+#include "SplatXRFieldSwarm.cginc"
+#include "SplatXRFieldBand.cginc"
+#include "SplatXRFieldIllusion.cginc"
+#include "SplatXRFieldCity.cginc"
+#include "SplatXRFieldPhysics.cginc"
+
+#if defined(SPLATXR_PAINT_ACTIVE)
+float4 ApplyPaint(float3 position, float3 color, float quiet, float clearance, inout float3x3 factor)
+{
+    float3 relative = position - _SplatFieldOrigin.xyz;
+    float3 q = relative * _SplatFieldOrigin.w;
+    float mask = FieldMask(relative);
+    float amount = _SplatFieldClock.z * mask * mask;
+    float3 rgb = GammaToLinearSpace(saturate(color));
+    float luma = dot(rgb, float3(.2126, .7152, .0722));
+    float3 grain = FieldSeed(floor(clamp(q, -32768.0, 32768.0) * 32.0));
+    // Inside the quiet cylinder, keep only the stationary pigments.
+    float motion = 1.0 - quiet;
+    PaintSample paint = PaintProgram(q, rgb, luma, grain, _SplatFieldSignal * motion);
+
+    // L L^T times the brush direction suppresses the normal of a thin
+    // surface. Limit length gain before a stroke can reach the quiet zone.
+    float3 axis = mul(factor, mul(paint.brush, factor));
+    axis *= rsqrt(max(dot(axis, axis), 1.0e-24));
+    float grow = clamp(paint.lengthGain, 0.0, 1.1) * (amount * motion);
+    float tighten = clamp(paint.narrow, 0.0, .42) * (amount * motion);
+    if (_SplatQuietZone.w > 0.0)
+        grow = min(grow, clearance / max(FieldExtent(factor, _ScaleFactor), 1.0e-6));
+    float3 stroke = mul(axis, factor) * (grow + tighten);
+    factor = factor * (1.0 - tighten) + float3x3(axis.x * stroke, axis.y * stroke, axis.z * stroke);
+    return float4(LinearToGammaSpace(saturate(paint.rgb)), amount);
+}
+#endif
 
 FieldSample FieldProgram(float3 q)
 {
@@ -412,6 +470,8 @@ FieldSample FieldProgram(float3 q)
         f.hue = seed.y;
         f.glow = pick * trail;
     }
+#elif defined(SPLATXR_ACCENT_ACTIVE)
+    f = AccentProgram(q, t, _SplatFieldSignal);
 #endif
     f.hue = saturate(f.hue);
     f.glow = saturate(f.glow);
@@ -450,6 +510,9 @@ SplatField EvaluateField(float3 p, float extent)
         f.quiet = 1.0 - smoothstep(0.0, 1.35, f.clearance);
         f.calm = _SplatFieldClock.z * mask * mask;
     }
+#if defined(SPLATXR_PAINT_ACTIVE)
+    f.calm = 0.0;
+#else
     float4 clip = mul(_SplatFieldClip, float4(p, 1));
     // A material color must not travel across the wall as the user turns.
     // Only the geometric displacement needs a guard at the frustum edges.
@@ -464,6 +527,11 @@ SplatField EvaluateField(float3 p, float extent)
         float4 music = _SplatFieldSignal;
         float energy = saturate(dot(music, float4(.42, .37, .25, .48)));
         float response = amount * sqrt(energy);
+#if defined(SPLATXR_FIELD_RESONANCE)
+        // The last program drives only a small resonant sphere around the anchor.
+        if (_SplatFieldClock.y > 4.5)
+            response *= 1.0 - smoothstep(5.29, 7.29, dot(rel, rel) * invSize * invSize);
+#endif
         f.ink = float3(response, shape.hue, shape.glow);
         // Suppress geometry if a teleport leaves the sorting eye outside
         // the safe intersection region. Color still follows the live view.
@@ -501,6 +569,7 @@ SplatField EvaluateField(float3 p, float extent)
                 f.offset *= min(1.0, f.clearance * rsqrt(dot(f.offset, f.offset) + 1e-14) / _SplatFieldEye.w);
         }
     }
+#endif
     return f;
 }
 

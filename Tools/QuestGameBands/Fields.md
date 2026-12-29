@@ -1,6 +1,6 @@
 # Audio-reactive fields
 
-A field moves the packed splat centers and changes their color. Programs
+A field moves splats or paints their surfaces in three dimensions. Programs
 use one song clock and one set of band values for both eyes. The component
 does not play audio or open an input device. Feed it the levels from an
 existing game or the [optional band meter](README.md).
@@ -33,7 +33,7 @@ viewer, even while walking or turning away. `WithQuietZone(metres)` uses
 world up, so the floor directly beneath the player stays still even in
 a rotated scan. It also checks the footprint of each resting Gaussian
 and the full swept segment of each flying piece. Inside this zone the
-field can only apply a small, slow color wash. The next 1.35 metres
+only a small, slow color wash may vary with time. The next 1.35 metres
 ease into the full motion. The separate influence sphere still sets
 the outer limit. This control acts on the packed music field and its
 two optional contacts. It cannot limit animation by an unrelated
@@ -61,7 +61,8 @@ than ten metre radius disables that field for this frame.
   A positive radius applies a soft spherical mask around the target.
 - `sample.WithPalette(cold, middle, hot)` returns a new sample. Supply
   linear RGB vectors. The two-stop overload interpolates the middle.
-- Silence, zero intensity, an invalid sample, or `default` clears the field.
+- Zero intensity, an invalid sample, or `default` clears the field.
+  Silence clears a motion program and keeps a painting stationary.
   A field also expires when its writer misses the next Unity frame.
   `ResetSignals()` clears the other envelopes as well.
 - The boolean result acknowledges receipt. Inspect
@@ -115,6 +116,51 @@ from the fixed origin. A zero offset preserves the original response.
 | Cells | 7 `VoxelWave`, 8 `Mosaic`, 9 `Checker` | 10 `PixelDust`, 11 `Glitch`, 12 `Rain` |
 | Orbit | 13 `Vortex`, 14 `Helix`, 15 `Gravity` | 16 `Lotus`, 17 `Harp`, 18 `Crystal` |
 | Bursts | 19 `Comets`, 20 `Fountain`, 21 `Supernova` | 22 `Fireworks`, 23 `Shards`, 24 `Fireflies` |
+
+| IDs | Family | Programs in ID order |
+| --- | --- | --- |
+| 25–30 | Mechanics | `Fan`, `Paperfold`, `Zipper`, `Hourglass`, `Letterpress`, `VaultDial` |
+| 31–36 | Nature | `Honeycomb`, `Fern`, `Coral`, `Pearl`, `Bubbles`, `Veins` |
+| 37–42 | Optics | `Lens`, `Moire`, `NeonCut`, `Radar`, `Caustics`, `Cyanotype` |
+| 43–48 | Stage | `Curtain`, `Ribbon`, `Ink`, `Embers`, `Weave`, `Spotlight` |
+| 49–54 | Sculpture | `Turbulence`, `Fracture`, `Terraces`, `Smear`, `WaveTrain`, `Triad` |
+| 55–60 | Resonance | `Crown`, `Strata`, `ResonantGlass`, `Membrane`, `Drop`, `ResonantSphere` |
+| 61–70 | Studio | `Oil`, `Impression`, `Wash`, `Stipple`, `Knife`, `Woodcut`, `Charcoal`, `Engraving`, `Screenprint`, `Blueprint` |
+| 71–80 | Canvas | `LeadGlass`, `Kintsugi`, `Tessera`, `Fresco`, `LoomGobelin`, `Cubist`, `Cutout`, `PopDots`, `Fauve`, `NegativeSpace` |
+| 81–90 | Kinetic | `Concertina`, `Pendulum`, `Escapement`, `Carousel`, `Typewriter`, `Elevator`, `Gyroscope`, `Drawbridge`, `Windmill`, `Scissors` |
+| 91–100 | Earth | `Avalanche`, `Dunes`, `Geyser`, `Fault`, `Lava`, `Sinkhole`, `Basalt`, `Geode`, `Fossil`, `Quicksand` |
+| 101–110 | Space | `SolarFlare`, `Pulsar`, `Eclipse`, `Meteor`, `GravityLens`, `StarMap`, `Satellite`, `SolarSail`, `Nebula`, `Quasar` |
+| 111–120 | Swarm | `FrogHop`, `Moth`, `Jelly`, `Kelp`, `Flock`, `Pawprints`, `Caterpillar`, `Peacock`, `Shell`, `Cactus` |
+| 121–130 | Band | `Strings`, `Drumsticks`, `Bell`, `Breath`, `Bow`, `Keys`, `Reed`, `Vinyl`, `Conductor`, `Orchestra` |
+| 131–140 | Illusion | `Kaleidoscope`, `Infinity`, `Hypnotic`, `OpTunnel`, `Prism`, `Truchet`, `Spiro`, `Rorschach`, `Lissajous`, `Tachyon` |
+| 141–150 | City | `BlueprintRise`, `Archway`, `Shutters`, `Escalator`, `Canopy`, `Vault`, `Domino`, `Stadium`, `Crane`, `Metropolis` |
+| 151–160 | Physics | `Pinball`, `Magnetic`, `Elastic`, `Rope`, `Slinky`, `Droplet`, `Billiards`, `TarPit`, `Compass`, `Sailboat` |
+
+All 160 IDs refer to separate shader programs. Each family shares one
+variant and its own uniform program selector. The prepared path has 21
+kernels for a single page and 21 for multiple pages, including the two
+plain drawing kernels. Keep the updated shader includes, standard material
+shader and compute asset together. A first draw of each variant can incur
+driver compilation time. Test cold transitions separately from steady use.
+
+### Paint a stationary scan
+
+IDs 61 through 80 change the pigment and shape of each Gaussian. The
+brush follows the broad face of the splat. The grain is anchored in
+scan space and the same for both eyes. Keep calling the input during
+silence for a walkable painting. Use `default` to remove it.
+
+```csharp
+var art = QuestSplatField.Sample(QuestFieldPattern.Oil, localCenter,
+    0.0, Vector3.zero, 0f, amount: .8f).WithQuietZone();
+receiver.SetFieldFrame(art);
+```
+
+With a song, use the same smoothed levels as for the motion programs.
+The quiet cylinder disables brush stretching and audio modulation there.
+The stationary pigment remains visible. The paint recipes take their
+pigment from the source color and their own material rules. A replacement
+palette applies to the motion programs.
 
 Radial hits from `SetPulseFrame` can accompany a field. A nonzero local
 twist takes precedence. Light waves and hit masks use the original
@@ -250,7 +296,7 @@ dimensions, for example 704 for 1042 × 1092. Use isolation only when the
 scan can safely ignore all opaque scene depth. Portals, a cropped list,
 temporary coverage, custom color controls, directional colors, local
 hits, sphere shadows, thin-splat filtering and corrected shape rendering
-continue to use the other paths. All 24 ordinary fields can use the
+continue to use the other paths. All 160 programs can use the
 prepared projection. A compatible view and list are checked again on
 each submission. Exceeding capacity keeps the whole list on the vertex
 path. `QuestSubmission.PreparedProjection` reports what was queued.
@@ -312,7 +358,7 @@ launch two shells two beats apart,
 while other clusters remain distributed across the scan. An unchanged
 sample or `WithEmitter(false)` restores the original distribution.
 Changing the palette preserves the choice. This option is inert in
-silence and in the 11 programs that move only the splats.
+silence and in all programs without optional flying pieces.
 
 The range and opacity tests still apply to the point. In particular,
 an accent fades out within 1.58 metres of the current view position and disappears

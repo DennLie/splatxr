@@ -312,7 +312,7 @@ float3 SplatRayColor(uint id, float3 world)
 #endif
 
 #if defined(SPLATXR_BASE_PROJECTION) && defined(SPLATXR_BUFFERED) && defined(SPLATXR_PACKED)
-#if defined(SPLATXR_FIELD_FLOW) || defined(SPLATXR_FIELD_CELLS) || defined(SPLATXR_FIELD_ORBIT) || defined(SPLATXR_FIELD_BURST)
+#if defined(SPLATXR_FIELD_FLOW) || defined(SPLATXR_FIELD_CELLS) || defined(SPLATXR_FIELD_ORBIT) || defined(SPLATXR_FIELD_BURST) || defined(SPLATXR_FIELD_MECHANICS) || defined(SPLATXR_FIELD_NATURE) || defined(SPLATXR_FIELD_OPTICS) || defined(SPLATXR_FIELD_STAGE) || defined(SPLATXR_FIELD_SCULPTURE) || defined(SPLATXR_FIELD_RESONANCE) || defined(SPLATXR_FIELD_STUDIO) || defined(SPLATXR_FIELD_CANVAS) || defined(SPLATXR_FIELD_KINETIC) || defined(SPLATXR_FIELD_EARTH) || defined(SPLATXR_FIELD_SPACE) || defined(SPLATXR_FIELD_SWARM) || defined(SPLATXR_FIELD_BAND) || defined(SPLATXR_FIELD_ILLUSION) || defined(SPLATXR_FIELD_CITY) || defined(SPLATXR_FIELD_PHYSICS)
 #define SPLATXR_FIELD_ACTIVE
 // These variants include both radial contacts. Unused slots have zero gain.
 #define SPLATXR_GAME_DUAL_PULSE
@@ -598,6 +598,9 @@ v2f vert (appdata v)
     float3 localCenter = centerPos * _ScaleFactor;
     float3x3 L = unpackCholesky(splat.blueOpacityL.yzw);
     SplatField field = EvaluateField(localCenter, FieldExtent(L, _ScaleFactor));
+#if defined(SPLATXR_PAINT_ACTIVE)
+    float4 pigment = ApplyPaint(localCenter, color, field.quiet, field.clearance, L);
+#endif
     // Both eyes and all vertices share the same two optional hit slots.
     // Avoid radial influence, shape and tint math when only the field is bound.
     float3 radial = 0, radialB = 0;
@@ -935,6 +938,9 @@ v2f vert (appdata v)
         o.colorOpacity.a *= fade;
     }
 #endif
+    #if defined(SPLATXR_PAINT_ACTIVE)
+    color = lerp(color, pigment.rgb, pigment.a);
+    #endif
     o.colorOpacity.rgb = gradeColor(color, effectData);
     #if defined(SPLATXR_GAME_COLOR_ACTIVE)
 #if defined(SPLATXR_HIT_COLOR)

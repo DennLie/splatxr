@@ -9,8 +9,9 @@ a native plug-in or a change to the playback buffer.
 ## Moving whole surfaces and fragments
 
 For a packed scan using the base shader, [choose a field](Fields.md) and
-sample it at the absolute beat position. Each of the 24 programs can be
-used with just the original splats. A prepared library can also launch
+sample it at the absolute beat position. All 160 programs work with the packed
+splats alone. The 20 paintings also work while the music is silent.
+A prepared library can also launch
 small cubes, tiles or trails from original scan points.
 
 ## Silent test before connecting the game
