@@ -1764,7 +1764,10 @@ namespace SplatXR
                     if (scanPass.Queue(camera, scanComposite, renderParams.layer, quads, material, properties,
                         instances, probe, isolatedScanSide, warmup == null ? pieces : Fragments,
                         warmup ?? flightProperties, warmup != null,
-                        projection, drawOrder, field ? gameColor.Field.Family : -1))
+                        projection, drawOrder, field ? gameColor.Field.Family : -1,
+                        brush: field && !deform && !dual && !view.Crop && !TemporaryCoverage &&
+                            !shadow && motion.Kind == Effect.Static ? BrushLayer : null,
+                        brushField: gameColor.Field))
                     {
                         Record(1, true);
                         return;
@@ -2035,6 +2038,8 @@ namespace SplatXR
             groupSlot?.Group.Dispose();
             harmonicBuffer?.Dispose();
             scanPass?.Dispose();
+            BrushLayer?.Release();
+            BrushLayer = null;
             paintLayer?.Dispose();
             Projection?.Dispose();
             scanProbe?.Dispose();

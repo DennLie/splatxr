@@ -15,7 +15,7 @@ namespace SplatXR
     /// each a local budget and use Limit for the hard aggregate bound. Release
     /// before loading a replacement or switching away from isolated projection.
     /// </summary>
-    public sealed class QuestScanGroup : IDisposable
+    public sealed partial class QuestScanGroup : IDisposable
     {
         private readonly Slot[] slots;
         private readonly QuestScanOrder.Member[] members;
@@ -117,7 +117,7 @@ namespace SplatXR
         {
             slots[0].DetachPass();
             offered = Count = 0;
-            camera = null;
+            if (status != QuestScanGroupStatus.Waiting) camera = null;
             Frame = Time.frameCount;
             Status = status;
         }

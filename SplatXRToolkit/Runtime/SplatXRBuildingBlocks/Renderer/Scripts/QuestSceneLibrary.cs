@@ -106,6 +106,20 @@ namespace SplatXR
 
         internal bool HasContent => IsLoading || Current != null;
         internal QuestSplatRenderer Current { get; private set; }
+
+        /// <summary>
+        /// Bind a verified subset to this scan, once after scene publication.
+        /// The scene owns the resources. The layer starts disabled.
+        /// </summary>
+        public bool PrepareBrushLayer(Shader shader, QuestBrushSet data) =>
+            !IsLoading && Current != null && data != null && !string.IsNullOrEmpty(CurrentContentId) &&
+            string.Equals(CurrentContentId, data.SceneId, StringComparison.OrdinalIgnoreCase) &&
+            Current.PrepareBrushLayer(shader, data);
+
+        public QuestBrushLayer BrushLayer => Current?.BrushLayer;
+
+        /// <summary>Marks submitted this frame, before GPU visibility tests.</summary>
+        public int SubmittedBrushCount => Current?.SubmittedBrushCount ?? 0;
         internal Vector3[] Centers { get; private set; }
         internal int? OriginalCount => sourceIds?.Length;
 

@@ -70,3 +70,17 @@ motion and painting, prepare the local paint layer on each participating
 scan that needs it. Return to ordinary rendering for portals, directional
 colour, a sphere shadow, radial hit effects, temporary coverage and other
 incompatible settings. Release the group before a [passage](Passages.md).
+
+## Keep the room visible while a pair waits
+
+For two compatible scans, check `QuestScanGroup.SupportsPair(camera, room, prop)`
+before displaying the prop. After both renderers have updated, an isolated
+room may use `group.TryQueueWaitingRoom(camera, room, prop)` once in the same
+frame if the group reports `Waiting`. The room keeps its own verified order
+and settings. The group count remains zero. Read the room submission for
+what was drawn. No second selection runs.
+
+Missing offers, a changed view or material, over-capacity and incompatible
+modes reject the request. A later change of camera can remove the queued
+command before rendering. Restore standalone room mode on a persistent
+failure. Disable any [extra brush marks](BrushMarks.md) while in the group.

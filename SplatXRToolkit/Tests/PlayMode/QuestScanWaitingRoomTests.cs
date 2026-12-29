@@ -1,0 +1,200 @@
+#if UNITY_EDITOR
+using System.Collections;
+using System.IO;
+using System.IO.Compression;
+using NUnit.Framework;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.TestTools;
+using CompressionLevel = System.IO.Compression.CompressionLevel;
+
+namespace SplatXR.Tests
+{
+    public sealed class QuestScanWaitingRoomTests
+    {
+        private static string WriteScene(ZipArchive zip, string name, float z, Vector3 rgb)
+        {
+            QuestSplatData At(float depth) => new QuestSplatData(new Vector3(0, 0, depth), rgb, .85f,
+                new Vector3(.003f, 0, 0), new Vector3(.003f, 0, .003f));
+            var points = new[] { At(z), At(z + 2f), At(z + 4f) };
+            var tree = new QuestLodTree(new[] { 0, 1, 2 }, new[] { new QuestLodCell(0, 3, 0) },
+                new[] { points[1], points[1], points[1] });
+            using var payload = new MemoryStream();
+            string id = QuestScenePackage.Write(payload, points, tree, new[] { 1f, 1f, 1f });
+            using var stream = zip.CreateEntry("assets/" + name, CompressionLevel.NoCompression).Open();
+            payload.WriteTo(stream);
+            return id;
+        }
+
+        [UnityTest]
+        public IEnumerator OnlyTwoCompatibleOffersMayQueueTheWaitingRoomOnce()
+        {
+            if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
+                !SystemInfo.supportsComputeShaders || SystemInfo.maxComputeBufferInputsCompute < 3 ||
+                QualitySettings.activeColorSpace != ColorSpace.Linear || UnityEngine.XR.XRSettings.enabled ||
+                (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan &&
+                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11))
+                Assert.Ignore("Requires linear Built-in PlayMode with a non-XR Duo compute view.");
+            yield return null;
+            const int size = 512, mask = (1 << 29) | (1 << 28);
+            string archive = Path.Combine(Application.temporaryCachePath,
+                "sxr-wait-" + System.Guid.NewGuid().ToString("N") + ".zip");
+            string path = UnityEditor.AssetDatabase.GUIDToAssetPath("df7104a321fe4977b634b76f242af262");
+            var project = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+            var material = new Material(Shader.Find("SplatXR/SplatShader"));
+            var composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            var rt = new RenderTexture(size, size, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var pixel = new Texture2D(1, 1, TextureFormat.RGBA32, false, true);
+            var previous = Camera.main;
+            var root = new GameObject("Waiting pair");
+            var view = root.AddComponent<Camera>();
+            QuestScanGroup group = null;
+            QuestSceneLibrary Prepare(string file, string id, int layer)
+            {
+                var go = new GameObject(file) { layer = layer };
+                go.SetActive(false);
+                go.transform.SetParent(root.transform, false);
+                var mesh = go.AddComponent<MeshRenderer>();
+                mesh.sharedMaterial = material;
+                mesh.enabled = false;
+                var model = go.AddComponent<BaseRendererSplatXR>();
+                model.useQuestRenderer = model.questRequireBuffered = model.questPacked = true;
+                model.questTrimEdges = model.questPreciseRoomSort = model.questDenseProxies = true;
+                model.questSkipPixelEstimate = true;
+                model.questSplatBudget = 3;
+                // Keep the hidden first order stable. Attach invalidates hasView
+                // and schedules a fresh worker on the next renderer Update.
+                model.questSortInterval = 60f;
+                if (layer == 29)
+                {
+                    model.questScanComposite = composite;
+                    model.questIsolatedScanSide = 400;
+                }
+                var library = go.AddComponent<QuestSceneLibrary>();
+                library.loadFirstOnEnable = false;
+                go.SetActive(true);
+                library.LoadVerifiedArchive(archive, file, id);
+                return library;
+            }
+            int Attached() => view.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length;
+            Color Capture()
+            {
+                view.Render();
+                var old = RenderTexture.active;
+                try
+                {
+                    RenderTexture.active = rt;
+                    pixel.ReadPixels(new Rect(size / 2, size / 2, 1, 1), 0, 0, false);
+                    return pixel.GetPixel(0, 0);
+                }
+                finally { RenderTexture.active = old; }
+            }
+            try
+            {
+                if (previous) previous.enabled = false;
+                view.tag = "MainCamera";
+                view.clearFlags = CameraClearFlags.SolidColor;
+                view.backgroundColor = Color.clear;
+                view.renderingPath = RenderingPath.Forward;
+                view.allowMSAA = view.allowHDR = false;
+                view.nearClipPlane = .05f;
+                view.cullingMask = mask;
+                Assert.IsTrue(rt.Create());
+                view.targetTexture = rt;
+                Assert.AreEqual(view, Camera.main);
+                string redId, blueId;
+                using (var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write))
+                using (var zip = new ZipArchive(output, ZipArchiveMode.Create))
+                {
+                    redId = WriteScene(zip, "room.sxrq", 2f, Vector3.right);
+                    blueId = WriteScene(zip, "prop.sxrq", 1f, Vector3.forward);
+                }
+                var room = Prepare("room.sxrq", redId, 29);
+                var prop = Prepare("prop.sxrq", blueId, 28);
+                var a = room.GetComponent<BaseRendererSplatXR>();
+                var b = prop.GetComponent<BaseRendererSplatXR>();
+                bool WaitingRoom() => group.TryQueueWaitingRoom(view, room, prop);
+                for (int i = 0; i < 300 && (room.IsLoading || prop.IsLoading); ++i) yield return null;
+                Assert.AreEqual(redId, room.CurrentContentId, room.LastError);
+                Assert.AreEqual(blueId, prop.CurrentContentId, prop.LastError);
+                Assert.IsTrue(room.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"), project,
+                    Shader.Find("Hidden/SplatXR/QuestScanPrepared"), QuestScanGroup.RequiredEntries(6)));
+                room.GetComponent<MeshRenderer>().enabled = true;
+                Assert.IsTrue(QuestScanGroup.SupportsPair(view, room, prop));
+                Assert.IsTrue(QuestScanGroup.TryCreate(room, 6, out group, prop));
+                prop.GetComponent<MeshRenderer>().enabled = true;
+                Assert.IsFalse(WaitingRoom(), "No offers yet.");
+                yield return null;
+                Assert.AreEqual(Time.frameCount, group.Frame);
+                Assert.AreEqual(QuestScanGroupStatus.Waiting, group.Status);
+                Assert.Zero(Attached(), "Binding must not opt in to drawing the background alone.");
+                Assert.IsFalse(a.QuestLastSubmission.InFrame(Time.frameCount));
+                Assert.IsFalse(b.QuestLastSubmission.InFrame(Time.frameCount));
+                view.cullingMask = 1 << 29;
+                Assert.IsFalse(WaitingRoom(), "A hidden prop invalidates the pair.");
+                view.cullingMask = mask;
+                a.questUsePortalPair = true;
+                Assert.IsFalse(WaitingRoom(), "A portal owns the view.");
+                a.questUsePortalPair = false;
+                material.SetFloat("_Brightness", .5f);
+                Assert.IsFalse(WaitingRoom(), "Changed source material.");
+                material.SetFloat("_Brightness", 1f);
+                var skew = view.projectionMatrix;
+                skew.m20 = .1f;
+                view.projectionMatrix = skew;
+                Assert.IsFalse(WaitingRoom(), "Oblique lens.");
+                view.ResetProjectionMatrix();
+                group.Limit = 5;
+                Assert.IsFalse(WaitingRoom(), "The complete candidate must fit.");
+                group.Limit = 6;
+                Assert.Zero(Attached());
+                Assert.IsTrue(WaitingRoom());
+                Assert.IsFalse(WaitingRoom(), "Never duplicate a submission.");
+                Assert.AreEqual(QuestScanGroupStatus.Waiting, group.Status);
+                Assert.Zero(group.Count);
+                Assert.AreEqual(1, Attached());
+                Assert.IsTrue(a.QuestLastSubmission.InFrame(Time.frameCount));
+                Assert.IsTrue(a.QuestLastSubmission.PreparedProjection);
+                Assert.AreEqual(3, a.QuestLastSubmission.Splats);
+                Assert.IsFalse(b.QuestLastSubmission.InFrame(Time.frameCount));
+                var onlyRoom = Capture();
+                Assert.Greater(onlyRoom.r, onlyRoom.b + .2f);
+                view.projectionMatrix = skew;
+                Assert.Less(Capture().a, .01f);
+                Assert.Zero(Attached(), "PreCull must not retry on the unapproved vertex path.");
+                view.ResetProjectionMatrix();
+                for (int i = 0; i < 120; ++i)
+                {
+                    yield return null;
+                    if (group.QueuedInFrame(Time.frameCount)) break;
+                    Assert.IsTrue(WaitingRoom(), group.Status.ToString());
+                }
+                Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                Assert.IsFalse(WaitingRoom());
+                Assert.AreEqual(6, group.Count);
+                Assert.AreEqual(1, Attached());
+                var paired = Capture();
+                Assert.Greater(paired.b, paired.r + .2f);
+                group.Limit = 5;
+                yield return null;
+                Assert.AreEqual(QuestScanGroupStatus.Capacity, group.Status);
+                Assert.IsFalse(WaitingRoom());
+                Assert.Zero(Attached());
+                Assert.Less(Capture().a, .01f);
+            }
+            finally
+            {
+                group?.Dispose();
+                root.SetActive(false);
+                view.targetTexture = null;
+                Object.Destroy(root);
+                Object.Destroy(pixel);
+                Object.Destroy(rt);
+                Object.Destroy(material);
+                if (previous) previous.enabled = true;
+                if (File.Exists(archive)) File.Delete(archive);
+            }
+        }
+    }
+}
+#endif

@@ -13,7 +13,7 @@ namespace SplatXR
     // One foreground scan, composed before the camera's transparent objects.
     // The camera keeps its linear scene and its depth buffer. The scan alone
     // uses display-encoded RGB for alpha blending, like the source viewer.
-    internal sealed class QuestScanPass : IDisposable
+    internal sealed partial class QuestScanPass : IDisposable
     {
         private const CameraEvent Stage = QuestCameraBuffers.Stage;
         private int attachedCount;
@@ -35,6 +35,8 @@ namespace SplatXR
             int instances, int side, MaterialPropertyBlock flight, bool warmup) fallback;
         internal bool PreparedFlight { get; private set; }
         internal bool PreparedProjection { get; private set; }
+        private int brushCount;
+        internal int SubmittedBrushCount => frame == Time.frameCount && attached ? brushCount : 0;
         internal QuestScanWarmup Warmup { get; private set; }
         private CommandBuffer commands;
         private Material composite;
@@ -105,7 +107,8 @@ namespace SplatXR
             MaterialPropertyBlock properties, int instances, QuestScanProbe probe,
             int isolatedScanSide = 0, QuestFieldFragments pieces = null,
             MaterialPropertyBlock flight = null, bool warmup = false, QuestScanProjection projection = null,
-            GraphicsBuffer order = null, int fieldFamily = -1, QuestScanGroup group = null)
+            GraphicsBuffer order = null, int fieldFamily = -1, QuestScanGroup group = null,
+            QuestBrushLayer brush = null, QuestSplatField brushField = default)
         {
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
@@ -173,6 +176,8 @@ namespace SplatXR
                     0, instances, properties);
             }
             finally { properties.SetFloat(EncodedId, 0f); }
+            int marks = isolated && group == null && brush != null
+                ? brush.Record(commands, camera, mesh, material, properties, raster, brushField) : 0;
             commands.SetRenderTarget(target);
             commands.DrawProcedural(Matrix4x4.identity, composite, 0, MeshTopology.Triangles, 3, 1,
                 isolated ? joinProperties : null);
@@ -194,7 +199,8 @@ namespace SplatXR
             PreparedFlight = prepared;
             PreparedProjection = projected;
             Warmup = hidden;
-            fallback = group == null && (projected || hidden.SharedProjection) ? (layer, mesh, material, properties, instances, isolatedScanSide,
+            brushCount = marks;
+            fallback = group == null && (projected || hidden.SharedProjection || marks > 0) ? (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
             frame = Time.frameCount;
             layerMask = group?.LayerMask ?? (1 << layer);
@@ -213,7 +219,7 @@ namespace SplatXR
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
-            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection) &&
+            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection || brushCount > 0) &&
                 !QuestScanProjection.Compatible(camera))
             {
                 var draw = fallback;
@@ -234,6 +240,7 @@ namespace SplatXR
             attached = null;
             PreparedFlight = false;
             PreparedProjection = false;
+            brushCount = 0;
             Warmup = default;
             fallback = default;
             destination = null;

@@ -17,7 +17,7 @@ namespace SplatXR
             return kernels == null ? null : new GroupSlot(this, kernels, capacity, slot);
         }
 
-        internal sealed class GroupSlot
+        internal sealed partial class GroupSlot
         {
             internal readonly int Index;
             internal readonly QuestScanOrder.Source Source;
