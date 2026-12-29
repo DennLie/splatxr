@@ -168,11 +168,12 @@ namespace SplatXR
         internal const int MaxWords = 4 * 1024 * 1024;
         internal const int MaxPerView = 1024 * 1024;
         private const int Header = 4 * sizeof(int) + 64, Record = 17 * sizeof(int), Digest = 32;
-        private const int MaxBytes = Header + MaxViews * Record + MaxWords * sizeof(int) + Digest;
+        internal const int MaxBytes = Header + MaxViews * Record + MaxWords * sizeof(int) + Digest;
         public readonly QuestDetailView[] Items;
         public readonly int Capacity;
         private readonly int version = Plain;
         public readonly string ContentId;
+        internal string VerifiedPayloadId { get; private set; }
         public readonly int OriginalCount;
 
         static void ValidateId(string contentId)
@@ -326,7 +327,7 @@ namespace SplatXR
         {
             cancellation.ThrowIfCancellationRequested();
             if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Little-endian required.");
-            if (!source.CanSeek || source.Position != 0 || source.Length < Header + Record + 4 + Digest ||
+            if (!QuestSceneCompression.AtStart(source) || source.Length < Header + Record + 4 + Digest ||
                 source.Length > MaxBytes)
                 throw new InvalidDataException("Invalid Quest detail view length.");
             var bytes = new byte[(int)source.Length];
@@ -392,7 +393,10 @@ namespace SplatXR
             cancellation.ThrowIfCancellationRequested();
             if (buffer.Position != size)
                 throw new InvalidDataException("Unexpected data after Quest detail views.");
-            var result = new QuestDetailViews(contentId, originalCount, views);
+            var result = new QuestDetailViews(contentId, originalCount, views)
+            {
+                VerifiedPayloadId = expectedId ?? QuestScenePackage.VerifiedId(bytes.AsSpan(size, Digest).ToArray(), null)
+            };
             if (format != result.version) throw new InvalidDataException("Missing Quest detail subset.");
             return result;
         }

@@ -59,8 +59,17 @@ namespace SplatXR
             Func<string, int, int, bool> cancelled = null)
         {
             if (!catalog) throw new ArgumentNullException(nameof(catalog));
+            var entries = Inspect(folder, out var ignored, cancelled);
+            Undo.RecordObject(catalog, "Rebuild Quest Scene Catalog");
+            catalog.entries = entries;
+            EditorUtility.SetDirty(catalog);
+            return ignored;
+        }
+
+        internal static Dictionary<string, string> FindFiles(string folder, out List<string> names)
+        {
             QuestSceneLibrary.CheckFolder(folder);
-            var names = new List<string>();
+            names = new List<string>();
             var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var path in Directory.EnumerateFileSystemEntries(folder))
             {
@@ -79,6 +88,13 @@ namespace SplatXR
             if (names.Count == 0) throw new InvalidDataException("No .sxrq files found. Check the selected folder.");
             names.Sort(StringComparer.Ordinal);
 
+            return files;
+        }
+
+        internal static QuestSceneCatalog.Entry[] Inspect(string folder, out string[] orphans,
+            Func<string, int, int, bool> cancelled = null)
+        {
+            var files = FindFiles(folder, out var names);
             // Retain only metadata across iterations. Never publish a partial list.
             var entries = new QuestSceneCatalog.Entry[names.Count];
             for (int i = 0; i < entries.Length; ++i)
@@ -99,19 +115,12 @@ namespace SplatXR
             if (cancelled?.Invoke(string.Empty, names.Count, names.Count) == true)
                 throw new OperationCanceledException();
 
-            Undo.RecordObject(catalog, "Rebuild Quest Scene Catalog");
-            catalog.entries = entries;
-            EditorUtility.SetDirty(catalog);
-            return ignored.ToArray();
+            orphans = ignored.ToArray();
+            return entries;
         }
 
-        private static FileStream Open(string folder, string name)
-        {
-            string path = Path.Combine(folder, name);
-            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new InvalidDataException($"{name} must be a regular file.");
-            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        }
+        private static Stream Open(string folder, string name) =>
+            QuestSceneFiles.OpenFile(Path.Combine(folder, name));
 
         private static QuestSceneCatalog.Entry ReadEntry(string folder, string name, Dictionary<string, string> files)
         {
@@ -130,22 +139,9 @@ namespace SplatXR
                 if (candidate != found)
                     throw new InvalidDataException($"Rename {found} to {candidate} for case-sensitive storage.");
                 using var input = Open(folder, candidate);
-                // The companion header identifies its parent. The full reader
-                // verifies the companion's own digest and content against it.
-                var digest = new byte[32];
-                if (input.Length < digest.Length) throw new InvalidDataException($"Truncated {candidate}.");
-                input.Seek(-digest.Length, SeekOrigin.End);
-                for (int offset = 0; offset < digest.Length;)
-                {
-                    int n = input.Read(digest, offset, digest.Length - offset);
-                    if (n == 0) throw new EndOfStreamException(candidate);
-                    offset += n;
-                }
-                input.Position = 0;
-                string id = QuestScenePackage.VerifiedId(digest, null);
-                if (extension == ".sxrv") QuestDetailViews.Read(input, sceneId, count, expectedId: id);
-                else QuestSplatHarmonics.Read(input, sceneId, count, expectedId: id);
-                return id;
+                // The forward-only reader returns the verified uncompressed ID.
+                return extension == ".sxrv" ? QuestDetailViews.Read(input, sceneId, count).VerifiedPayloadId :
+                    QuestSplatHarmonics.Read(input, sceneId, count).VerifiedPayloadId;
             }
             return new QuestSceneCatalog.Entry(name, count, sceneId, Companion(".sxrv"), Companion(".sxrh"));
         }

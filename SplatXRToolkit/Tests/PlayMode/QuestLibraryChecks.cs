@@ -6063,6 +6063,120 @@ namespace SplatXR.Tests
             Assert.AreEqual(2, gpu.SubmittedCount);
         }
 
+        private string PackedArchive(string name, bool duplicate = false)
+        {
+            string path = Path.Combine(library.FolderPath, name + (duplicate ? ".duplicate.zip" : ".zip"));
+            using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            created.Add(path);
+            using var zip = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create);
+            void Put(string source, string destination, bool compress)
+            {
+                using var file = File.OpenRead(Path.Combine(library.FolderPath, source));
+                using var entry = zip.CreateEntry("assets/" + destination,
+                    System.IO.Compression.CompressionLevel.NoCompression).Open();
+                if (compress) QuestSceneCompression.Write(file, entry);
+                else file.CopyTo(entry);
+            }
+            Put(red, name, true);
+            if (duplicate) Put(green, name, false);
+            Put(Path.ChangeExtension(red, ".sxrv"), Path.ChangeExtension(name, ".sxrv"), true);
+            Put(Path.ChangeExtension(red, ".sxrh"), Path.ChangeExtension(name, ".sxrh"), false);
+            return path;
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedArchiveReadsMixedCompanionsWithoutCopiesAndSurvivesResume()
+        {
+            var name = red + ".inside.sxrq";
+            var views = FixtureId(AddViews(red, red));
+            var colors = FixtureId(AddHarmonics(red, red));
+            var id = SceneId(red);
+            var zip = PackedArchive(name);
+            scene.SetActive(true);
+            library.preloadDirectionalColors = true;
+            library.LoadVerifiedArchive(zip, name, id, views, colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(name, library.CurrentFile, library.LastError);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            Assert.IsTrue(library.HasDirectionalColors, library.DirectionalColorWarning);
+            Assert.AreEqual(id, library.CurrentContentId);
+            Assert.Greater(Sample().r, .85f);
+            scene.SetActive(false);
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == name);
+            Assert.AreEqual(id, library.CurrentContentId);
+            foreach (var ext in new[] { ".sxrq", ".sxrv", ".sxrh" })
+                Assert.IsFalse(File.Exists(Path.Combine(library.FolderPath, Path.ChangeExtension(name, ext))));
+            // A damaged or ambiguous update must not replace the running scene.
+            library.LoadVerifiedArchive(zip, name, id, SceneId(green), colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.AreEqual(id, library.CurrentContentId);
+            library.LoadVerifiedArchive(PackedArchive(name, true), name, id, views, colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.AreEqual(id, library.CurrentContentId);
+            library.LoadScene(green);
+            yield return WaitFor(() => library.CurrentFile == green);
+            Assert.Greater(Sample().g, .85f);
+        }
+
+        [UnityTest]
+        public IEnumerator VerifiedArchiveNeverFallsThroughToSameNameInTheSceneFolder()
+        {
+            scene.SetActive(true);
+            var views = FixtureId(AddViews(red, red));
+            var colors = FixtureId(AddHarmonics(red, red));
+            string zip = PackedArchive(red);
+            foreach (var wrong in new[] { null, "", "relative.zip", zip + ".missing" })
+            {
+                library.LoadVerifiedArchive(wrong, red, SceneId(red), views, colors);
+                yield return WaitFor(() => !library.IsLoading);
+                Assert.IsNotEmpty(library.LastError);
+                Assert.IsNull(library.CurrentFile);
+            }
+            library.LoadVerifiedArchive(zip, "../" + red, SceneId(red), views, colors);
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            library.LoadVerifiedArchive(zip, red, SceneId(red), views, colors);
+            library.CancelLoad();
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNull(library.CurrentFile);
+            library.LoadVerifiedArchive(zip, red, SceneId(green), views, colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.CurrentFile);
+            Assert.IsNotEmpty(library.LastError);
+        }
+
+        [UnityTest]
+        public IEnumerator CompressedSceneFolderSupportsOptionalAndVerifiedCompanions()
+        {
+            string id = SceneId(red);
+            string view = AddViews(red, red);
+            string color = AddHarmonics(red, red);
+            var views = FixtureId(view);
+            var colors = FixtureId(color);
+            foreach (string path in new[] { Path.Combine(library.FolderPath, red), view, color })
+            {
+                using var source = new MemoryStream(File.ReadAllBytes(path));
+                using var target = File.Create(path);
+                QuestSceneCompression.Write(source, target);
+            }
+            scene.SetActive(true);
+            library.preloadDirectionalColors = library.preloadDetailViews = true;
+            library.LoadVerifiedScene(red, id, views, colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(id, library.CurrentContentId, library.LastError);
+            Assert.IsTrue(library.HasDirectionalColors);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            library.ClearScene();
+            library.LoadScene(red);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(id, library.CurrentContentId, library.LastError);
+            Assert.IsTrue(library.HasDirectionalColors);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+        }
+
         [UnityTest]
         public IEnumerator CatalogSwitchBindsEachCompanionAndPreservesCurrentOnMismatch()
         {

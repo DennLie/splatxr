@@ -149,11 +149,27 @@ For a catalog bundled with your app, set **Load First On Enable** off and leave 
 library.LoadVerifiedScene("orchard.sxrq", sceneId, detailId, directionalId);
 ```
 
-Record the IDs from the trusted exports during the build. Each file has its own ID, written as 64 lowercase hexadecimal digits. Compute SHA-256 over all bytes except the last 32 and verify that those 32 bytes equal the computed digest. Store the resulting IDs with the app. A hash of the whole file includes the trailer and has a different value. The scene ID embedded in a companion identifies the parent scene.
+Record the IDs from the trusted, uncompressed exports during the build. Each file has its own ID, written as 64 lowercase hexadecimal digits. Compute SHA-256 over all bytes except the last 32 and verify that those 32 bytes equal the computed digest. Store the resulting IDs with the app. A hash of the whole file includes the trailer and has a different value. The scene ID embedded in a companion identifies the parent scene.
 
 The reader checks the actual bytes against the trailer and the supplied ID during one pass per file. Supply `sceneId` for the geometry and an optional `detailId` for the .sxrv file. When specified, the views are required even if rendering live. On a mismatch the current scene stays visible and `LastError` describes the failure. An optional `directionalId` selects the .sxrh companion when directional colors or their preload are enabled. A missing or mismatched color file falls back to the scene colors and sets `DirectionalColorWarning`. Omit either companion ID to ignore that file.
 
 Wait for `sceneChanged` to confirm publication, including on a reload of the same name. `CurrentFile` continues to refer to the displayed scene while a replacement is loading. The IDs follow the selected scene through suspension. Use a verified request for every catalog switch. Ordinary `LoadScene`, `NextScene` and `PreviousScene` continue to accept independently prepared files.
+
+**Storing prepared scenes in less space**
+
+Use **SplatXR > Compress Prepared Quest Scenes** once the scene, views and colors are final. Select the prepared folder and a parent for a new `<folder>-Portable` directory. Pick a location outside the Unity project. Each input must have a distinct name and every companion needs a matching scene. The command checks all outputs before publishing a new directory. It leaves the original exports in place. Keep the originals for rebaking and for older players.
+
+The catalog and scene library accept the resulting files alongside ordinary exports. The extensions stay the same. The optional SXRC v1 envelope stores checked blocks of up to 1 MiB and restores the original bytes during a forward read. Compression reduces storage for many scenes and adds decoding work at load time. Measure both on the target device. The decoded scene still needs its usual RAM and GPU buffers.
+
+**Reading bundled files directly**
+
+For a trusted local ZIP or APK with files at `assets/orchard.sxrq`, `assets/orchard.sxrv` and `assets/orchard.sxrh`, use the verified archive entry point. Pass an absolute path to the archive and the IDs from the original exports or the checked catalog.
+
+```csharp
+library.LoadVerifiedArchive(archivePath, "orchard.sxrq", sceneId, detailId, directionalId);
+```
+
+The loader reads each entry in turn without extracting a second copy into the scene folder. Use exact case and a unique entry for each name. The same companion and error rules apply as for `LoadVerifiedScene`. A request stays with the same archive on resume. The archive must be available as a local file throughout the load. For split Android installs, check which archive actually contains the assets. A streaming-assets URL is not a file path.
 
 **Supported inputs**
 

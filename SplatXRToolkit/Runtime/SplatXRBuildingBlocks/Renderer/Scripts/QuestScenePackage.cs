@@ -253,8 +253,8 @@ namespace SplatXR
         internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
             int recordLimit = MaxRecords, string expectedId = null)
         {
-            if (!input.CanRead || !input.CanSeek || input.Position != 0)
-                throw new ArgumentException("Expected a seekable input stream at byte zero.", nameof(input));
+            if (!QuestSceneCompression.AtStart(input))
+                throw new ArgumentException("Expected an input stream with known length at byte zero.", nameof(input));
             token.ThrowIfCancellationRequested();
             using var io = new Transfer(input, false, token);
             var header = new byte[HeaderSize];

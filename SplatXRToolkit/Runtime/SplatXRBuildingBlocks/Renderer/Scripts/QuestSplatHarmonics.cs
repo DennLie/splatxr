@@ -21,6 +21,7 @@ namespace SplatXR
         private const int HeaderSize = 128, TrailerSize = 32;
         private const int Magic = 0x48525853; // SXRH
         internal readonly string ContentId;
+        internal string VerifiedPayloadId { get; private set; }
         internal readonly int Count;
         internal readonly float[] Basis;
         internal readonly Block[] Blocks;
@@ -115,7 +116,7 @@ namespace SplatXR
         internal static QuestSplatHarmonics Read(Stream source, string sceneId, int count,
             CancellationToken token = default, string expectedId = null)
         {
-            if (source == null || !source.CanRead || !source.CanSeek || source.Position != 0)
+            if (!QuestSceneCompression.AtStart(source))
                 throw new ArgumentException("Expected a readable stream at the start.", nameof(source));
             token.ThrowIfCancellationRequested();
             if (source.Length < HeaderSize + TrailerSize)
@@ -136,9 +137,9 @@ namespace SplatXR
             CheckBasis(basis);
             var blocks = new Block[length];
             io.Move(MemoryMarshal.AsBytes(blocks.AsSpan()));
-            io.Finish(expectedId);
+            string payloadId = io.Finish(expectedId);
             CheckData(blocks, count, palette, token);
-            return new QuestSplatHarmonics(sceneId, count, basis, blocks);
+            return new QuestSplatHarmonics(sceneId, count, basis, blocks) { VerifiedPayloadId = payloadId };
         }
     }
 }

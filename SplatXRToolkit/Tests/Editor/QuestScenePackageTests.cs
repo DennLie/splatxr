@@ -55,6 +55,170 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void CompressedFolderExportsAllFilesAtomicallyAndNeverChangesSources()
+        {
+            string id = CatalogFiles();
+            Export(Raw(8), "Another.sxrq");
+            string target = FileName("Portable");
+            string extra = FileName("notes.txt");
+            File.WriteAllText(extra, "Notes");
+            string[] names = { "gallery.sxrq", "gallery.sxrv", "gallery.sxrh", "Another.sxrq" };
+            byte[][] source = Array.ConvertAll(names, n => File.ReadAllBytes(FileName(n)));
+            try
+            {
+                var files = QuestSceneCompressor.Export(folder, target);
+                Assert.AreEqual(4, files);
+                Assert.AreEqual(4, Directory.GetFiles(target).Length);
+                for (int i = 0; i < names.Length; ++i)
+                {
+                    string path = Path.Combine(target, names[i]);
+                    Assert.AreEqual(0x43525853, BitConverter.ToInt32(File.ReadAllBytes(path), 0));
+                    using var decoded = QuestSceneFiles.OpenFile(path);
+                    using var output = new MemoryStream();
+                    decoded.CopyTo(output);
+                    CollectionAssert.AreEqual(source[i], output.ToArray());
+                    CollectionAssert.AreEqual(source[i], File.ReadAllBytes(FileName(names[i])));
+                }
+                Assert.Throws<IOException>(() => QuestSceneCompressor.Export(folder, target));
+                using var input = QuestSceneFiles.OpenFile(Path.Combine(target, "gallery.sxrq"));
+                Assert.AreEqual(id, QuestScenePackage.Read(input).ContentId);
+                Assert.AreEqual("Notes", File.ReadAllText(extra));
+            }
+            finally
+            {
+                if (Directory.Exists(target))
+                {
+                    foreach (string file in Directory.GetFiles(target)) File.Delete(file);
+                    Directory.Delete(target);
+                }
+            }
+        }
+
+        [Test]
+        public void CompressedFolderAbortsAndRemovesOnlyItsOwnTemporaryFiles()
+        {
+            CatalogFiles();
+            string target = FileName("Portable");
+            Assert.Throws<OperationCanceledException>(() =>
+                QuestSceneCompressor.Export(folder, target, (name, i, count) => i == 1));
+            Assert.IsEmpty(Directory.GetDirectories(folder));
+            string colors = FileName("gallery.sxrh");
+            var bytes = File.ReadAllBytes(colors);
+            bytes[bytes.Length - 1] ^= 128;
+            File.WriteAllBytes(colors, bytes);
+            Assert.Throws<InvalidDataException>(() => QuestSceneCompressor.Export(folder, target));
+            Assert.IsEmpty(Directory.GetDirectories(folder));
+            CollectionAssert.AreEqual(bytes, File.ReadAllBytes(colors));
+            File.Delete(colors);
+            File.Move(FileName("gallery.sxrv"), FileName("orphan.sxrv"));
+            Assert.Throws<InvalidDataException>(() => QuestSceneCompressor.Export(folder, target));
+            Assert.IsEmpty(Directory.GetDirectories(folder));
+            Assert.IsTrue(File.Exists(FileName("orphan.sxrv")));
+        }
+
+        private static byte[] Compressed(byte[] raw)
+        {
+            using var source = new MemoryStream(raw);
+            using var output = new MemoryStream();
+            QuestSceneCompression.Write(source, output);
+            Assert.AreEqual(source.Length, source.Position);
+            return output.ToArray();
+        }
+
+        [Test]
+        public void CompressedPackageStreamsAcrossBoundariesWithoutSeeking()
+        {
+            var raw = Export(Raw(33500));
+            var compact = Compressed(raw);
+            Assert.Less(compact.Length, raw.Length);
+            foreach (var bytes in new[] { raw, compact })
+            {
+                using var source = new MemoryStream();
+                source.WriteByte(42);
+                source.Write(bytes, 0, bytes.Length);
+                source.WriteByte(21);
+                source.Position = 1;
+                using (var stream = QuestSceneCompression.OpenRead(source, bytes.Length, raw.Length, true))
+                {
+                    Assert.IsFalse(stream.CanSeek);
+                    Assert.AreEqual(raw.Length, stream.Length);
+                    Assert.Zero(stream.Position);
+                    using var output = new MemoryStream();
+                    stream.CopyTo(output, 65539);
+                    Assert.AreEqual(stream.Length, stream.Position);
+                    Assert.AreEqual(-1, stream.ReadByte());
+                    Assert.IsTrue(raw.AsSpan().SequenceEqual(output.ToArray()));
+                }
+                Assert.AreEqual(21, source.ReadByte());
+            }
+            using var decoded = QuestSceneCompression.OpenRead(new MemoryStream(compact), compact.Length, raw.Length);
+            Assert.AreEqual(33500, QuestScenePackage.Read(decoded).OriginalCount);
+        }
+
+        [Test]
+        public void CompressedPackageRejectsDamagedPayloadTruncationExcessAndCancellation()
+        {
+            var raw = Export(Raw(503));
+            var compact = Compressed(raw);
+            void Read(byte[] data, long limit)
+            {
+                using var decoded = QuestSceneCompression.OpenRead(new MemoryStream(data), data.Length, limit);
+                decoded.CopyTo(Stream.Null);
+            }
+            Assert.Throws<InvalidDataException>(() => Read(compact, raw.Length - 1));
+            foreach (int i in new[] { 0, 4, 8, 16, 24, 49, 100, compact.Length / 2, compact.Length - 1 })
+            {
+                var broken = (byte[])compact.Clone();
+                broken[i] ^= 128;
+                Assert.Throws<InvalidDataException>(() => Read(broken, raw.Length));
+            }
+            var plus = (byte[])compact.Clone();
+            Array.Resize(ref plus, compact.Length + 1);
+            Assert.Throws<InvalidDataException>(() => Read(plus, raw.Length));
+            Array.Resize(ref plus, compact.Length - 1);
+            Assert.Throws<InvalidDataException>(() => Read(plus, raw.Length));
+            raw[raw.Length - 1] ^= 1;
+            Assert.Throws<InvalidDataException>(() => Compressed(raw));
+            using var cancel = new CancellationTokenSource();
+            using var stream = QuestSceneCompression.OpenRead(new MemoryStream(compact),
+                compact.Length, raw.Length, cancellation: cancel.Token);
+            Assert.GreaterOrEqual(stream.ReadByte(), 0);
+            cancel.Cancel();
+            Assert.Throws<OperationCanceledException>(() => stream.CopyTo(Stream.Null));
+            Assert.Throws<OperationCanceledException>(() => QuestSceneCompression.Write(
+                new MemoryStream(raw), Stream.Null, cancel.Token));
+        }
+
+        [Test]
+        public void CompressedCatalogPreservesEachUnpackedPayloadIdentity()
+        {
+            string id = CatalogFiles();
+            string views = CatalogId(FileName("gallery.sxrv"));
+            string colors = CatalogId(FileName("gallery.sxrh"));
+            foreach (string ext in new[] { ".sxrq", ".sxrv", ".sxrh" })
+            {
+                string file = FileName("gallery" + ext);
+                File.WriteAllBytes(file, Compressed(File.ReadAllBytes(file)));
+            }
+            var catalog = ScriptableObject.CreateInstance<QuestSceneCatalog>();
+            try
+            {
+                QuestSceneCatalogEditor.Rebuild(catalog, folder);
+                Assert.AreEqual(1, catalog.Count);
+                Assert.AreEqual(id, catalog[0].SceneId);
+                Assert.AreEqual(views, catalog[0].ViewId);
+                Assert.AreEqual(colors, catalog[0].ColorId);
+                string broken = FileName("gallery.sxrv");
+                byte[] damaged = File.ReadAllBytes(broken);
+                damaged[damaged.Length - 1] ^= 1;
+                File.WriteAllBytes(broken, damaged);
+                Assert.Throws<InvalidDataException>(() => QuestSceneCatalogEditor.Rebuild(catalog, folder));
+                Assert.AreEqual(views, catalog[0].ViewId);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(catalog); }
+        }
+
+        [Test]
         public void BalancedPackagePreservesGeometryColorsAndSourceIds()
         {
             var input = Raw(768);

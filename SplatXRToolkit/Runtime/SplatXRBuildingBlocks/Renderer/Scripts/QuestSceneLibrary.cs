@@ -70,13 +70,14 @@ namespace SplatXR
 
         private sealed class PayloadIds
         {
-            public readonly string Scene, Views, Colors;
+            public readonly string Scene, Views, Colors, Archive;
 
-            public PayloadIds(string scene, string views, string colors)
+            public PayloadIds(string scene, string views, string colors, string archive = null)
             {
                 Scene = scene;
                 Views = views;
                 Colors = colors;
+                Archive = archive;
             }
 
             public bool Valid => QuestScenePackage.ValidId(Scene) &&
@@ -320,6 +321,15 @@ namespace SplatXR
         public void LoadVerifiedScene(string fileName, string sceneId, string detailId = null, string directionalId = null) =>
             RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId));
 
+        /// <summary>
+        /// Load an app-owned ZIP or Android APK directly from its assets folder.
+        /// Supply an absolute local path, a plain .sxrq name and the original
+        /// verified payload IDs. No entries are extracted to persistent storage.
+        /// </summary>
+        public void LoadVerifiedArchive(string archivePath, string fileName, string sceneId,
+            string detailId = null, string directionalId = null) =>
+            RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId, archivePath ?? string.Empty));
+
         private void RequestScene(string fileName, PayloadIds ids)
         {
             CancelLoad();
@@ -328,6 +338,9 @@ namespace SplatXR
                 LastError = "Enable the library and renderer before loading.";
             else if (!ValidName(fileName))
                 LastError = "Choose a .sxrq file name without a path.";
+            else if (ids?.Archive != null && (string.IsNullOrEmpty(ids.Archive) ||
+                ids.Archive.IndexOf('\0') >= 0 || !Path.IsPathFullyQualified(ids.Archive)))
+                LastError = "Choose an absolute local path for the verified archive.";
             else if (ids != null && !ids.Valid)
                 LastError = "Expected lowercase SHA-256 payload IDs from the scene build.";
             else
@@ -394,25 +407,18 @@ namespace SplatXR
             int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            CheckFolder(folder);
-            string path = Path.Combine(folder, name);
-            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new IOException("Select a regular .sxrq file.");
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var loaded = new Loaded { Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene) };
+            using var files = new QuestSceneFiles(folder, ids?.Archive, token);
+            var loaded = new Loaded();
+            using (var stream = files.Open(name))
+                loaded.Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene);
             if (loadColors && (ids == null || ids.Colors != null))
             {
-                string colors = Path.ChangeExtension(path, ".sxrh");
                 try
                 {
-                    if (ids != null || File.Exists(colors))
-                    {
-                        if ((File.GetAttributes(colors) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                            throw new IOException("Directional colors require a regular .sxrh file.");
-                        using var colorStream = new FileStream(colors, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using var colorStream = files.Open(Path.ChangeExtension(name, ".sxrh"), ids == null);
+                    if (colorStream != null)
                         loaded.Colors = QuestSplatHarmonics.Read(colorStream, loaded.Scene.ContentId,
                             loaded.Scene.OriginalCount, token, ids?.Colors);
-                    }
                 }
                 catch (Exception error) when (error is IOException || error is InvalidDataException ||
                     error is UnauthorizedAccessException || error is NotSupportedException)
@@ -423,13 +429,10 @@ namespace SplatXR
             }
             if (ids == null ? !loadViews : ids.Views == null) return loaded;
 
-            string companion = Path.ChangeExtension(path, ".sxrv");
-            if (ids == null && !File.Exists(companion)) return loaded;
             try
             {
-                if ((File.GetAttributes(companion) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                    throw new IOException("Detail views require a regular .sxrv file.");
-                using var sidecar = new FileStream(companion, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var sidecar = files.Open(Path.ChangeExtension(name, ".sxrv"), ids == null);
+                if (sidecar == null) return loaded;
                 loaded.Views = QuestDetailViews.Read(sidecar, loaded.Scene.ContentId, loaded.Scene.OriginalCount, token, ids?.Views);
                 if (transitionBudget > 0)
                     loaded.Views = loaded.Views.WithTransitionOrders(loaded.Scene.Centers, transitionBudget, token);
