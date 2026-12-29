@@ -14,6 +14,43 @@ splats alone. The 20 paintings also work while the music is silent.
 A prepared library can also launch
 small cubes, tiles or trails from original scan points.
 
+## Switching large prepared scenes during a set
+
+Enable **Stream Packed Data** on `QuestSceneLibrary` before starting a load.
+It is off by default. Existing scenes, the on-disk format, selection IDs and
+the audio interface stay the same. For example, when the caller already has
+the trusted IDs for a scene in the library folder, use this sequence.
+
+```csharp
+library.streamPackedData = true;
+library.uploadBudgetMs = 2f;
+library.LoadVerifiedScene(fileName, sceneId, detailId, directionalId);
+```
+
+The same switch applies to `LoadVerifiedArchive` and ordinary library loads.
+Keep the library and renderer updating until the scene is ready. Poll
+`IsLoading` and check `LastError` on the main thread. Blocking the main thread
+until decompression finishes can stall a load once the queue fills.
+`CancelLoad()` cancels a pending switch and preserves the visible scene.
+The option is sampled when the worker starts. Changing it later affects the
+next worker.
+
+One worker checks records in order and publishes at most eight reusable
+blocks of 16,384 records each. At 32 bytes per record the packed queue holds
+up to 4 MiB. A scan with 7,600,254 records including its LoD tree would
+otherwise need a temporary array of about 232 MiB for those records. The
+centers, radii, IDs, selection metadata, optional companions, new GPU pages
+and previously visible scene still need their own memory. Disk usage is
+unchanged.
+
+Only the main thread creates and fills GPU pages. A block can cross a page
+boundary. Each write finishes before the worker can reuse that block. The
+pages stay unbound until the scene digest, selection data and required
+companions pass validation. Failure discards the pending pages. The upload
+budget is checked between writes. It cannot interrupt a driver call, so
+measure slow frames and scene readiness on the target device before using a
+particular budget for transitions.
+
 ## Silent test before connecting the game
 
 Copy [ScanSignalSetup.cs](ScanSignalSetup.cs),

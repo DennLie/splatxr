@@ -16,7 +16,10 @@ namespace SplatXR
         private const int Version = 1, CellSize = 256, HashSize = 32, HeaderSize = 32;
         // Three packed pages at the Quest 3's 128 MiB storage-buffer range.
         internal const int MaxRecords = 3 * 4194304;
+        // Exactly one source. A feed belongs to a private, unbound upload until
+        // this package and its required sidecars have passed validation.
         internal readonly QuestPackedSplatData[] Records;
+        internal readonly QuestPackedFeed Feed;
         internal readonly Vector3[] Centers;
         internal readonly int[] SourceIds;
         internal readonly QuestSplatSelection Selection;
@@ -25,10 +28,11 @@ namespace SplatXR
         internal string ContentId { get; }
 
         private QuestScenePackage(QuestPackedSplatData[] records, int[] ids, Vector3[] centers,
-            QuestSplatSelection selection, string contentId)
+            QuestSplatSelection selection, string contentId, QuestPackedFeed feed)
         {
             ContentId = contentId;
             Records = records;
+            Feed = feed;
             Centers = centers;
             SourceIds = ids;
             Selection = selection;
@@ -80,10 +84,12 @@ namespace SplatXR
         private static bool FinitePair(uint pair) =>
             (pair & 0x7c00u) != 0x7c00u && (pair & 0x7c000000u) != 0x7c000000u;
 
+        private static bool ValidRadius(Vector3 p, float radius) =>
+            radius >= 0f && float.IsFinite(p.sqrMagnitude + radius * radius);
+
         private static void CheckRecord(in QuestPackedSplatData record, float radius, int i)
         {
-            Vector3 p = record.Center;
-            if (!(radius >= 0f) || !float.IsFinite(p.sqrMagnitude + radius * radius) ||
+            if (!ValidRadius(record.Center, radius) ||
                 !FinitePair(record.RedGreen) || !FinitePair(record.BlueOpacity) ||
                 (record.BlueOpacity >> 16) > 0x3c00u || !FinitePair(record.L00L10) ||
                 !FinitePair(record.L11L20) || !FinitePair(record.L22L21))
@@ -251,7 +257,7 @@ namespace SplatXR
 
         // This method may run on a worker. It never uses a material, camera or GPU handle.
         internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
-            int recordLimit = MaxRecords, string expectedId = null)
+            int recordLimit = MaxRecords, string expectedId = null, QuestPackedFeed feed = null)
         {
             if (!QuestSceneCompression.AtStart(input))
                 throw new ArgumentException("Expected an input stream with known length at byte zero.", nameof(input));
@@ -284,30 +290,43 @@ namespace SplatXR
             io.Move(MemoryMarshal.AsBytes(detail.AsSpan()));
             if (!QuestLodAsset.ValidDetail(cells, detail))
                 throw new InvalidDataException("Invalid Quest LoD priorities.");
-            var records = new QuestPackedSplatData[total];
-            io.Move(MemoryMarshal.AsBytes(records.AsSpan()));
+            var records = feed == null ? new QuestPackedSplatData[total] : null;
+            var centers = new Vector3[total];
+            var proxyOpacity = new byte[(total - n + 3) / 4];
+            feed?.Start(total);
+            for (int start = 0; start < total; start += QuestPackedFeed.Block)
+            {
+                int count = Math.Min(QuestPackedFeed.Block, total - start);
+                var part = feed == null ? records.AsSpan(start, count) : feed.Rent(token).AsSpan(0, count);
+                io.Move(MemoryMarshal.AsBytes(part));
+                for (int j = 0; j < count; ++j)
+                {
+                    int i = start + j;
+                    // Radii follow the packed array in v1. Validate their
+                    // combined range against the retained centers below.
+                    CheckRecord(part[j], 0f, i);
+                    centers[i] = part[j].Center;
+                    if (i >= n)
+                        QuestLodBlend.SetClass(proxyOpacity, i - n, QuestLodBlend.AlphaClass(part[j].BlueOpacity));
+                }
+                feed?.Publish();
+            }
             var radii = new float[total];
             io.Move(MemoryMarshal.AsBytes(radii.AsSpan()));
             var weights = new Vector4[cells.Length];
             io.Move(MemoryMarshal.AsBytes(weights.AsSpan()));
             var contentId = io.Finish(expectedId);
             CheckWeights(weights);
-            var centers = new Vector3[total];
-            // Two bits per proxy for optional live transitions. Reuse the
-            // validation pass rather than retaining all packed records.
-            var proxyOpacity = new byte[(total - n + 3) / 4];
             for (int i = 0; i < total; ++i)
             {
                 if ((i & 16383) == 0) token.ThrowIfCancellationRequested();
-                CheckRecord(records[i], radii[i], i);
-                centers[i] = records[i].Center;
-                if (i >= n)
-                    QuestLodBlend.SetClass(proxyOpacity, i - n, QuestLodBlend.AlphaClass(records[i].BlueOpacity));
+                if (!ValidRadius(centers[i], radii[i]))
+                    throw new InvalidDataException($"Invalid packed record {i}.");
             }
             var selection = new QuestSplatSelection(centers, radii, n, cells, weights, detail, true, proxyOpacity);
             while (!selection.BuildBounds(32)) token.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
-            return new QuestScenePackage(records, ids, centers, selection, contentId);
+            return new QuestScenePackage(records, ids, centers, selection, contentId, feed);
         }
 
         internal static bool ValidId(string id)

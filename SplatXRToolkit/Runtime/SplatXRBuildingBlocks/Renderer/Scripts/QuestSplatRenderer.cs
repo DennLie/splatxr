@@ -443,10 +443,78 @@ namespace SplatXR
             return (int)capacity;
         }
 
+        // This staging area never binds a buffer. Only the completed package
+        // from the same feed can take ownership, after checksum and LoD checks.
+        internal sealed class PackedStage : IDisposable
+        {
+            internal readonly QuestPackedFeed Feed = new QuestPackedFeed();
+            private GraphicsBuffer[] buffers;
+            private int capacity, sent;
+            private bool closed;
+            private readonly long maxBytes;
+
+            internal PackedStage(long maxPageBytes = 128L * 1024 * 1024) => maxBytes = maxPageBytes;
+
+            internal bool Advance(float budgetMs)
+            {
+                if (closed) throw new ObjectDisposedException(nameof(PackedStage));
+                using (PackMarker.Auto())
+                {
+                    double started = Time.realtimeSinceStartupAsDouble;
+                    while (Feed.TryGet(out var records, out int start, out int size))
+                    {
+                        if (buffers == null)
+                        {
+                            capacity = RecordsPerPage(Feed.Total, QuestPackedSplatData.Stride,
+                                Math.Min(maxBytes, SystemInfo.maxGraphicsBufferSize), SystemInfo.maxComputeBufferInputsVertex);
+                            buffers = new GraphicsBuffer[1 + (Feed.Total - 1) / capacity];
+                        }
+                        int end = start + size;
+                        while (sent < end)
+                        {
+                            int page = sent / capacity;
+                            int local = sent % capacity;
+                            if (buffers[page] == null)
+                                buffers[page] = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                                    Math.Min(capacity, Feed.Total - page * capacity), QuestPackedSplatData.Stride);
+                            int count = Math.Min(end - sent, capacity - local);
+                            buffers[page].SetData(records, sent - start, local, count);
+                            sent += count;
+                            if (sent == end) Feed.Release();
+                            if ((Time.realtimeSinceStartupAsDouble - started) * 1000 >= budgetMs)
+                                return sent == Feed.Total;
+                        }
+                    }
+                    return sent > 0 && sent == Feed.Total;
+                }
+            }
+
+            internal GraphicsBuffer[] Take(QuestScenePackage verified, int expectedCapacity)
+            {
+                if (closed || buffers == null || verified?.Feed != Feed || verified.Centers.Length != sent ||
+                    sent != Feed.Total || capacity != expectedCapacity)
+                    throw new InvalidOperationException("Incomplete or mismatched packed transfer.");
+                var result = buffers;
+                buffers = null;
+                closed = true;
+                return result;
+            }
+
+            public void Dispose()
+            {
+                closed = true;
+                if (buffers == null) return;
+                foreach (var buffer in buffers) buffer?.Dispose();
+                buffers = null;
+            }
+        }
+
         public QuestSplatRenderer(Material source, int originalCount, bool packed, QuestLodTree tree,
             long maxPageBytes = long.MaxValue, QuestScenePackage prepared = null, QuestDetailViews detailViews = null,
-            QuestSplatHarmonics harmonics = null)
+            QuestSplatHarmonics harmonics = null, PackedStage staged = null)
         {
+            if ((staged == null) != (prepared?.Feed == null))
+                throw new ArgumentException("Expected the matching packed transfer.", nameof(staged));
             if (prepared != null && (!packed || tree != null || originalCount != prepared.OriginalCount))
                 throw new ArgumentException("Prepared scenes require their own packed LoD records.", nameof(prepared));
             if (harmonics != null && (prepared == null || originalCount != harmonics.Count ||
@@ -463,19 +531,21 @@ namespace SplatXR
             Packed = packed;
             LodActive = tree != null || prepared != null;
             if (originalCount <= 0) throw new ArgumentException("Expected a nonempty splat source.");
-            int count = prepared?.Records.Length ?? checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
+            int count = prepared?.Centers.Length ?? checked(originalCount + (tree == null ? 0 : tree.Proxies.Length));
             int stride = packed ? QuestPackedSplatData.Stride : 64;
             int capacity = RecordsPerPage(count, stride, Math.Min(maxPageBytes, SystemInfo.maxGraphicsBufferSize),
                 SystemInfo.maxComputeBufferInputsVertex);
-            pages = new GraphicsBuffer[1 + (count - 1) / capacity];
-            if (harmonics != null) harmonicBuffer = new QuestHarmonicBuffer(harmonics, pages.Length > 1);
-            preparing = prepared;
-            if (prepared == null) upload = new Upload(originalCount, packed, tree, count);
+            pages = staged?.Take(prepared, capacity) ?? new GraphicsBuffer[1 + (count - 1) / capacity];
             try
             {
-                for (int i = 0; i < pages.Length; ++i)
-                    pages[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
-                        Math.Min(capacity, count - i * capacity), stride);
+                if (harmonics != null) harmonicBuffer = new QuestHarmonicBuffer(harmonics, pages.Length > 1);
+                preparing = prepared;
+                if (prepared == null) upload = new Upload(originalCount, packed, tree, count);
+                if (staged != null) uploaded = count;
+                else
+                    for (int i = 0; i < pages.Length; ++i)
+                        pages[i] = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
+                            Math.Min(capacity, count - i * capacity), stride);
                 properties.SetBuffer(DataId, pages[0]);
                 if (pages.Length > 1)
                 {
@@ -535,7 +605,7 @@ namespace SplatXR
                 double started = Time.realtimeSinceStartupAsDouble;
                 int capacity = pages[0].count;
                 var records = preparing.Records;
-                while (uploaded < records.Length)
+                while (uploaded < preparing.Centers.Length)
                 {
                     int local = uploaded % capacity;
                     int count = Math.Min(16384, Math.Min(records.Length - uploaded, capacity - local));

@@ -6542,6 +6542,66 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator StreamedPackageHonorsPageEdgesAndCannotBeRebound()
+        {
+            using var bytes = new MemoryStream();
+            Write(bytes, Vector3.right);
+            bytes.Position = 0;
+            const int pageBytes = 2 * QuestPackedSplatData.Stride;
+            using var stage = new QuestSplatRenderer.PackedStage(pageBytes);
+            using var unrelated = new QuestSplatRenderer.PackedStage(pageBytes);
+            Assert.IsFalse(stage.Advance(0));
+            var package = QuestScenePackage.Read(bytes, feed: stage.Feed);
+            Assert.IsNull(package.Records);
+            bytes.Position = 0;
+            var other = QuestScenePackage.Read(bytes, feed: unrelated.Feed);
+            Assert.AreEqual(package.ContentId, other.ContentId);
+            Assert.Throws<System.InvalidOperationException>(() => stage.Take(package, 2));
+            Assert.IsFalse(stage.Advance(0));
+            Assert.IsFalse(stage.Advance(0));
+            Assert.IsTrue(stage.Advance(0));
+            Assert.Throws<System.InvalidOperationException>(() => stage.Take(other, 2));
+            Assert.Throws<System.InvalidOperationException>(() => stage.Take(package, 3));
+            Assert.Throws<System.ArgumentException>(() =>
+                new QuestSplatRenderer(material, 2, true, null, pageBytes, package));
+            using var gpu = new QuestSplatRenderer(material, 2, true, null, pageBytes, package, staged: stage);
+            Assert.Throws<System.InvalidOperationException>(() => stage.Take(package, 2));
+            stage.Dispose();
+            Assert.IsFalse(gpu.Ready);
+            Assert.IsFalse(gpu.HasOrder);
+            Assert.AreEqual(0, gpu.SubmittedCount);
+            Assert.IsTrue(gpu.PreparePackage(0));
+            Assert.IsFalse(gpu.HasOrder);
+            yield return WaitFor(() =>
+            {
+                gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0);
+                return gpu.HasOrder && Sample().r > .9f;
+            });
+            Assert.AreEqual(2, gpu.SubmittedCount);
+        }
+
+        [UnityTest]
+        public IEnumerator StreamedVerifiedReplacementKeepsTheLastGoodScene()
+        {
+            library.streamPackedData = true;
+            yield return VerifiedLoadRejectsAnIntactSubstituteWithoutReplacingTheVisibleScene();
+        }
+
+        [UnityTest]
+        public IEnumerator StreamedArchiveWithSidecarsCanResume()
+        {
+            library.streamPackedData = true;
+            yield return VerifiedArchiveReadsMixedCompanionsWithoutCopiesAndSurvivesResume();
+        }
+
+        [UnityTest]
+        public IEnumerator StreamedCancellationRestoresLatestRequest()
+        {
+            library.streamPackedData = true;
+            yield return LatestRequestWinsAcrossCancellationHidingAndReactivation();
+        }
+
+        [UnityTest]
         public IEnumerator PackageUploadRespectsThreePageBoundariesAndDefersDrawing()
         {
             using var bytes = new MemoryStream();

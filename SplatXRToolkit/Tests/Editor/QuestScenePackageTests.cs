@@ -349,6 +349,105 @@ namespace SplatXR.Tests
             Assert.AreEqual("keep", File.ReadAllText(path));
         }
 
+        [TestCase(1)]
+        [TestCase(12500)]
+        [TestCase(50191)]
+        public void StreamingTwoSlotsPreservesDataAcrossShortReadsAndReuse(int n)
+        {
+            byte[] bytes = Export(Raw(n));
+            using var whole = new MemoryStream(bytes);
+            var expected = QuestScenePackage.Read(whole);
+            var feed = new QuestPackedFeed(2);
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = stop.Token;
+            var worker = Task.Run(() =>
+            {
+                using var input = new ShortReads(bytes);
+                return QuestScenePackage.Read(input, token, expectedId: expected.ContentId, feed: feed);
+            });
+            var first = new QuestPackedSplatData[2][];
+            int block = 0, target = 0;
+            try
+            {
+                while (target < expected.Records.Length)
+                {
+                    if (worker.IsFaulted || worker.IsCanceled) worker.GetAwaiter().GetResult();
+                    token.ThrowIfCancellationRequested();
+                    if (!feed.TryGet(out var records, out int offset, out int count))
+                    {
+                        Thread.Sleep(1);
+                        continue;
+                    }
+                    Assert.AreEqual(target, offset);
+                    Assert.AreEqual(Math.Min(QuestPackedFeed.Block, expected.Records.Length - offset), count);
+                    Assert.LessOrEqual(records.Length, QuestPackedFeed.Block);
+                    if (block < 2) first[block] = records;
+                    else Assert.AreSame(first[block & 1], records);
+                    Assert.IsTrue(feed.TryGet(out var same, out int retry, out int length));
+                    Assert.AreSame(records, same);
+                    Assert.AreEqual(offset, retry);
+                    Assert.AreEqual(count, length);
+                    for (int j = 0; j < count; ++j)
+                        if (!records[j].Equals(expected.Records[offset + j])) Assert.Fail($"Record {offset + j}");
+                    ++block;
+                    target += count;
+                    feed.Release();
+                }
+                var actual = worker.GetAwaiter().GetResult();
+                Assert.IsFalse(feed.TryGet(out _, out _, out _));
+                Assert.AreEqual(expected.Records.Length, feed.Total);
+                Assert.IsNull(actual.Records);
+                Assert.AreSame(feed, actual.Feed);
+                Assert.AreEqual(expected.ContentId, actual.ContentId);
+                CollectionAssert.AreEqual(expected.Centers, actual.Centers);
+                CollectionAssert.AreEqual(expected.SourceIds, actual.SourceIds);
+                Assert.NotNull(actual.Selection);
+            }
+            finally { stop.Cancel(); }
+        }
+
+        [Test]
+        public void StreamedReadCanBeCancelledWithTwoUnconsumedBlocks()
+        {
+            var feed = new QuestPackedFeed(2);
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var token = stop.Token;
+            using var input = new MemoryStream(Export(Raw(25100)));
+            var worker = Task.Run(() => QuestScenePackage.Read(input, token, feed: feed), token);
+            try
+            {
+                Assert.IsTrue(SpinWait.SpinUntil(() => feed.TryGet(out _, out _, out _), 5000));
+                Assert.Greater(feed.Total, QuestPackedFeed.Block * 2);
+                Assert.IsFalse(worker.Wait(60));
+            }
+            finally { stop.Cancel(); }
+            Assert.IsTrue(SpinWait.SpinUntil(() => worker.IsCompleted, 2000));
+            Assert.Catch<OperationCanceledException>(() => worker.GetAwaiter().GetResult());
+        }
+
+        [Test]
+        public void StreamedDataStillRequiresValidRadiiWeightsAndDigest()
+        {
+            byte[] bytes = Export(Raw(2));
+            const int first = 32 + 8 + 12;
+            int radii = first + 32 * QuestScenePackage.RecordCount(2);
+            foreach (int offset in new[] { first, first + 12, radii, bytes.Length - 36, bytes.Length - 32 })
+            {
+                var copy = (byte[])bytes.Clone();
+                if (offset == bytes.Length - 32) copy[offset] ^= 1;
+                else
+                {
+                    BitConverter.GetBytes(float.NaN).CopyTo(copy, offset);
+                    using var sha = SHA256.Create();
+                    sha.ComputeHash(copy, 0, copy.Length - 32).CopyTo(copy, copy.Length - 32);
+                }
+                var feed = new QuestPackedFeed();
+                Assert.Throws<InvalidDataException>(() =>
+                    QuestScenePackage.Read(new MemoryStream(copy), feed: feed), $"byte {offset}");
+                Assert.AreEqual(offset >= radii, feed.TryGet(out _, out _, out _));
+            }
+        }
+
         [Test]
         public void RejectsIncompleteChangedOrUnsupportedPackage()
         {

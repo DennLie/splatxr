@@ -50,6 +50,8 @@ namespace SplatXR
 
         [Min(.05f), Tooltip("Soft main-thread upload budget per frame. GPU allocation and one 16K record chunk can take longer.")]
         public float uploadBudgetMs = 1f;
+        [Tooltip("Stream packed records through up to eight 512 KiB blocks into unbound GPU pages. Reduces temporary CPU storage. Decoding can wait for frames. Applies to the next load.")]
+        public bool streamPackedData;
         [Tooltip("Called with the new file name once its first selection is ready. Use to switch matching scene content.")]
         public UnityEvent<string> sceneChanged = new UnityEvent<string>();
 
@@ -96,6 +98,7 @@ namespace SplatXR
         }
 
         private Task<Loaded> reader;
+        private QuestSplatRenderer.PackedStage packedStage;
         private CancellationTokenSource cancellation;
         private Task retiring;
         private Loaded data;
@@ -426,6 +429,8 @@ namespace SplatXR
                 reader = null;
                 cancellation = null;
             }
+            packedStage?.Dispose();
+            packedStage = null;
             candidate?.Dispose();
             candidate = null;
             data = null;
@@ -454,13 +459,13 @@ namespace SplatXR
         }
 
         private static Loaded Read(string folder, string name, int limit, bool loadViews,
-            int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token)
+            int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token, QuestPackedFeed feed)
         {
             token.ThrowIfCancellationRequested();
             using var files = new QuestSceneFiles(folder, ids?.Archive, token);
             var loaded = new Loaded();
             using (var stream = files.Open(name))
-                loaded.Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene);
+                loaded.Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene, feed);
             if (loadColors && (ids == null || ids.Colors != null))
             {
                 try
@@ -510,6 +515,18 @@ namespace SplatXR
             }
             if (reader != null)
             {
+                if (packedStage != null && !reader.IsFaulted && !reader.IsCanceled)
+                {
+                    try
+                    {
+                        if (!packedStage.Advance(Mathf.Max(.05f, uploadBudgetMs))) return;
+                    }
+                    catch (Exception error)
+                    {
+                        Fail(error.Message);
+                        return;
+                    }
+                }
                 if (!reader.IsCompleted) return;
                 var completed = reader;
                 reader = null;
@@ -533,7 +550,9 @@ namespace SplatXR
             int transitionBudget = preSortDetailTransitions ? owner.questSplatBudget : 0;
             bool loadColors = useDirectionalColors || preloadDirectionalColors;
             var ids = pendingIds;
-            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, ids, token), token);
+            packedStage = streamPackedData ? new QuestSplatRenderer.PackedStage() : null;
+            var feed = packedStage?.Feed;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, ids, token, feed), token);
         }
 
         private void Fail(string message)
@@ -558,7 +577,8 @@ namespace SplatXR
                     {
                         candidate = new QuestSplatRenderer(source, data.Scene.OriginalCount, true, null,
                             maxPageBytes: 128L * 1024 * 1024, prepared: data.Scene, detailViews: data.Views,
-                            harmonics: data.Colors);
+                            harmonics: data.Colors, staged: packedStage);
+                        packedStage = null;
                         nextCenters = data.Scene.Centers;
                         nextIds = data.Scene.SourceIds;
                         nextContentId = data.Scene.ContentId;
