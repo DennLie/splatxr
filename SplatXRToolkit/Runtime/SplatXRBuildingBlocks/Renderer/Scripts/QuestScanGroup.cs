@@ -35,6 +35,24 @@ namespace SplatXR
         public QuestScanGroupStatus Status { get; private set; }
         public bool QueuedInFrame(int value) => Status == QuestScanGroupStatus.Queued && Frame == value;
 
+        private Vector4 manualSpot;
+        private int spotFrame;
+
+        /// <summary>
+        /// Optional visual contact on the background of a two-scan group. Call on the
+        /// main thread before submission each frame. XYZ is the confirmed horizontal
+        /// foot in world metres. W is linear-light attenuation in (0, .28].
+        /// Zero, invalid input or omission disables the contact. No hit or placement
+        /// is inferred. The host owns tracking, pose validation and cancellation.
+        /// </summary>
+        public void SetManualSpot(Vector4 spot)
+        {
+            manualSpot = slots.Length == 2 && Status != QuestScanGroupStatus.Disposed &&
+                spot.w > 0f && spot.w <= .28f && float.IsFinite(spot.x) &&
+                float.IsFinite(spot.y) && float.IsFinite(spot.z) ? spot : default;
+            spotFrame = Time.frameCount;
+        }
+
         /// <summary>Zero suppresses all nonempty submissions. No source is truncated.</summary>
         public int Limit
         {
@@ -213,10 +231,13 @@ namespace SplatXR
         internal bool Record(CommandBuffer commands, Camera view, RenderTextureDescriptor desc, Vector4 raster)
         {
             if (view != camera || (view.cullingMask & LayerMask) != LayerMask || Count == 0) return false;
+            // The queue status is committed only after both dispatches are recorded.
+            Vector4 spot = manualSpot.w > 0f && spotFrame == Frame && Frame == Time.frameCount &&
+                slots[0].AllowsSpot(manualSpot) && slots[1].AllowsSpot(manualSpot) ? manualSpot : default;
             Projection.BeginEyes(commands, view, desc);
             foreach (var slot in slots)
                 if (slot.Source.Count > 0 && !slot.Project(commands, view, raster,
-                    16 * Capacity + Order.Offset(slot.Index))) return false;
+                    16 * Capacity + Order.Offset(slot.Index), slot.Index == 0 ? spot : default)) return false;
             Projection.EndEyes(commands);
             return true;
         }

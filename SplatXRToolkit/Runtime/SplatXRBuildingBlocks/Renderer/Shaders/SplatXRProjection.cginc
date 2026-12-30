@@ -99,6 +99,8 @@ float _SplatFilterReferenceHeight;
 float4 _SplatShadowSphere; // world center, inverse radius
 float4 _SplatShadowRay;    // direction of incoming light, strength
 float _SplatShadowReach;   // inverse maximum distance
+#endif
+#if defined(SPLATXR_SPHERE_ACTIVE) || defined(SPLATXR_MANUAL_SPOT)
 // Input is the final straight RGB after paint, grading and game lighting.
 // Match the scan composite's sRGB decoder. Preserve authored values outside
 // the display range and the original multiply on a linear target.
@@ -122,7 +124,9 @@ float3 SplatShadowRGB(float3 rgb, float transmission, bool encoded)
     }
     return shaded;
 }
+#endif
 
+#if defined(SPLATXR_SPHERE_ACTIVE)
 float SplatShadowFactor(float3 center)
 {
     // At each original or proxy center, project the sphere along a

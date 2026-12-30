@@ -16,7 +16,8 @@ namespace SplatXR
     {
         private const int Threads = 64;
         private const int RecordBytes = 64;
-        private readonly bool supportsPaint;
+        private readonly bool supportsPaint, supportsManualSpot;
+        private static readonly int ManualSpotId = Shader.PropertyToID("_SplatManualSpot");
         private const GraphicsFormat EyeFormat = GraphicsFormat.R32G32B32A32_SFloat;
         private const string EyeShader = "Hidden/SplatXR/QuestScanEyes";
         private const string PairShader = "Hidden/SplatXR/QuestScanPrepared";
@@ -110,6 +111,7 @@ namespace SplatXR
         {
             this.project = project;
             supportsPaint = project.HasKernel("SplatXRPaintV1Studio");
+            supportsManualSpot = project.HasKernel("SplatXRManualSpotV1");
             this.kernels = kernels;
             this.pages = pages;
             this.capacity = capacity;
@@ -219,7 +221,8 @@ namespace SplatXR
 
         internal bool Dispatch(CommandBuffer commands, Camera camera, Material material,
             MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily,
-            GraphicsBuffer[] pages, int[] kernels, int targetStart, RenderTextureDescriptor desc = default)
+            GraphicsBuffer[] pages, int[] kernels, int targetStart, RenderTextureDescriptor desc = default,
+            Vector4 manualSpot = default)
         {
             if (!Enabled || !capture || !Draw || !project || buffer == null || !buffer.IsValid() ||
                 order == null || !order.IsValid() || fieldFamily < -1 || fieldFamily >= kernels.Length - 1) return false;
@@ -268,6 +271,10 @@ namespace SplatXR
                 foreach (int id in Field)
                     commands.SetComputeVectorParam(project, id, properties.GetVector(id));
             }
+            // Shared compute state. The prop, probes, solo and waiting room must
+            // never inherit the background contact from an earlier dispatch.
+            if (supportsManualSpot)
+                commands.SetComputeVectorParam(project, ManualSpotId, targetStart != 0 ? manualSpot : default);
             commands.DispatchCompute(project, kernel, 1 + (count - 1) / Threads, 1, 1);
             if (targetStart != 0) commands.SetComputeIntParam(project, TargetId, 0);
             else EndEyes(commands);

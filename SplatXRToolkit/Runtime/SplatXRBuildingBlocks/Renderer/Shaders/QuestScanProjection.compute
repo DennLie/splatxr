@@ -49,6 +49,7 @@
 #pragma kernel SplatXRPaintV1Canvas SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER
 #pragma kernel SplatXRPaintV1CanvasPaged SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER SPLATXR_PAGED
 #pragma kernel SplatXRTaggedOrderV1
+#pragma kernel SplatXRManualSpotV1
 
 #define SPLATXR_BASE_PROJECTION
 #define SPLATXR_BUFFERED
@@ -56,6 +57,9 @@
 #define SPLATXR_TRIM
 #define SPLATXR_DENSE_PROXIES
 #define SPLATXR_SCAN_FOCUS
+#if !defined(SPLATXR_PAINT_WRITER)
+#define SPLATXR_MANUAL_SPOT
+#endif
 #include "SplatXRProjection.cginc"
 #ifndef SPLATXR_TAGGED_ORDER_V1
 #error Expected a matching SplatXRProjection.cginc with signed LoD indices.
@@ -69,6 +73,9 @@ Texture2DArray<float4> _SplatEyeColumns;
 RWStructuredBuffer<uint4> _SplatProjected;
 uint _SplatProjectionEyes;
 uint _SplatTargetStart;
+#if defined(SPLATXR_MANUAL_SPOT)
+float4 _SplatManualSpot; // world foot XYZ and linear-light attenuation
+#endif
 
 // Capability marker for versioned readers. This is never dispatched.
 [numthreads(1, 1, 1)]
@@ -289,6 +296,25 @@ void ProjectScan(uint i)
         color = PassageShade(color, passage);
     }
 #endif
+#if defined(SPLATXR_MANUAL_SPOT)
+    // One opt-in horizontal support, shared by both eyes. Keep the ordinary
+    // path out of the distance and transfer math. Do not shade moving splats.
+    UNITY_BRANCH if (_SplatTargetStart != 0u && _SplatManualSpot.w > 0.0)
+    {
+        float3 v = world.xyz - _SplatManualSpot.xyz;
+        float r2 = dot(v.xz, v.xz);
+        bool contact = abs(v.y) < .012 && r2 < .105 * .105;
+#if defined(SPLATXR_FIELD_ACTIVE)
+        contact = contact && _SplatQuietZone.w >= 2.0 && field.quiet == 1.0 && all(field.offset == 0.0);
+#endif
+        UNITY_BRANCH if (contact)
+        {
+            float mask = 1.0 - smoothstep(.045 * .045, .105 * .105, r2);
+            mask *= 1.0 - smoothstep(.004, .012, abs(v.y));
+            color = SplatShadowRGB(color, 1.0 - _SplatManualSpot.w * mask, true);
+        }
+    }
+#endif
     SavePair(row, left, right, ScanVisibleRecord(color, alpha, trim, densityCode, left.state, right.state));
 }
 
@@ -421,3 +447,7 @@ void SplatXRProjectV3PhysicsPaged(uint3 thread : SV_DispatchThreadID) { ProjectS
 // Layout marker only. Existing kernel indices remain unchanged.
 [numthreads(1, 1, 1)]
 void SplatXRTaggedOrderV1(uint3 thread : SV_DispatchThreadID) { }
+
+// Parameter marker only. Existing kernel indices remain unchanged.
+[numthreads(1, 1, 1)]
+void SplatXRManualSpotV1(uint3 thread : SV_DispatchThreadID) { }

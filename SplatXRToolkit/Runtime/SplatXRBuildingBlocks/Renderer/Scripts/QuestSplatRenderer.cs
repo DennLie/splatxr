@@ -2011,7 +2011,8 @@ namespace SplatXR
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, painting,
                         field && gameColor.Field.IsPassage ? gameColor.Field.Clock.z : -1f,
                         weights, blendPose, activeGroups, localPulse, probe, warmup == null ? pieces : Fragments,
-                        warmup ?? flightProperties, warmup != null);
+                        warmup ?? flightProperties, warmup != null,
+                        motion.Kind == Effect.Static && !gamePulse.Armed && !secondPulse.Armed);
                     return;
                 }
                 if (scanComposite && baseShader && Packed && !pair && backdropStart <= 0f)

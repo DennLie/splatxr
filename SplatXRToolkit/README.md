@@ -404,6 +404,37 @@ scan.QuestPulse = new QuestLocalPulse(
   in both eyes and measure the full application's frame times on
   your target device.
 
+## Quest group contact (experimental)
+
+A prepared group of exactly two scans can show one soft contact on a
+horizontal virtual support. Put the room in slot 0 and the placed object in
+slot 1. This optional shading affects the final projected RGB of nearby
+room splats in the group. It leaves coverage, depth order, opacity and
+the placed scan unchanged. It does not create a collider, determine a
+surface, or cast a directional shadow.
+
+Call `group.SetManualSpot(new Vector4(foot.x, foot.y, foot.z, amount))`
+on the main thread before group submission in **each** frame after the
+player confirms the foot position. Use world coordinates in metres and
+a positive linear-light attenuation up to 0.28. The disc fades from a
+4.5 cm core to a 10.5 cm radius, with a vertical tolerance below 1.2 cm.
+Apply this only when the scan represents a horizontal support at that
+height. The test uses splat centres. Large footprints, gaps or adjacent
+objects at the same height can make the result look misplaced.
+
+The host owns the match between the point, the placed pose, tracking
+and both scene publications. Omit the call or pass `Vector4.zero` as
+soon as those conditions change, including while grabbing the prop.
+A missing or invalid spot has no effect. The group also rejects
+incompatible offers, active pulses, probes, passages or warmup. A room
+with an active field must keep the entire support disc inside a quiet
+zone of at least two metres. The field must leave each affected point
+still. Solo renders and waiting-room views receive no contact.
+
+Use the matching projection compute asset. An older asset without the
+`SplatXRManualSpotV1` marker cannot apply the contact. Verify the effect
+and frame time on the target headset before enabling it in a scene.
+
 ## Quest sphere shadow (experimental)
 
 The optional sphere shadow lets a moving virtual object darken a scanned

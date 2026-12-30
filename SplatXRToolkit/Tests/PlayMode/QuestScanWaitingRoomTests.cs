@@ -98,6 +98,8 @@ namespace SplatXR.Tests
                 view.renderingPath = RenderingPath.Forward;
                 view.allowMSAA = view.allowHDR = false;
                 view.nearClipPlane = .05f;
+                view.transform.position = Vector3.up * .015625f;
+                view.transform.LookAt(Vector3.forward * 2f);
                 view.cullingMask = mask;
                 Assert.IsTrue(rt.Create());
                 view.targetTexture = rt;
@@ -148,6 +150,7 @@ namespace SplatXR.Tests
                 Assert.IsFalse(WaitingRoom(), "The complete candidate must fit.");
                 group.Limit = 6;
                 Assert.Zero(Attached());
+                group.SetManualSpot(new Vector4(0, 0, 2, .28f));
                 Assert.IsTrue(WaitingRoom());
                 Assert.IsFalse(WaitingRoom(), "Never duplicate a submission.");
                 Assert.AreEqual(QuestScanGroupStatus.Waiting, group.Status);
@@ -159,6 +162,7 @@ namespace SplatXR.Tests
                 Assert.IsFalse(b.QuestLastSubmission.InFrame(Time.frameCount));
                 var onlyRoom = Capture();
                 Assert.Greater(onlyRoom.r, onlyRoom.b + .2f);
+                Assert.Greater(onlyRoom.r, .85f, "A waiting room has no visible prop to ground.");
                 view.projectionMatrix = skew;
                 Assert.Less(Capture().a, .01f);
                 Assert.Zero(Attached(), "PreCull must not retry on the unapproved vertex path.");

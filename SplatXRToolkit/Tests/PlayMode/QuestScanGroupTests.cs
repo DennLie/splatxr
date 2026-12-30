@@ -67,7 +67,12 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
-        public IEnumerator MovingPagedScanCrossesTheRoomAndRejectsPartialFrames()
+        public IEnumerator MovingPagedScanCrossesTheRoomAndRejectsPartialFrames() => LivePair(false);
+
+        [UnityTest]
+        public IEnumerator ManualSpotExpiresAndCannotReachThePagedPropOrAnEmptyPair() => LivePair(true);
+
+        private static IEnumerator LivePair(bool contact)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
                 !SystemInfo.supportsComputeShaders || SystemInfo.maxComputeBufferInputsVertex < 4 ||
@@ -83,6 +88,11 @@ namespace SplatXR.Tests
             camera.renderingPath = RenderingPath.Forward;
             camera.allowMSAA = camera.allowHDR = false;
             camera.nearClipPlane = .05f;
+            if (contact)
+            {
+                camera.transform.position = Vector3.up * .03125f;
+                camera.transform.LookAt(Vector3.forward);
+            }
             camera.cullingMask = (1 << 29) | (1 << 28);
             var room = new GameObject("Red room") { layer = 29 };
             var item = new GameObject("Blue prop") { layer = 28 };
@@ -140,6 +150,87 @@ namespace SplatXR.Tests
                 Assert.AreEqual(1, Attached());
                 Assert.IsTrue(a.LastSubmission.PreparedProjection && b.LastSubmission.PreparedProjection);
                 CollectionAssert.AreEqual(new[] { 1, 3, 5, 0, 2, 4 }, group.Order.Targets);
+                if (contact)
+                {
+                    var foot = new Vector4(0, 0, 1, .28f);
+                    var clear = Capture();
+                    Assert.Greater(clear.r, .5f);
+                    Color Pair(QuestSplatColor color = default)
+                    {
+                        Draw(a, room, color);
+                        Draw(b, item);
+                        Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                        Assert.AreEqual(1, Attached());
+                        return Capture();
+                    }
+                    void CheckContact(Color bright, Color dim)
+                    {
+                        Assert.Less(dim.r, bright.r - .05f);
+                        Assert.AreEqual(bright.a, dim.a);
+                    }
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    var dimmed = Pair();
+                    CheckContact(clear, dimmed);
+                    Assert.AreEqual(clear.b, dimmed.b);
+                    yield return null;
+                    Assert.AreEqual(clear, Pair(), "A missed refresh must disable contact.");
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    group.SetManualSpot(default);
+                    Assert.AreEqual(clear, Pair(), "Cancellation before submission wins.");
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    group.SetManualSpot(new Vector4(0, 0, 1, .29f));
+                    Assert.AreEqual(clear, Pair(), "Invalid attenuation cannot preserve a previous request.");
+                    yield return null;
+                    var motion = QuestSplatField.Sample(QuestFieldPattern.Plasma, new Vector3(0, 0, 2),
+                        1.3, Vector3.one, .8f, .4f);
+                    var live = default(QuestSplatColor).WithField(motion);
+                    var unprotected = Pair(live);
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    Assert.AreEqual(unprotected, Pair(live));
+                    yield return null;
+                    var calm = default(QuestSplatColor).WithField(motion.WithQuietZone(2f));
+                    var protectedRoom = Pair(calm);
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    CheckContact(protectedRoom, Pair(calm));
+                    yield return null;
+                    item.transform.position = Vector3.back;
+                    var inFront = Pair();
+                    Assert.Greater(inFront.b, .5f);
+                    yield return null;
+                    group.SetManualSpot(foot);
+                    var overlay = Pair();
+                    Assert.AreEqual(inFront.b, overlay.b, "Coincident paged prop must never inherit contact.");
+                    Assert.AreEqual(inFront.a, overlay.a);
+                    yield return null;
+                    item.transform.position = Vector3.right * 30f;
+                    Color alone = default;
+                    for (int wait = 0; wait < 90; ++wait)
+                    {
+                        group.SetManualSpot(foot);
+                        Draw(a, room); Draw(b, item);
+                        if (group.Count == 3 && group.QueuedInFrame(Time.frameCount))
+                        {
+                            alone = Capture();
+                            break;
+                        }
+                        yield return null;
+                    }
+                    Assert.AreEqual(3, group.Count);
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    Assert.Greater(alone.r, .85f);
+                    group.Dispose();
+                    group.SetManualSpot(foot);
+                    yield return null;
+                    Draw(a, room);
+                    Assert.IsTrue(a.LastSubmission.PreparedProjection);
+                    Assert.AreEqual(alone, Capture(), "An empty peer and a subsequent solo projection must match.");
+                    yield break;
+                }
                 // Hiding the second scan before PreCull must withdraw the
                 // entire group, including the leader's recorded commands.
                 b.Render(camera, material, item.transform, 0, 0, false, default, default, default, 3, 0,

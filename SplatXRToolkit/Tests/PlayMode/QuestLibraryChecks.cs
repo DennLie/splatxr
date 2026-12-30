@@ -2933,8 +2933,9 @@ namespace SplatXR.Tests
 
             internal StereoProjectionProbe(string name, params float[] alpha) : this(name, 0f, 1.5f, alpha) { }
 
-            internal StereoProjectionProbe(string name, float spacing, float depth, float[] alpha)
+            internal StereoProjectionProbe(string name, float spacing, float depth, float[] alpha, bool paired = false)
             {
+                if (paired) Assert.AreEqual(1, alpha.Length);
                 kernel = Project.FindKernel(name);
                 var records = new QuestPackedSplatData[alpha.Length];
                 var keys = new int[alpha.Length];
@@ -2947,15 +2948,17 @@ namespace SplatXR.Tests
                 }
                 data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, alpha.Length, QuestPackedSplatData.Stride);
                 order = new GraphicsBuffer(GraphicsBuffer.Target.Structured, alpha.Length, 4);
-                buffer = new ComputeBuffer(4 * alpha.Length, 16, ComputeBufferType.Structured);
+                buffer = new ComputeBuffer(4 * alpha.Length + (paired ? 1 : 0), 16, ComputeBufferType.Structured);
+                if (paired) buffer.SetData(new Vector4[1], 0, 4, 1);
                 data.SetData(records);
                 order.SetData(keys);
                 Project.SetBuffer(kernel, "_SplatData", data);
                 Project.SetBuffer(kernel, "_SplatOrder", order);
                 Project.SetBuffer(kernel, "_SplatProjected", buffer);
-                // Explicitly request an ungrouped scan, without a shared
-                // paint plane, attached surfaces or a preceding target list.
-                Project.SetInt("_SplatTargetStart", 0);
+                // No inherited paint, surface or contact. For the one-record
+                // pair, target word 16 lives beyond the four output rows.
+                Project.SetInt("_SplatTargetStart", paired ? 16 : 0);
+                Project.SetVector("_SplatManualSpot", Vector4.zero);
                 Project.SetInt("_SplatPaintOffset", 0);
                 Project.SetVector("_SplatWingRoot", Vector4.zero);
                 Project.SetFloat("_SplatWingUsePalette", 0);
@@ -3354,6 +3357,74 @@ namespace SplatXR.Tests
                 RecordValue(((x >> 16) * 256 + (w & 255)) << 8),
                 RecordValue(((y & 65535) * 256 + ((w >> 8) & 255)) << 8),
                 Mathf.HalfToFloat((ushort)(y >> 16)));
+        }
+
+        [TestCase("Base")]
+        [TestCase("Flow")]
+        [TestCase("Resonance")]
+        [TestCase("Studio")]
+        [TestCase("Physics")]
+        public void ManualSpotOnlyAttenuatesFinalRgbOnStillDuoRecords(string family)
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3" + family, 0f, 1.5f, new[] { .78125f }, paired: true);
+            var shader = probe.Project;
+            Assert.IsTrue(shader.HasKernel("SplatXRManualSpotV1"));
+            Vector3 shift = new Vector3(.125f, -.0625f, 0);
+            shader.SetMatrix("_SplatLocalToWorld", Matrix4x4.Translate(shift));
+            shader.SetVector("_SplatFieldOrigin", new Vector4(.375f, .125f, 1.25f, 1));
+            shader.SetVector("_SplatFieldEye", new Vector4(-shift.x, -shift.y, 0, 1));
+            shader.SetVector("_SplatFieldShift", Vector4.zero);
+            shader.SetVector("_SplatFieldClock", new Vector4(15.375f, 0, 1, 0));
+            shader.SetVector("_SplatFieldSignal", Vector4.one);
+            shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 2));
+            shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+            shader.SetFloat("_SplatEncodedScan", 1f);
+            Vector4[] Render(float x, float y, float amount)
+            {
+                shader.SetVector("_SplatManualSpot", new Vector4(shift.x + x, shift.y + y, 1.5f, amount));
+                return probe.Render(1, 3);
+            }
+            void Same(Vector4[] reference, Vector4[] result)
+            {
+                for (int row = 0; row < 4; ++row)
+                    for (int c = 0; c < 4; ++c)
+                        Assert.AreEqual(RecordBits(reference[row][c]), RecordBits(result[row][c]));
+            }
+            float Linear(float code) => code < .04045f ? code / 12.92f :
+                Mathf.Pow((code + .055f) / 1.055f, 2.4f);
+            var before = Render(0, 0, 0);
+            var rgb = RecordColor(before[3]);
+            Assert.AreEqual(.78125f, rgb.w);
+            Assert.AreNotEqual(0u, (RecordBits(before[3].w) >> 26) & 3u);
+            Assert.AreNotEqual(0u, (RecordBits(before[3].w) >> 28) & 3u);
+            void Attenuated(float x, float y, float ratio)
+            {
+                var rows = Render(x, y, .28f);
+                for (int row = 0; row < 3; ++row)
+                    for (int c = 0; c < 4; ++c)
+                        Assert.AreEqual(RecordBits(before[row][c]), RecordBits(rows[row][c]));
+                Assert.AreEqual(RecordBits(before[3].w) & 0xffff0000u, RecordBits(rows[3].w) & 0xffff0000u);
+                Assert.AreEqual(RecordTrim(before[3]), RecordTrim(rows[3]));
+                var color = RecordColor(rows[3]);
+                Assert.AreEqual(rgb.w, color.w);
+                for (int c = 0; c < 3; ++c)
+                    Assert.AreEqual(Linear(rgb[c]) * ratio, Linear(color[c]), .00003f);
+            }
+            Attenuated(0, 0, .72f);
+            Attenuated(.060f, 0, .74272375f);
+            Attenuated(0, -.008f, .86f);
+            Same(before, Render(.106f, 0, .28f));
+            Same(before, Render(0, .013f, .28f));
+            Same(before, Render(0, 0, 0));
+            shader.SetInt("_SplatTargetStart", 0);
+            Same(before, Render(0, 0, .28f));
+            if (family == "Base") return;
+            shader.SetInt("_SplatTargetStart", 16);
+            shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 1.99f));
+            Same(Render(0, 0, 0), Render(0, 0, .28f));
+            shader.SetVector("_SplatQuietZone", Vector4.zero);
+            Same(Render(0, 0, 0), Render(0, 0, .28f));
         }
 
         [Test]

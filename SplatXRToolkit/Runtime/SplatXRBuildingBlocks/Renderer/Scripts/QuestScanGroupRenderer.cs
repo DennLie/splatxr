@@ -29,7 +29,7 @@ namespace SplatXR
             private QuestLodBlend.Packet weights;
             private QuestLodBlend.Pose pose;
             private int activeGroups, layer, side, family;
-            private bool warmup, pulse;
+            private bool warmup, pulse, atRest;
             private QuestFieldPattern pattern, painting;
             private float passage;
             private Shader composite;
@@ -112,7 +112,7 @@ namespace SplatXR
                 Shader composite, int side, GraphicsBuffer order, int family, QuestFieldPattern pattern,
                 QuestFieldPattern painting, float passage, QuestLodBlend.Packet weights,
                 QuestLodBlend.Pose pose, int groups, bool pulse, QuestScanProbe probe,
-                QuestFieldFragments pieces, MaterialPropertyBlock flight, bool warmup)
+                QuestFieldFragments pieces, MaterialPropertyBlock flight, bool warmup, bool atRest)
             {
                 if (owner.cascading || owner.taggedOrder || !QuestScanPass.Neutral(owner.material) ||
                     (Index == 0 ? !composite || side <= 0 : pieces != null))
@@ -136,6 +136,7 @@ namespace SplatXR
                 this.pieces = pieces;
                 this.flight = flight;
                 this.warmup = warmup;
+                this.atRest = atRest;
                 Group.Offer(this, view, layer, matrix, eye);
             }
 
@@ -150,11 +151,26 @@ namespace SplatXR
                     Group.Projection, group: Group);
             }
 
-            internal bool Project(CommandBuffer commands, Camera view, Vector4 raster, int targetStart)
+            internal bool AllowsSpot(in Vector4 foot)
+            {
+                if (Source.Count <= 0 || !atRest || pulse || warmup || probe != null || !(passage < 0f))
+                    return false;
+                if (Index != 0) return family < 0;
+                if (!(Eye.y > foot.y + .012f)) return false;
+                if (family < 0) return true;
+                // The live field follows this same world eye. Require the entire
+                // support disc inside the horizontal cylinder, including its rim.
+                float radius = owner.properties.GetVector(QuietId).w;
+                float x = foot.x - Eye.x, z = foot.z - Eye.z;
+                return radius >= 2f && radius <= 10f && Math.Sqrt(x * x + z * z) + .105f <= radius;
+            }
+
+            internal bool Project(CommandBuffer commands, Camera view, Vector4 raster, int targetStart,
+                Vector4 manualSpot = default)
             {
                 owner.properties.SetVector("_SplatScanRaster", raster);
                 return Group.Projection.Dispatch(commands, view, owner.material, owner.properties, order,
-                    family, owner.pages, kernels, targetStart);
+                    family, owner.pages, kernels, targetStart, manualSpot: manualSpot);
             }
 
             internal void Commit()
