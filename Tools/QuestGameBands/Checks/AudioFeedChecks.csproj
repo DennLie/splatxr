@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseAppHost>false</UseAppHost>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../GameAudio.cs" Link="GameAudio.cs" />
+    <Compile Include="AudioFeedChecks.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(UnityCore)' != '' and '$(SplatRuntime)' != ''">
+    <DefineConstants>$(DefineConstants);SDK</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(UnityCore)' != '' and '$(SplatRuntime)' != ''">
+    <Compile Include="../ScanMix.cs" Link="ScanMix.cs" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityCore)" Private="false" />
+    <Reference Include="SplatXRToolkit.Runtime" HintPath="$(SplatRuntime)" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckOptionalAssemblies" BeforeTargets="ResolveReferences">
+    <Error Condition="('$(UnityCore)' != '' or '$(SplatRuntime)' != '') and (!Exists('$(UnityCore)') or !Exists('$(SplatRuntime)'))"
+           Text="Supply both UnityCore and SplatRuntime as paths to existing assemblies." />
+  </Target>
+</Project>

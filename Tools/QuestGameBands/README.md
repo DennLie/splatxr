@@ -6,6 +6,11 @@ the existing SplatXR color and displacement shaders. Use just one input
 writer per scan. None of the examples needs a microphone, an audio asset,
 a native plug-in or a change to the playback buffer.
 
+If your game already supplies bands and a playback clock, the
+[game audio example](GameAudio.md) combines motion, painting, lights and
+two hand contacts. The song position can update on every displayed frame
+even when the analyser delivers fewer measurements.
+
 ## Moving whole surfaces and fragments
 
 For a packed scan using the base shader, [choose a field](Fields.md) and
