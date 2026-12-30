@@ -107,6 +107,44 @@ namespace SplatXR.Tests
         }
 
 #if UNITY_EDITOR
+        [Test]
+        public void FoldedCellsUseOneFacePerAxisOnlyWhenSupported()
+        {
+            var shader = Shader.Find("Hidden/SplatXR/QuestScanWings");
+            Assert.IsNotNull(shader);
+            if (!shader.isSupported) Assert.Ignore("Needs the scan surface shader.");
+            var material = new Material(shader);
+            try
+            {
+                Check(0, null, 24, 6, 0, 5);
+                Check(0, material, 12, 3, 6, 10);
+                Check(1, material, 26, 12, 0, 12);
+                Check(2, material, 65, 48, 0, 12);
+                material.SetOverrideTag("SplatXRWingFacePairs", "0");
+                Check(0, material, 24, 6, 0, 5);
+            }
+            finally
+            {
+                Object.Destroy(material);
+            }
+
+            static void Check(int mode, Material shaderMaterial, int vertices, int faces, int minY, int maxY)
+            {
+                var patch = QuestWingLayer.BuildPatch(mode, shaderMaterial);
+                try
+                {
+                    Assert.AreEqual(vertices * 16, patch.vertexCount);
+                    Assert.AreEqual(faces * 6 * 16, patch.GetIndexCount(0));
+                    Assert.AreEqual(minY, patch.bounds.min.y, .001f);
+                    Assert.AreEqual(maxY, patch.bounds.max.y, .001f);
+                }
+                finally
+                {
+                    Object.Destroy(patch);
+                }
+            }
+        }
+
         [UnityTest]
         public IEnumerator DisplacementAndPatchesRespectTheSameQuietCylinder() =>
             CaptureWings(false);

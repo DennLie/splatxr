@@ -102,6 +102,35 @@ float3 silkPlate(float3 p,float3 v){
     y=silkUnit(dot(y,y)>.0001?y:cross(n,float3(0.,1.,0.)));
     return cross(y,n)*v.x+y*v.y+n*v.z;
 }
+// Use one fold for both displacement and the Gaussian's hinge rotation.
+#if defined(SXR_WING_DRAW) && !defined(SXR_WING_COVER) && !defined(SXR_WING_FIRE) && !defined(SXR_WING_SILK)
+#define SXR_WING_FOLD_SURFACE 1
+float3 silkBendFold(float3 q,float4 a,float beat,out float4 detail,out float2 spin,out float edge){
+    float3 d;
+    float3 local,target;float hinge;
+#else
+float3 silkBendFold(float3 q,float4 a,float beat,out float4 detail,out float2 spin){
+    float3 d;
+    float3 local,target;float hinge,edge;
+#endif
+    silkFold(q,a,beat,local,target,spin,hinge,edge);
+    if(_SplatWingRoot.w < 0.){
+        float flare=.16*smoothstep(.32,.83,hinge)+.41*smoothstep(.61,.838,hinge);
+        flare+=.43*smoothstep(.835,.874,hinge);
+        detail=float4(0.,edge,flare,hinge);
+        d=target-q;
+    }else{
+        d=target+silkHinge(local,spin)*(1.-.26*hinge)-q;
+        detail=float4(.24*hinge,.17+.69*hinge,.17+.72*edge,hinge);
+    }
+    return d;
+}
+#if defined(SXR_WING_FOLD_SURFACE)
+float3 silkBendFold(float3 q,float4 a,float beat,out float4 detail,out float2 spin){
+    float edge;
+    return silkBendFold(q,a,beat,detail,spin,edge);
+}
+#endif
 float3 silkBend(int id,float3 q,float4 a,float beat,out float4 detail){
     float3 d=0.0;
     if(id==121){
@@ -120,17 +149,8 @@ float3 silkBend(int id,float3 q,float4 a,float beat,out float4 detail){
         detail=float4(.08+.06*vein,vein,.29+.64*light,.0);
         d=r-q;
     }else if(id==7){
-        float3 local,target;float2 spin;float hinge,edge;
-        silkFold(q,a,beat,local,target,spin,hinge,edge);
-        if(_SplatWingRoot.w < 0.){
-            float flare=.16*smoothstep(.32,.83,hinge)+.41*smoothstep(.61,.838,hinge);
-            flare+=.43*smoothstep(.835,.874,hinge);
-            detail=float4(0.,edge,flare,hinge);
-            d=target-q;
-        }else{
-            d=target+silkHinge(local,spin)*(1.-.26*hinge)-q;
-            detail=float4(.24*hinge,.17+.69*hinge,.17+.72*edge,hinge);
-        }
+        float2 spin;
+        d=silkBendFold(q,a,beat,detail,spin);
     }else{
         float t=silkBurn(q,beat);
         float arm=silkEase(t/.213)*(1.-silkEase((t-.21)/.094));

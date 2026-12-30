@@ -2,7 +2,7 @@ Shader "Hidden/SplatXR/QuestScanWings"
 {
     SubShader
     {
-        Tags { "SplatXRWingLayout" = "1" "SplatXRWingTarget" = "PrivateD16Linear" }
+        Tags { "SplatXRWingLayout" = "1" "SplatXRWingTarget" = "PrivateD16Linear" "SplatXRWingFacePairs" = "1" }
         // Depth stays in the isolated scan or a private D16. Never alter the headset
         // depth buffer or the user's scene objects.
         Pass

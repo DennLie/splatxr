@@ -124,7 +124,7 @@ namespace SplatXR
                     if (draw.GetTag("SplatXRWingLayout", false) != "1" ||
                         draw.FindPass("SxrWingCover") != 0 || draw.FindPass("SxrWingSurface") != 1) return null;
                     if (i > 0) draw.EnableKeyword(Keywords[i]);
-                    instance.shapes[i] = BuildPatch(i);
+                    instance.shapes[i] = BuildPatch(i, draw);
                 }
                 instance.supportsLinear = instance.materials[0].GetTag(
                     "SplatXRWingTarget", false) == "PrivateD16Linear";
@@ -150,13 +150,14 @@ namespace SplatXR
 
         // A shared index buffer per shape avoids evaluating six vertices for every quad.
         // On the headset use four strips across a sail, one across a spark, and share
-        // all 13 time samples. Folded tiles have six independent normal directions.
-        internal static Mesh BuildPatch(int mode)
+        // all 13 time samples. Older shaders accept six explicit cell faces.
+        internal static Mesh BuildPatch(int mode, Material draw = null)
         {
             if (mode < 0 || mode >= 3) throw new ArgumentOutOfRangeException(nameof(mode));
             int width = mode == 2 ? 5 : 2;
-            int vertices = mode == 0 ? 24 : width * 13;
-            int faces = mode == 0 ? 6 : (width - 1) * 12;
+            bool paired = mode == 0 && draw && draw.GetTag("SplatXRWingFacePairs", false) == "1";
+            int faces = mode == 0 ? (paired ? 3 : 6) : (width - 1) * 12;
+            int vertices = mode == 0 ? 4 * faces : width * 13;
             var pos = new Vector3[Batch * vertices];
             var indices = new int[Batch * faces * 6];
             int m = 0;
@@ -165,7 +166,7 @@ namespace SplatXR
                 int start = i * vertices;
                 for (int j = 0; j < vertices; ++j)
                     pos[start + j] = mode == 0
-                        ? new Vector3(j % 4, j / 4, i)
+                        ? new Vector3(j % 4, paired ? 6 + 2 * (j / 4) : j / 4, i)
                         : new Vector3((j % width) * (2f / (width - 1)) - 1f, j / width, i);
                 for (int j = 0; j < faces; ++j)
                 {

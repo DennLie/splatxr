@@ -93,13 +93,21 @@ struct SxrWingBase
     float3 ray;
     float room;
     float gain;
+#if defined(SXR_WING_FOLD_SURFACE)
+    float2 spin;
+    float hinge, ridge, alpha;
+#endif
 };
 
 // Reproduce the packed scan's live-eye ray and the constraint at the sorting
 // eye. Every point on the resulting blade remains in a convex per-anchor ball.
 // Subtract the footprint BEFORE displacement. The quiet test is horizontal
 // in world space, including above, below and behind the current headset.
+#if defined(SXR_WING_FOLD_SURFACE)
+SxrWingBase SxrWingAttach(float3 p, float extent, float coverage)
+#else
 SxrWingBase SxrWingAttach(float3 p, float extent)
+#endif
 {
     SxrWingBase b = (SxrWingBase)0;
     float scale = _SxrWingKnobs.x;
@@ -122,6 +130,41 @@ SxrWingBase SxrWingAttach(float3 p, float extent)
     float nearFade = smoothstep(.70, 1.5, d * _SplatFieldEye.w);
     b.gain = _SxrWingKnobs.y * mask * mask * edge * smoothstep(0., 1.35, free) * nearFade;
     if (clip.w <= 0.) b.gain = 0.;
+#if defined(SXR_WING_FOLD_SURFACE)
+    float4 music = _SxrWingHistory[0];
+    b.gain *= silkDrive(music);
+    float roomMetres = b.room * abs(scale) * _SplatFieldEye.w;
+    float3 motion = 0.;
+    UNITY_BRANCH if (b.gain > .002 && b.room > 0. && (_SplatWingRoot.w >= 0. || roomMetres >= .819))
+    {
+        float unit = silkSpan(p);
+        float3 q = (p - _SplatWingRoot.xyz) / unit;
+        float4 state;
+        // The surface needs the original ridge before palette remapping.
+        motion = silkBendFold(q, music, _SxrWingTicks[0].x, state, b.spin, b.ridge) * (unit * scale);
+        b.hinge = state.w;
+        if (_SplatWingRoot.w < 0.)
+        {
+            UNITY_BRANCH if (b.hinge >= .539)
+            {
+                float support = smoothstep(.535, .72, coverage);
+                b.alpha = b.gain * .34 * smoothstep(.54, .84, b.hinge) * support;
+                b.alpha *= smoothstep(.82, 1.35, roomMetres);
+            }
+        }
+        else
+        {
+            float lift = smoothstep(.02, .53, b.hinge);
+            float crossing = 4. * b.hinge * (1. - b.hinge);
+            b.alpha = b.gain * (.19 + .81 * lift) * smoothstep(.007, .31, b.hinge) *
+                (.13 + .32 * b.ridge + .77 * crossing);
+        }
+    }
+    UNITY_BRANCH if (b.alpha >= .005)
+    {
+        float limit = silkLimit(d, _SplatFieldEye.w, scale, ndc);
+        float g = b.gain * (.75 + .25 * max(music.x, music.w));
+#else
     UNITY_BRANCH if (b.gain > 0.)
     {
         float4 music = _SxrWingHistory[0];
@@ -131,6 +174,7 @@ SxrWingBase SxrWingAttach(float3 p, float extent)
         float3 motion = silkBend(SXR_WING_ID, q, music, _SxrWingTicks[0].x, state) * (unit * scale);
         float limit = silkLimit(d, _SplatFieldEye.w, scale, ndc);
         float g = b.gain * silkDrive(music) * (.75 + .25 * max(music.x, music.w));
+#endif
         motion *= g * min(1., limit * rsqrt(max(dot(motion, motion), 1.e-10)));
         float3 v = ray + motion;
         float invDist = rsqrt(max(dot(v, v), 1.e-12));
@@ -396,37 +440,35 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
 #endif
 #else
     float h = a.pointSize.w;
-    SxrWingBase b = SxrWingAttach(p, .96 * h);
-    float gain = b.gain * silkDrive(music);
-    UNITY_BRANCH if (gain <= .002 || b.room <= 0.) return o;
     float4 pigment = asfloat(a.words);
-    float3 local, target;
-    float2 spin;
-    float hinge, ridge;
-    silkFold(q, music, beat, local, target, spin, hinge, ridge);
-    float lift = smoothstep(.02, .53, hinge);
-    float crossing = 4. * hinge * (1. - hinge);
-    float alpha = gain * (.19 + .81 * lift) * smoothstep(.007, .31, hinge) *
-        (.13 + .32 * ridge + .77 * crossing);
-    if(_SplatWingRoot.w < 0.){
-        // Favour supported patches of the ridge over sparse isolated flecks.
-        float support=smoothstep(.535,.72,pigment.w);
-        alpha=gain*.34*smoothstep(.54,.84,hinge)*support;
-        alpha*=smoothstep(.82,1.35,b.room*abs(_SxrWingKnobs.x)*_SplatFieldEye.w);
-    }
-    if (alpha < .005) return o;
+    UNITY_BRANCH if (_SplatWingRoot.w < 0. && pigment.w < .534) return o;
+    SxrWingBase b = SxrWingAttach(p, .96 * h, pigment.w);
+    UNITY_BRANCH if (b.alpha < .005) return o;
+    float gain = b.gain, alpha = b.alpha;
+    float2 spin = b.spin;
+    float hinge = b.hinge, ridge = b.ridge;
+    // Legacy faces use 0..5. A paired mesh uses 6, 8, 10 in the same Z, X, Y order.
     int face = (int)v.vertex.y;
-    int c = (int)v.vertex.x;
+    bool paired = face >= 6;
+    face = paired ? face - 6 : face;
     float s = (face & 1) == 0 ? 1. : -1.;
-    float x = float((c & 1) * 2 - 1);
-    float y = float((c & 2) - 1);
-    float3 corner = face < 2 ? float3(x,y,s) : (face < 4 ? float3(s,x,y) : float3(y,s,x));
     float3 axis = face < 2 ? float3(0,0,s) : (face < 4 ? float3(s,0,0) : float3(0,s,0));
     float2 rotation = spin * gain;
     float3 normal = silkHinge(axis, rotation);
     if(_SplatWingRoot.w < 0.)normal=silkPlate(p,normal);
     float3 view = -silkUnit(b.ray + b.offset);
-    if (dot(normal, view) <= 0.) return o;
+    // Hinge and plate are linear in the supplied axis. The other side has
+    // the opposite normal. Use the same head-centred decision for both eyes.
+    float facing = dot(normal, view);
+    float signFace = paired && facing < 0. ? -1. : 1.;
+    facing *= signFace;
+    if (facing <= 0.) return o;
+    normal *= signFace;
+    s *= signFace;
+    int c = (int)v.vertex.x;
+    float x = float((c & 1) * 2 - 1);
+    float y = float((c & 2) - 1);
+    float3 corner = face < 2 ? float3(x,y,s) : (face < 4 ? float3(s,x,y) : float3(y,s,x));
     float3 ratio = float3(.98,.89,.34 + .43 * pigment.w);
     if(_SplatWingRoot.w < 0.)ratio=float3(.81,1.70,.086);
     float3 cell = silkHinge(corner * ratio, rotation) * h * (.40 + .085 * hinge) * smoothstep(0.,.32,alpha);
@@ -435,7 +477,7 @@ SxrWingOutput SxrWingVertex(SxrWingInput v)
     o.coord = corner;
     float3 light = normalize(float3(-.43,.78,-.46));
     float diffuse = saturate(dot(normal, light));
-    float rim = 1. - saturate(dot(normal, view));
+    float rim = 1. - saturate(facing);
     float specular = pow(saturate(dot(normal, silkUnit(light + view))), 22.);
     float tone = dot(pigment.rgb, float3(.27,.59,.14));
     float3 core = lerp(float3(.029,.16,.29), float3(.078,.78,.70), ridge);

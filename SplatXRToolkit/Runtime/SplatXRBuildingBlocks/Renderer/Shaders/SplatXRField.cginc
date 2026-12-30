@@ -569,7 +569,12 @@ SplatField EvaluateField(float3 p, float extent)
             float unit = silkSpan(raw);
             float3 q = (raw - _SplatWingRoot.xyz) / unit;
             float4 state;
+#if defined(SPLATXR_FIELD_CELLS)
+            float2 spin;
+            shape.offset = silkBendFold(q, _SplatFieldSignal, _SplatFieldClock.x, state, spin);
+#else
             shape.offset = silkBend(SXR_WING_PROGRAM, q, _SplatFieldSignal, _SplatFieldClock.x, state);
+#endif
             shape.shrink = state.x;
             shape.hue = state.y;
             shape.glow = saturate(state.z);
@@ -577,10 +582,6 @@ SplatField EvaluateField(float3 p, float extent)
 #if defined(SPLATXR_FIELD_CELLS)
             // Within a folding cell the derivative is R - I. Build its rows
             // from rotated basis vectors so the covariance follows the hinge.
-            float3 residual, target;
-            float2 spin;
-            float hinge, edgeAmount;
-            silkFold(q, _SplatFieldSignal, _SplatFieldClock.x, residual, target, spin, hinge, edgeAmount);
             float3 a = silkHinge(float3(1,0,0), spin);
             float3 b = silkHinge(float3(0,1,0), spin);
             float3 c = silkHinge(float3(0,0,1), spin);
