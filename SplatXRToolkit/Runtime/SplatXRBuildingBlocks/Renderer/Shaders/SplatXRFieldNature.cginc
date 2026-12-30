@@ -129,39 +129,62 @@ FieldSample Accent34(float3 q, float t, float4 music)
 }
 
 // 35. Bubbles
-// Soap bubbles rise in staggered columns and breathe at different rates.
-// The film bends a wider patch of the scan than its iridescent rim lights.
+// Pair each corner bubble with a body-centred one. The two films share a
+// clock and flatten on contact. Outside them only the return current flows.
 FieldSample Accent35(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 grid = .25 * q + .5;
-    grid.xz += .10 * FieldOrbit(t * .03125);
-    grid.y += dot(floor(grid.xz), float2(.375, .625)) - t * .0625;
-    float3 cell = floor(grid);
-    cell.y = 4.0 * frac(.25 * cell.y);
-    float3 seed = FieldSeed(cell);
-    float sway = seed.y + .046875 * t;
-    float3 d = 4.0 * (frac(grid) - .5);
-    d.xz -= .13 * FieldOrbit(sway);
-    d.y -= .23 * FieldSin(seed.z + .078125 * t);
-    float breath = FieldSin(seed.x + (seed.z < .5 ? .09375 : .125) * t);
-    float radius = 1.03 + .18 * breath + .07 * music.x;
-    float3 scale = float3(1.0, 1.08 + .12 * music.y + .06 * seed.y, 1.0 + .08 * seed.x);
-    float3 p = d * scale;
-    float r = sqrt(dot(p, p) + .0144);
-    float3 n = p / r;
-    float edge = (r - radius) * 1.8;
-    float w = saturate(1.0 - edge * edge);
-    float lift = .15 + .06 * music.x + .04 * music.w;
-    float bulge = lift * w * w;
-    float3 stretch = (bulge / r) * scale;
-    FieldShear(f, n, bulge, n * (-7.2 * lift * edge * w * scale - stretch));
-    f.dx.x += stretch.x;
-    f.dy.y += stretch.y;
-    f.dz.z += stretch.z;
-    float film = sway + .22 * edge + dot(n, float3(.19, .32, -.13));
-    f.hue = .5 + .5 * w * FieldSin(film + .08 * music.z);
-    f.glow = (.78 + .20 * music.z) * FieldBand(1.62 * edge);
+    float3 grid = .3125 * q;
+    float3 corner = floor(grid + .5);
+    float3 local = grid - corner;
+    float upper = step(.75, dot(abs(local), float3(1, 1, 1)));
+    float3 halfStep = upper * (step(0.0, local) - .5);
+    float3 p = 2.30940108 * (local - halfStep);
+    float3 site = corner + halfStep;
+    float2 signs = 2.0 * step(.5, frac(floor(site.y) * float2(.5, .25))) - 1.0;
+    float3 link = float3(signs.x, 1.0, signs.y);
+    float3 seed = FieldSeed(site - .5 * upper * link);
+    float3 axis = .57735027 * link;
+
+    float age = frac(.21875 * t + seed.x);
+    float rise = .5 + .5 * FieldSin(age - .25);
+    float touch = FieldBand(5.0 * (age - .50));
+    float bounce = FieldBand(5.5 * (age - .71));
+    float pressure = .55 * music.x + .45 * music.w;
+    float2 sway = (seed.yz - .5) * ((.092 + .14 * music.y) * FieldSin(age + seed.z));
+    float lift = (.194 + .133 * pressure) * rise - .07 * touch;
+    float3 buoy = float3(sway.x, lift, sway.y);
+    buoy += axis * ((1.0 - 2.0 * upper) * (.085 * touch - (.055 + .067 * music.w) * bounce));
+
+    float u = saturate(1.0 - dot(p, p));
+    float body = u * u * (3.0 - 2.0 * u);
+    float skin = 6.75 * u * u * (1.0 - u);
+    float inflate = .052 + (.055 + .062 * pressure) * rise - .064 * bounce;
+    float squeeze = (.145 + .065 * music.y) * touch;
+    float3 film = inflate * p - axis * (squeeze * dot(p, axis));
+    float3 flow = float3(.105, .21, -.085);
+    float phase = .25 * t + dot(flow, q);
+    float speed = .052 + .056 * pressure;
+    float sink = speed * (.55 + .45 * FieldSin(phase));
+    buoy.y += sink;
+    f.offset = body * buoy + skin * film;
+    f.offset.y -= sink;
+
+    float3 grad = (-8.66025404 * u) * p;
+    float3 slope = (1.0 - u) * buoy + (2.25 - 3.375 * u) * film;
+    float scale = .72168784 * skin;
+    float3 cut = axis * (scale * squeeze);
+    f.dx = slope.x * grad - axis.x * cut;
+    f.dy = slope.y * grad - axis.y * cut;
+    f.dz = slope.z * grad - axis.z * cut;
+    f.dx.x += scale * inflate;
+    f.dy.y += scale * inflate;
+    f.dz.z += scale * inflate;
+    f.dy -= flow * ((1.0 - body) * speed * .45 * FieldSlope(phase));
+
+    float shine = .5 + .5 * FieldSin(age + dot(p, float3(.25, .48, -.19)) + .18 * music.z);
+    f.hue = .48 + skin * (.91 * shine - .43);
+    f.glow = skin * (.28 + .36 * shine + .23 * music.z + .13 * touch);
     return f;
 }
 

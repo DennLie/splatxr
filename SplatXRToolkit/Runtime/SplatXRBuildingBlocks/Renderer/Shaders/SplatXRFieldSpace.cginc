@@ -5,32 +5,32 @@
 // Included only for this family by SplatXRField.cginc.
 
 // 101. SolarFlare
-// A travelling flare lifts each magnetic loop from one foot to the other.
-// The hot spine runs between two cooler strands anchored in the photosphere.
+// Each crown ignites two thirds of a beat after its neighbour along X.
+// The roots sweep across the collapsing arch and recoil on a shallower path.
 FieldSample Accent101(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 du = float3(.77, 0, .16);
-    float3 row = float3(0, .40, -.070);
-    float u = 2.0 * frac(.5 * dot(q, du) + .5) - 1.0;
-    float arch = 1.0 - u * u;
-    float v = frac(dot(q, row) + .84 - .42 * arch) - .5;
-    float strand = 1.0 - 4.0 * v * v;
-    float rope = arch * strand;
-    float phase = frac(.25 * t) - .27 * u - .086 * q.z;
-    float surge = .5 + .5 * FieldSin(phase);
-    float flame = .102 + .045 * music.y + .023 * music.w;
-    float rise = .045 + .047 * music.x + flame * surge;
-    float3 dv = row + .84 * u * du;
-    float3 dLoop = -2.0 * u * strand * du - 8.0 * v * arch * dv;
-    float3 dRise = -.5 * flame * FieldSlope(phase) * (.27 * du + float3(0, 0, .086));
-    FieldShear(f, float3(-.34 * u, 1, -.28), rope * rope * rise,
-        rope * (2.0 * rise * dLoop + rope * dRise));
-    f.dx -= .34 * rope * rope * rise * du;
-    float spine = FieldBand(6.7 * v) * (.61 + .39 * surge);
-    float fringe = FieldBand(16.0 * (abs(v) - .15)) * (.60 + .40 * music.z);
-    f.hue = saturate(.08 + rope * (.20 + .17 * surge + .53 * spine + .40 * fringe));
-    f.glow = saturate(.10 + rope * (.20 + .63 * spine + .58 * fringe));
+    float3 across = float3(.36, 0, .148);
+    float3 delay = float3(.12, .07, -.12);
+    float u = dot(q, across) + .25;
+    float arch = .5 + .5 * FieldSin(u);
+    float3 da = .5 * FieldSlope(u) * across;
+    float phase = frac(.5 * t) - dot(q, delay) - .08 * arch;
+    float3 dp = -delay - .08 * da;
+    float surge = FieldSin(phase);
+    float lift = surge * (.78 + .22 * surge);
+    float rise = .194 + .064 * music.x + .026 * music.w;
+    float crown = .24 + .76 * arch;
+    FieldShear(f, float3(0, 1, -.24), rise * crown * lift,
+        rise * (.76 * lift * da + crown * (.78 + .44 * surge) * FieldSlope(phase) * dp));
+    float drag = FieldSin(phase - .1875);
+    float curl = drag * (.80 + .20 * drag);
+    float pull = .155 + .052 * music.y + .038 * music.z;
+    float root = 1.0 - .80 * arch;
+    FieldShear(f, float3(1, 0, .26), pull * root * curl,
+        pull * (-.80 * curl * da + root * (.80 + .40 * drag) * FieldSlope(phase - .1875) * dp));
+    f.hue = .35 + .31 * arch + .24 * surge + .09 * drag;
+    f.glow = .31 + .21 * arch + .22 * lift * lift + .14 * root * curl * curl;
     return f;
 }
 
@@ -69,35 +69,35 @@ FieldSample Accent102(float3 q, float t, float4 music)
 }
 
 // 103. Eclipse
-// An ivory corona stays put as a dark lens crosses its copper sun.
-// The two faces slip in opposite directions and meet in a thin contact rim.
+// A tilted eclipse crosses staggered lanes. The limb parts the surface
+// first. A displaced umbra follows, then the back of the rim springs shut.
 FieldSample Accent103(float3 q, float t, float4 music)
 {
     FieldSample f = (FieldSample)0;
-    float3 east = float3(.53, 0, .054);
-    float3 north = float3(0, .58, -.036);
-    float2 grid = .5 + .5 * float2(dot(q, east), dot(q, north));
-    float2 p = 2.0 * frac(grid) - 1.0;
-    float2 path = FieldOrbit(frac(.0625 * t) + dot(floor(grid), float2(.19, -.13)));
-    float2 d = p - float2(.88 * path.y, .115 * path.x);
-    float r2 = dot(p, p);
-    float m2 = dot(d, d);
-    float a = saturate(2.0 * (.50 - r2));
-    float b = saturate(1.75 * (.67 - m2));
-    float sun = a * a * (3.0 - 2.0 * a);
-    float moon = b * b * (3.0 - 2.0 * b);
-    float2 ds = -24.0 * a * (1.0 - a) * p;
-    float2 dm = -21.0 * b * (1.0 - b) * d;
-    float pull = 1.28 * moon - .28;
-    float2 grad = pull * ds + 1.28 * sun * dm;
-    float3 slide = float3((.153 + .11 * music.x) * path.x, .064 * music.y * path.y, -.084);
-    FieldShear(f, slide, sun * pull, grad.x * east + grad.y * north);
-    float corona = FieldBand((r2 - .616) * 8.7);
-    float face = smoothstep(.11, .65, sun);
-    float contact = face * FieldBand((m2 - .383) * 9.0);
-    float crescent = face * (1.0 - smoothstep(.26, .71, moon));
-    f.hue = saturate(.05 + .53 * crescent + .88 * corona + .38 * contact);
-    f.glow = saturate(.07 + .46 * crescent + .78 * corona + (.30 + .16 * music.z) * contact);
+    float3 east = float3(.493, .137, .063);
+    float3 north = float3(-.187, .674, -.058);
+    float2 arc = FieldOrbit(frac(.125 * t));
+    float lane = .5 * dot(q, north) + .5 - .135 * arc.y;
+    float along = .5 * dot(q, east) - frac(.1875 * t) + .31 * floor(lane);
+    float2 p = 2.0 * frac(float2(along + .5, lane)) - 1.0;
+    float2 lag = p + float2(.115, .065 * arc.x);
+    float b = saturate(1.28 - 1.8 * dot(lag, lag));
+    float shadow = b * b * (3.0 - 2.0 * b);
+    float3 drag = float3(.078 + .041 * music.x, .024 + .046 * arc.x, -.032);
+    FieldShear(f, drag, shadow, -21.6 * b * (1.0 - b) * (lag.x * east + lag.y * north));
+
+    float lip = 3.25 * (dot(p, p) - .435);
+    float edge = saturate(1.0 - lip * lip);
+    float rim = edge * edge;
+    float k = .086 + .028 * music.w + .019 * music.y;
+    float3 radial = float3(p.x - .27 * p.y - .20, p.y + .27 * p.x, 0);
+    FieldShear(f, k * radial, rim, -26.0 * lip * edge * (p.x * east + p.y * north));
+    f.dx += k * rim * (east - .27 * north);
+    f.dy += k * rim * (north + .27 * east);
+    f.shrink = .105 * shadow;
+    float crescent = rim * (.64 + .40 * p.x);
+    f.hue = saturate(.24 - .19 * shadow + .81 * crescent);
+    f.glow = saturate(.17 - .13 * shadow + (.60 + .15 * music.z) * crescent);
     return f;
 }
 

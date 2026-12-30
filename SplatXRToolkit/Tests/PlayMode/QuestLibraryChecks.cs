@@ -2931,7 +2931,9 @@ namespace SplatXR.Tests
             private readonly ComputeBuffer buffer;
             private readonly int kernel;
 
-            internal StereoProjectionProbe(string name, params float[] alpha)
+            internal StereoProjectionProbe(string name, params float[] alpha) : this(name, 0f, 1.5f, alpha) { }
+
+            internal StereoProjectionProbe(string name, float spacing, float depth, float[] alpha)
             {
                 kernel = Project.FindKernel(name);
                 var records = new QuestPackedSplatData[alpha.Length];
@@ -2939,7 +2941,8 @@ namespace SplatXR.Tests
                 for (int i = 0; i < alpha.Length; i++)
                 {
                     keys[i] = i;
-                    records[i] = new QuestPackedSplatData(new QuestSplatData(new Vector4(0, 0, 1.5f, alpha[i]),
+                    float x = spacing * (i - .5f * (alpha.Length - 1));
+                    records[i] = new QuestPackedSplatData(new QuestSplatData(new Vector4(x, 0, depth, alpha[i]),
                         new Vector3(.25f, .5f, .125f), new Vector3(.0025f, 0, 0), new Vector3(.0025f, 0, .0025f)));
                 }
                 data = new GraphicsBuffer(GraphicsBuffer.Target.Structured, alpha.Length, QuestPackedSplatData.Stride);
@@ -3067,6 +3070,67 @@ namespace SplatXR.Tests
                     misses.Add(family + ": " + high[0] + " color " + RecordColor(high[3]));
             }
             Assert.IsEmpty(misses, string.Join(", ", misses));
+        }
+
+        // Adjacent distances across a row, four metres away and outside the quiet
+        // area. A uniform pan, a pulse in size or a colour change cannot pass.
+        [TestCase(QuestFieldPattern.Bubbles, "Nature")]
+        [TestCase(QuestFieldPattern.SolarFlare, "Space")]
+        [TestCase(QuestFieldPattern.Eclipse, "Space")]
+        public void AudioFieldDeformsThePatchInBothEyes(QuestFieldPattern mode, string family)
+        {
+            if (!ProjectionBackend) Assert.Ignore("No prepared projection for this backend.");
+            const int gaps = 8, count = 16;
+            var alpha = new float[gaps + 1];
+            for (int i = 0; i <= gaps; ++i) alpha[i] = 1f;
+            using var probe = new StereoProjectionProbe("SplatXRProjectV3" + family, .4f, 4f, alpha);
+            var shader = probe.Project;
+            shader.SetVector("_SplatFieldEye", new Vector4(0, 0, 0, 1));
+            shader.SetMatrix("_SplatFieldClip", Matrix4x4.identity);
+            shader.SetVector("_SplatFieldShift", Vector4.zero);
+            shader.SetVector("_SplatMotionGrid", Vector4.zero);
+            shader.SetVector("_SplatQuietZone", new Vector4(0, 1, 0, 2));
+            shader.SetVector("_SplatFieldCool", Vector4.zero);
+            shader.SetVector("_SplatFieldMid", Vector4.zero);
+            shader.SetVector("_SplatFieldWarm", Vector4.zero);
+            var samples = new Vector4[count, gaps];
+            var mean = new Vector4[gaps];
+            for (int i = 0; i <= count; ++i)
+            {
+                float beat = i == count ? 64f : .25f * i;
+                var field = QuestSplatField.Sample(mode, new Vector3(0, 0, 4),
+                    beat, new Vector3(.7f, .45f, .82f), .34f);
+                Assert.IsTrue(field.Active);
+                shader.SetVector("_SplatFieldOrigin", field.Origin);
+                shader.SetVector("_SplatFieldClock", field.Clock);
+                shader.SetVector("_SplatFieldSignal", field.Signal);
+                Vector4[] pair = probe.Render();
+                for (int j = 0; j < gaps; ++j)
+                {
+                    Vector4 delta = pair[4 * (j + 1)] - pair[4 * j];
+                    Assert.AreEqual(delta.y, delta.w, .002f, "Vertical disparity");
+                    if (i == count)
+                    {
+                        Assert.Less((delta - samples[0, j]).magnitude, .002f, "Beat wrap");
+                        continue;
+                    }
+                    samples[i, j] = delta;
+                    mean[j] += delta / count;
+                }
+            }
+            float left = 0f, right = 0f;
+            for (int i = 0; i < count; ++i)
+            for (int j = 0; j < gaps; ++j)
+            {
+                Vector4 d = samples[i, j] - mean[j];
+                left += d.x * d.x + d.y * d.y;
+                right += d.z * d.z + d.w * d.w;
+            }
+            left = Mathf.Sqrt(left / (count * gaps));
+            right = Mathf.Sqrt(right / (count * gaps));
+            TestContext.WriteLine($"Stereo distance variation in pixels {left:F3} {right:F3}");
+            Assert.Greater(left, 3f, "Left eye");
+            Assert.Greater(right, 3f, "Right eye");
         }
 
         // Sample an active patch in each field. Ignore the pigment and the size of the
