@@ -39,6 +39,8 @@ namespace SplatXR
         public float questSortInterval = 0.033f;
         [Tooltip("Use finer depth bins from 0.125 up to 16 world units to reduce flicker during motion. Distances outside that range have coarser bins. May increase CPU time.")]
         public bool questPreciseRoomSort;
+        [Tooltip("With Precise Room Sort, use two passes on live lists to reduce flicker while moving. Costs extra CPU time. Scan groups and scenes above 16,777,136 entries including proxies keep the single pass.")]
+        public bool questRefineRoomSort;
         [Tooltip("With baked LoD, shorten the minimum sort interval to 20 ms during turns if it is longer. Anticipate also prepares extra detail ahead of sustained rotation. This can increase CPU and GPU load.")]
         public QuestTurnMode questTurnMode;
         [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
@@ -505,7 +507,7 @@ namespace SplatXR
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
                 questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod,
-                SignalSource ? SignalSource.CurrentPulseRegion : default, questBlendLodFallback);
+                SignalSource ? SignalSource.CurrentPulseRegion : default, questBlendLodFallback, questRefineRoomSort);
         }
 
         private void Update()

@@ -530,6 +530,7 @@ namespace SplatXR.Tests
             // The slightly farther green splat ties with red in standard mode.
             const string green = "0,0,2.0005,1,0,1,0,0.01,0,0,0.01,0,0.01\n";
             var replacement = new TextAsset(Header + Red + green);
+            var tighter = new TextAsset(Header + Red + green.Replace("2.0005", "2.0001"));
             try
             {
 #if UNITY_EDITOR
@@ -645,9 +646,10 @@ namespace SplatXR.Tests
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
                 // Change only the sort policy. At a fixed pose a new list must
                 // still be selected, uploaded and drawn, in both directions.
-                IEnumerator CheckOverlap(bool nearRed)
+                IEnumerator CheckOverlap(bool nearRed, bool twoPass = false)
                 {
-                    renderer.questPreciseRoomSort = nearRed;
+                    renderer.questPreciseRoomSort = twoPass || nearRed;
+                    renderer.questRefineRoomSort = twoPass && nearRed;
                     for (int i = 0; i < 30; ++i)
                     {
                         yield return null;
@@ -660,9 +662,19 @@ namespace SplatXR.Tests
                     Assert.Fail($"Unexpected overlap for precise sort {nearRed}: {ReadCenter(target, pixel)}");
                 }
                 Assert.IsFalse(renderer.questPreciseRoomSort);
+                Assert.IsFalse(renderer.questRefineRoomSort);
                 yield return CheckOverlap(false);
                 yield return CheckOverlap(true);
                 yield return CheckOverlap(false);
+                // Only the two-pass order resolves this closer pair. Keep the
+                // camera and the first room switch still while toggling it.
+                renderer.splatFilePath = tighter;
+                renderer.questPreciseRoomSort = true;
+                yield return null;
+                yield return WaitFor(() => renderer.QuestSubmittedCount == 2);
+                yield return CheckOverlap(false, true);
+                yield return CheckOverlap(true, true);
+                yield return CheckOverlap(false, true);
                 camera.transform.rotation = Quaternion.Euler(0, 180, 0);
                 yield return WaitFor(() => renderer.QuestSubmittedCount == 0);
                 camera.transform.rotation = Quaternion.identity;
@@ -708,6 +720,7 @@ namespace SplatXR.Tests
                 if (binary) UnityEditor.AssetDatabase.DeleteAsset(path);
 #endif
                 Object.Destroy(replacement);
+                Object.Destroy(tighter);
             }
         }
 

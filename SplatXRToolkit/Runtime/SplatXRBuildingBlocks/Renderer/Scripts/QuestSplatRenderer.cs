@@ -914,7 +914,7 @@ namespace SplatXR
             public Matrix4x4 Matrix, Left, Right;
             public Vector3 Eye, CropMin, CropMax, Rotation;
             public Quaternion InverseCropRotation;
-            public bool Stereo, Portal, Crop, Predicting, PreciseDistance;
+            public bool Stereo, Portal, Crop, Predicting, PreciseDistance, RefineDistance;
             public Motion Motion;
             public float Padding;
             public QuestLodView Lod;
@@ -1008,6 +1008,7 @@ namespace SplatXR
                 Motion.Matches(other.Motion) &&
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
+                RefineDistance == other.RefineDistance &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
                 Lod.PrioritizeLocalDetail == other.Lod.PrioritizeLocalDetail &&
@@ -1099,7 +1100,7 @@ namespace SplatXR
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
             QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0,
             QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default,
-            bool blendLodFallback = false)
+            bool blendLodFallback = false, bool refineDistance = false)
         {
             var probe = scanProbe?.Take(Time.frameCount);
             UsingDirectionalColors = false;
@@ -1132,6 +1133,8 @@ namespace SplatXR
                 Padding = Mathf.Max(0, padding) + motion.PulsePadding(model) +
                     (motion.Kind == Effect.Disintegrate ? DisintegratePadding : 0f),
                 PreciseDistance = preciseDistance,
+                // The merged scan order uses the existing 16-bit buckets.
+                RefineDistance = preciseDistance && refineDistance && groupSlot == null,
                 Crop = crop, CropMin = cropMin, CropMax = cropMax, Rotation = rotation
             };
             int height = LodActive ? camera.scaledPixelHeight : 0;
@@ -2071,7 +2074,8 @@ namespace SplatXR
             else if (snapshot.History == PulseHistory.Restore) selection.RestorePulseHistory();
             return selection.Select(snapshot.Matrix, snapshot.Eye, left, snapshot.Stereo ? right : null,
                 snapshot.Padding, snapshot.Crop, snapshot.CropMin, snapshot.CropMax,
-                snapshot.InverseCropRotation, snapshot.Lod, snapshot.PreciseDistance, snapshot.Motion.RadiusScale, transition);
+                snapshot.InverseCropRotation, snapshot.Lod, snapshot.PreciseDistance, snapshot.Motion.RadiusScale,
+                transition, snapshot.RefineDistance);
         }
 
         private int PrepareReserve()

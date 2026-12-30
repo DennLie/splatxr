@@ -116,7 +116,7 @@ namespace SplatXR
 
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
-            "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
+            "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questRefineRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questMatchViewFilter", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questBlendLod", "questBlendLodFallback", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalCommands", "questPortalLeft", "questPortalRight"
@@ -197,7 +197,10 @@ namespace SplatXR
             if (!portal.boolValue || portal.hasMultipleDifferentValues)
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questRequireBuffered"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questSortInterval"));
-            EditorGUILayout.PropertyField(serializedObject.FindProperty("questPreciseRoomSort"));
+            var roomSort = serializedObject.FindProperty("questPreciseRoomSort");
+            EditorGUILayout.PropertyField(roomSort);
+            using (new EditorGUI.DisabledScope(!roomSort.boolValue && !roomSort.hasMultipleDifferentValues))
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questRefineRoomSort"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questTurnMode"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("questFrustumPadding"));
             var trim = serializedObject.FindProperty("questTrimEdges");

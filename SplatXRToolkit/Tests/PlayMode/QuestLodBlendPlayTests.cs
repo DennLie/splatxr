@@ -68,6 +68,8 @@ namespace SplatXR.Tests
                 Assert.IsTrue(Renderer.PreparePackage(1000));
             }
 
+            internal bool Refine;
+
             internal void Tick(int limit, bool draw = true, bool mix = true, bool dense = true,
                 QuestLocalPulse first = default, QuestLocalPulse second = default, QuestSplatColor color = default,
                 Camera[] portals = null, bool fallback = false)
@@ -76,7 +78,7 @@ namespace SplatXR.Tests
                     0, trimEdges: true, denseProxies: dense, preciseDistance: true, submit: draw,
                     skipPixelEstimate: true, stabilizeLod: true, gamePulse: first, secondPulse: second,
                     gameColor: color, blendLod: mix, portalLeft: portals?[0], portalRight: portals?[1],
-                    queuePortal: portals != null, blendLodFallback: fallback);
+                    queuePortal: portals != null, blendLodFallback: fallback, refineDistance: Refine);
             }
 
             internal void Join()
@@ -682,9 +684,14 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
-        public IEnumerator LiveUpgradeContinuesOnHeldOrderAndSkipsWarmup()
+        public IEnumerator LiveUpgradeContinuesOnHeldOrderAndSkipsWarmup() => HeldUpgrade(false);
+
+        [UnityTest]
+        public IEnumerator RefinedOrderPreservesLiveUpgradeAndCompaction() => HeldUpgrade(true);
+
+        private static IEnumerator HeldUpgrade(bool refine)
         {
-            using var scan = new LiveScan();
+            using var scan = new LiveScan() { Refine = refine };
             var active = scan.Renderer;
             scan.Tick(8);
             scan.Join();

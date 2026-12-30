@@ -52,10 +52,12 @@ namespace SplatXR
         private readonly QuestLodPlanner planner;
         internal Vector3[] Centers => centers;
         internal int Originals => originalCount;
-        // Only between joining and rescheduling the matching sort.
+        // Only between joining and rescheduling the matching sort. The
+        // group reuses a single 16-bit scatter. Reject a two-pass snapshot
+        // here so a newly joined group will recapture from the final IDs.
         internal QuestScanOrder.Result CaptureGroup(QuestScanOrder list, QuestScanOrder.Source target,
             ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye) =>
-            list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
+            refined ? QuestScanOrder.Result.Stale : list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
 
         public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
@@ -229,7 +231,7 @@ namespace SplatXR
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
             QuestLodView lodView = default, bool preciseDistance = false, float radiusScale = 1f,
-            QuestLodBlend.Worker blend = null)
+            QuestLodBlend.Worker blend = null, bool refineDistance = false)
         {
             if (nextBlock != blocks.Length)
                 throw new InvalidOperationException("Splat bounds are not ready.");
@@ -276,6 +278,11 @@ namespace SplatXR
                     required = Math.Min(originalCount, Math.Min(lodView.SplatBudget, required + QuestLodBlend.MaxExtra));
                 EnsureCapacity(required);
             }
+            else if (Order.Length < originalCount)
+            {
+                // A caller can detach the last order even without a LoD planner.
+                EnsureCapacity(originalCount);
+            }
             // Fold camera translation into the transform once per view. This also
             // avoids constructing two Vector3s per candidate in the inner loop.
             localToWorld.m03 -= cameraPosition.x;
@@ -285,7 +292,10 @@ namespace SplatXR
             bool diagonal = localToWorld.m01 == 0 && localToWorld.m02 == 0 &&
                 localToWorld.m10 == 0 && localToWorld.m12 == 0 &&
                 localToWorld.m20 == 0 && localToWorld.m21 == 0;
-            Array.Clear(buckets, 0, buckets.Length);
+            // A refined order uses a private high byte while sorting. Leave room
+            // for the temporary outgoing proxies at the end of the ID range.
+            refined = refineDistance && preciseDistance && centers.Length <= FirstTag;
+            Array.Clear(buckets, 0, refined ? LowBins + 256 : buckets.Length);
             int count = 0;
 
             for (int b = 0; b < blocks.Length; ++b)
@@ -361,16 +371,17 @@ namespace SplatXR
                 if (proxy) ProxyCount += count - before;
             }
 
-            int extra = blend?.Finish(count, Order.Length, localToWorld, buckets) ?? 0;
+            int capacity = refined ? Math.Min(Order.Length, candidates.Length) : Order.Length;
+            int extra = blend?.Finish(count, capacity, localToWorld, buckets, refined) ?? 0;
             if (count == 0) return 0;
-            // Descending prefix offsets, then scatter in input order for deterministic ties.
-            int offset = 0;
-            for (int k = buckets.Length - 1; k >= 0; --k)
+            if (refined)
             {
-                int size = buckets[k];
-                buckets[k] = offset;
-                offset += size;
+                SortRefined(count, extra, blend);
+                ProxyCount += extra;
+                return count + extra;
             }
+            // Descending prefix offsets, then scatter in input order for deterministic ties.
+            Prefix(buckets, 0, buckets.Length);
             if (extra != 0)
             {
                 blend.Scatter(candidates, keys, buckets, Order, count);
@@ -390,7 +401,8 @@ namespace SplatXR
             var support = radii;
             var histogram = buckets;
             var distances = keys;
-            var ids = candidates;
+            bool fine = refined;
+            var ids = fine ? Order : candidates;
             var l = leftEye;
             var r = rightEye;
             float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
@@ -407,10 +419,7 @@ namespace SplatXR
                     float x = sx * center.x + tx;
                     float y = sy * center.y + ty;
                     float z = sz * center.z + tz;
-                    ushort key = OffsetKey(x, y, z);
-                    ++histogram[key];
-                    distances[pos] = key;
-                    ids[pos++] = i;
+                    GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
                 }
                 return pos;
             }
@@ -423,10 +432,7 @@ namespace SplatXR
                 float x = sx * center.x + tx;
                 float y = sy * center.y + ty;
                 float z = sz * center.z + tz;
-                ushort key = OffsetKey(x, y, z);
-                ++histogram[key];
-                distances[pos] = key;
-                ids[pos++] = i;
+                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
             }
             return pos;
         }
@@ -438,7 +444,8 @@ namespace SplatXR
             var input = centers;
             var histogram = buckets;
             var distances = keys;
-            var ids = candidates;
+            bool fine = refined;
+            var ids = fine ? Order : candidates;
             float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
             float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
             if (sx == 1f && sy == 1f && sz == 1f)
@@ -446,10 +453,7 @@ namespace SplatXR
                 for (int i = start; i < end; ++i)
                 {
                     ref readonly Vector3 center = ref input[i];
-                    ushort key = OffsetKey(center.x + tx, center.y + ty, center.z + tz);
-                    ++histogram[key];
-                    distances[pos] = key;
-                    ids[pos++] = i;
+                    GatherRoom(center.x + tx, center.y + ty, center.z + tz, i, pos++, ids, distances, histogram, fine);
                 }
                 return;
             }
@@ -459,27 +463,122 @@ namespace SplatXR
                 float x = sx * center.x + tx;
                 float y = sy * center.y + ty;
                 float z = sz * center.z + tz;
-                ushort key = OffsetKey(x, y, z);
-                ++histogram[key];
-                distances[pos] = key;
-                ids[pos++] = i;
+                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
             }
         }
 
-        // Keep the same float argument boundary as AddCandidate. This
-        // also avoids extended intermediates on legacy x86 Mono runtimes.
+        // Scratch layout: low key in keys[], upper byte in Order[] above each
+        // 24-bit id. The first scatter writes candidates[], the second restores
+        // plain ids to Order[]. No changes to the uploaded id layout.
+        private bool refined;
+        private const int IdMask = (1 << 24) - 1;
+        internal const int FirstTag = (1 << 24) - QuestLodBlend.MaxExtra;
+        private const int FractionBits = 16;
+        private const int LowBits = FractionBits - 3;
+        private const int LowBins = 1 << LowBits;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static ushort OffsetKey(float x, float y, float z)
+        internal static int RefinedKey(float squared)
+        {
+            // Reserve 30 full exponents for distances in [1/16, 2048) world units.
+            // Map the two tails monotonically into the remaining two ranges.
+            int bits = new FloatBits { Value = squared }.Bits;
+            int coarse = bits >> (23 - FractionBits);
+            int raw = coarse - (119 << FractionBits);
+            if (unchecked((uint)raw) < (30u << FractionBits))
+                return raw + (1 << FractionBits);
+            if (raw < 0) return Math.Max(0, coarse >> 7);
+            return (31 << FractionBits) + ((raw - (30 << FractionBits)) >> 7);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int RecordKey(float squared, int id, int pos,
+            ushort[] low, int[] histogram)
+        {
+            int k = RefinedKey(squared);
+            int a = k & (LowBins - 1), b = k >> LowBits;
+            low[pos] = (ushort)a;
+            ++histogram[a];
+            ++histogram[LowBins + b];
+            return id | (b << 24);
+        }
+
+        // Keep the same float argument boundary as AddCandidate, including
+        // on legacy x86 Mono runtimes with extended intermediates.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void GatherRoom(float x, float y, float z, int id, int pos,
+            int[] ids, ushort[] low, int[] histogram, bool fine)
         {
             float squared = x * x + y * y + z * z;
-            return PreciseDistanceKey(squared);
+            if (fine)
+            {
+                ids[pos] = RecordKey(squared, id, pos, low, histogram);
+                return;
+            }
+            ushort key = PreciseDistanceKey(squared);
+            ++histogram[key];
+            low[pos] = key;
+            ids[pos] = id;
+        }
+
+        private static void Prefix(int[] histogram, int start, int end)
+        {
+            int offset = 0;
+            for (int i = end - 1; i >= start; --i)
+            {
+                int count = histogram[i];
+                histogram[i] = offset;
+                offset += count;
+            }
+        }
+
+        private void SortRefined(int count, int extra, QuestLodBlend.Worker blend)
+        {
+            var histogram = buckets;
+            var target = Order;
+            var scratch = candidates;
+            var low = keys;
+            Prefix(histogram, 0, LowBins);
+            Prefix(histogram, LowBins, LowBins + 256);
+            if (extra == 0)
+            {
+                for (int i = 0; i < count; ++i)
+                    scratch[histogram[low[i]]++] = target[i];
+                for (int i = 0; i < count; ++i)
+                {
+                    int item = scratch[i];
+                    int upper = (int)(unchecked((uint)item) >> 24);
+                    target[histogram[LowBins + upper]++] = item & IdMask;
+                }
+                return;
+            }
+            blend.Scatter(target, low, histogram, scratch, count, true);
+            int[] slots = blend.Positions;
+            for (int i = 0; i < count + extra; ++i)
+            {
+                int item = scratch[i];
+                int upper = (int)(unchecked((uint)item) >> 24);
+                int dst = histogram[LowBins + upper]++;
+                int id = item & IdMask;
+                if (id >= FirstTag)
+                {
+                    int tag = id - FirstTag;
+                    id = slots[tag];
+                    slots[tag] = dst;
+                }
+                target[dst] = id;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void AddCandidate(int i, int position, float x, float y, float z, bool preciseDistance)
         {
-            float squared = x * x + y * y + z * z;
-            ushort key = preciseDistance ? PreciseDistanceKey(squared) : DistanceKey(squared);
+            if (preciseDistance)
+            {
+                GatherRoom(x, y, z, i, position, refined ? Order : candidates, keys, buckets, refined);
+                return;
+            }
+            ushort key = DistanceKey(x * x + y * y + z * z);
             ++buckets[key];
             keys[position] = key;
             candidates[position] = i;

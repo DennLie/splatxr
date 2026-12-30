@@ -479,7 +479,7 @@ namespace SplatXR
             // After culling, before the histogram prefix pass. capacity is the
             // existing order length, additionally capped for any downstream
             // expansion. No growth and no displacement of the base selection.
-            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] buckets)
+            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] buckets, bool refined = false)
             {
                 int room = Math.Min(MaxExtra, Math.Min(capacity, cap) - count);
                 int s = 0, l = 0, n = 0;
@@ -523,9 +523,19 @@ namespace SplatXR
                         float x = folded.m00 * p.x + folded.m01 * p.y + folded.m02 * p.z + folded.m03;
                         float y = folded.m10 * p.x + folded.m11 * p.y + folded.m12 * p.z + folded.m13;
                         float z = folded.m20 * p.x + folded.m21 * p.y + folded.m22 * p.z + folded.m23;
-                        ushort key = QuestSplatSelection.PreciseDistanceKey(x * x + y * y + z * z);
-                        extraKeys[extras++] = key;
-                        ++buckets[key];
+                        float squared = x * x + y * y + z * z;
+                        if (refined)
+                        {
+                            Positions[extras] = QuestSplatSelection.RecordKey(squared,
+                                QuestSplatSelection.FirstTag + extras, extras, extraKeys, buckets);
+                            ++extras;
+                        }
+                        else
+                        {
+                            ushort key = QuestSplatSelection.PreciseDistanceKey(squared);
+                            extraKeys[extras++] = key;
+                            ++buckets[key];
+                        }
                     }
                 }
                 Finished = extras == 0;
@@ -535,7 +545,7 @@ namespace SplatXR
             // Replaces only the existing scatter when Finish returned > 0.
             // Base ID order and all ties remain unchanged. The old ID precedes
             // its four children in source order. Only equal keys keep this tie.
-            internal void Scatter(int[] candidates, ushort[] keys, int[] buckets, int[] order, int count)
+            internal void Scatter(int[] candidates, ushort[] keys, int[] buckets, int[] order, int count, bool refined = false)
             {
                 int at = 0, k = 0;
                 for (int j = 0; j < Output.Count; ++j)
@@ -546,8 +556,18 @@ namespace SplatXR
                     for (int i = 0; i < g.NewCount / 4; ++i)
                     {
                         int slot = buckets[extraKeys[k]]++;
-                        Positions[k++] = slot;
-                        order[slot] = g.OldBase + i;
+                        // In the two-pass path, retain the id here until its
+                        // tagged value reaches the final output position.
+                        if (refined)
+                        {
+                            order[slot] = Positions[k];
+                            Positions[k++] = g.OldBase + i;
+                        }
+                        else
+                        {
+                            Positions[k++] = slot;
+                            order[slot] = g.OldBase + i;
+                        }
                         for (int end = at + 4; at < end; ++at)
                             order[buckets[keys[at]]++] = candidates[at];
                     }

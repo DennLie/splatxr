@@ -117,10 +117,14 @@ namespace SplatXR.Tests
             Assert.AreEqual(0, Query(1));
         }
 
-        [TestCase(1f, 1f, 1f)]
-        [TestCase(-1.5f, .5f, 2f)]
-        [TestCase(.75f, 1.25f, -.5f)]
-        public void PreciseStereoCrossingsMatchIndividualTestsWhenMasksChange(float sx, float sy, float sz)
+        [TestCase(1f, 1f, 1f, false)]
+        [TestCase(-1.5f, .5f, 2f, false)]
+        [TestCase(.75f, 1.25f, -.5f, false)]
+        [TestCase(1f, 1f, 1f, true)]
+        [TestCase(-1.5f, .5f, 2f, true)]
+        [TestCase(.75f, 1.25f, -.5f, true)]
+        public void PreciseStereoCrossingsMatchIndividualTestsWhenMasksChange(float sx, float sy, float sz,
+            bool refine)
         {
             // Two clipped ranges separated by full blocks. The tail has no
             // preceding draw slot to reserve when both frusta reject it.
@@ -141,7 +145,8 @@ namespace SplatXR.Tests
             var rejected = new[] { new Plane(Vector3.up, -10f) };
             int Tests(Plane[] left, Plane[] right, bool crop, float padding, float support)
                 => selector.Select(matrix, new Vector3(.125f, .25f, -.5f), left, right, padding, crop,
-                    Vector3.one * -12, Vector3.one * 12, Quaternion.identity, preciseDistance: true, radiusScale: support);
+                    Vector3.one * -12, Vector3.one * 12, Quaternion.identity, preciseDistance: true,
+                    radiusScale: support, refineDistance: refine);
 
             void Compare(Plane[] left, Plane[] right, float padding = 0, float support = 1)
             {
@@ -224,6 +229,64 @@ namespace SplatXR.Tests
                 false, default, default, Quaternion.identity, preciseDistance: true);
             AssertOrder(selection, count, 2, 1, 3, 0, 4);
             AssertOrder(selection, Select(selection), 2, 0, 1, 3, 4);
+        }
+
+        [Test]
+        public void DetachedOutputIsRegrownWithoutLod()
+        {
+            var points = new[] { Vector3.right, 2 * Vector3.up, Vector3.forward };
+            var selection = new QuestSplatSelection(points, new float[points.Length]);
+            AssertOrder(selection, Select(selection), 1, 0, 2);
+            var prior = selection.ExchangeOrder(null);
+            AssertOrder(selection, Select(selection), 1, 0, 2);
+            Assert.AreNotSame(prior, selection.Order);
+            var spare = new[] { -1 };
+            selection.ExchangeOrder(spare);
+            AssertOrder(selection, Select(selection), 1, 0, 2);
+            Assert.AreEqual(-1, spare[0]);
+            CollectionAssert.AreEqual(new[] { 1, 0, 2 }, prior);
+        }
+
+        [Test]
+        public void RefinementSeparatesRoomTiesOnlyWhenRequested()
+        {
+            var points = new[] { Vector3.right, 1.00004f * Vector3.up, -Vector3.right,
+                1.00004f * Vector3.left, 4000f * Vector3.forward };
+            var selection = new QuestSplatSelection(points, new float[points.Length]);
+            int Run(bool room, bool refine) => selection.Select(Matrix4x4.identity, Vector3.zero,
+                null, null, 0f, false, default, default, Quaternion.identity,
+                preciseDistance: room, refineDistance: refine);
+            AssertOrder(selection, Run(true, false), 4, 0, 1, 2, 3);
+            var spare = selection.Order;
+            AssertOrder(selection, Run(true, true), 4, 1, 3, 0, 2);
+            AssertOrder(selection, Run(false, true), 4, 0, 1, 2, 3);
+            AssertOrder(selection, Run(true, false), 4, 0, 1, 2, 3);
+            Assert.AreSame(spare, selection.Order);
+            selection.ExchangeOrder(null);
+            AssertOrder(selection, Run(true, true), 4, 1, 3, 0, 2);
+        }
+
+        [Test]
+        public void RefinedKeysCoverTheRangeWithoutReversingDistance()
+        {
+            // Exhaust the 16-bit mantissa in the central band, and the nine bits
+            // used at either end. Check both edges of each representable bin.
+            int previous = 0;
+            for (int exponent = 0; exponent < 255; ++exponent)
+            {
+                int width = exponent >= 119 && exponent < 149 ? 128 : 16384;
+                for (int m = 0; m < (1 << 23); m += width)
+                {
+                    int bits = (exponent << 23) | m;
+                    int lo = QuestSplatSelection.RefinedKey(BitConverter.Int32BitsToSingle(bits));
+                    int hi = QuestSplatSelection.RefinedKey(BitConverter.Int32BitsToSingle(bits + width - 1));
+                    if (lo < previous || lo != hi || lo >= 1 << 21 ||
+                        (exponent >= 119 && exponent < 149 && lo != bits / 128 - (118 << 16)))
+                        Assert.Fail($"Unexpected key at {bits}: {previous}, {lo}, {hi}.");
+                    previous = hi;
+                }
+            }
+            Assert.That(QuestSplatSelection.RefinedKey(float.PositiveInfinity), Is.InRange(previous, (1 << 21) - 1));
         }
 
         [Test]
@@ -318,9 +381,10 @@ namespace SplatXR.Tests
             Assert.IsTrue(bounds.Contains(10f * Vector3.back));
         }
 
-        [TestCase(false)]
-        [TestCase(true)]
-        public void DiagonalDistanceOrderMatchesTheGeneralPathWithCrop(bool precise)
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public void DiagonalDistanceOrderMatchesTheGeneralPathWithCrop(bool precise, bool refine)
         {
             var centers = new Vector3[769];
             for (int i = 0; i < centers.Length; ++i)
@@ -332,7 +396,8 @@ namespace SplatXR.Tests
             var matrix = Matrix4x4.TRS(new Vector3(3, -1, 5), Quaternion.identity,
                 new Vector3(-2, .5f, 3));
             int Run(bool crop) => selection.Select(matrix, eye, null, null, 0,
-                crop, -10 * Vector3.one, 10 * Vector3.one, Quaternion.identity, preciseDistance: precise);
+                crop, -10 * Vector3.one, 10 * Vector3.one, Quaternion.identity, preciseDistance: precise,
+                refineDistance: refine);
             Assert.AreEqual(centers.Length, Run(true));
             var expected = (int[])selection.Order.Clone();
             AssertOrder(selection, Run(false), expected);
@@ -343,7 +408,7 @@ namespace SplatXR.Tests
             var points = new[] { new Vector3(1, -1, 0), new Vector3(1, 1, 0) };
             var shear = new QuestSplatSelection(points, new float[2]);
             int count = shear.Select(matrix, Vector3.zero, null, null, 0, false,
-                default, default, Quaternion.identity, preciseDistance: precise);
+                default, default, Quaternion.identity, preciseDistance: precise, refineDistance: refine);
             AssertOrder(shear, count, 1, 0);
         }
 
