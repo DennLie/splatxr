@@ -20,6 +20,9 @@ namespace SplatXR.Tests
             private readonly GameObject model;
 
             internal LiveScan(bool withDetail = false, bool originals = false, bool paged = false)
+                : this(withDetail, originals, paged, false) { }
+
+            internal LiveScan(bool withDetail, bool originals, bool paged, bool clippedCell)
             {
                 Eye = new GameObject("Live LoD camera").AddComponent<Camera>();
                 Eye.enabled = false;
@@ -69,6 +72,17 @@ namespace SplatXR.Tests
                     detail = new[] { 1f, 1f, 1f, 1f, 1f, 1f };
                     Refine = Originals = true;
                     Eye.renderingPath = RenderingPath.Forward;
+                }
+                if (clippedCell)
+                {
+                    Assert.IsTrue(originals);
+                    QuestSplatData Inner(int i) => new QuestSplatData(
+                        new Vector3((i & 1) == 0 ? -.04f : .04f, 0, i == 1 ? 2.00000024f : 2f),
+                        Vector3.one, .75f, new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+                    for (int i = 0; i < 256; ++i) objects[i] = Inner(i);
+                    for (int i = 0; i < 84; ++i) proxies[i] = Inner(i);
+                    objects[256] = new QuestSplatData(new Vector3(.2f, 0, 2), Vector3.one, .75f,
+                        new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
                 }
                 var tree = new QuestLodTree(ids, cells, proxies);
                 using var bytes = new System.IO.MemoryStream();
@@ -175,6 +189,232 @@ namespace SplatXR.Tests
                 Object.Destroy(model);
                 Object.Destroy(Source);
             }
+        }
+
+        [UnityTest]
+        public IEnumerator LiveQualitySwitchesReselectASteadyPoseAndReportThePublishedIds()
+        {
+            using var scan = new LiveScan(false, true, false, true);
+            var active = scan.Renderer;
+            foreach (int mask in new[] { 0, 1, 3, 2, 0 })
+            {
+                bool fill = (mask & 1) != 0, exact = (mask & 2) != 0;
+                active.ConfigureLiveQuality(fill, exact);
+                scan.Tick(320, draw: false, mix: false);
+                scan.Join();
+                yield return null;
+                scan.Tick(320, draw: false, mix: false);
+                int n = fill ? 257 : 65;
+                Assert.AreEqual(n, active.SubmittedCount);
+                Assert.AreEqual(fill ? 192 : 0, active.FilledVisibleCount);
+                Assert.AreEqual(exact, active.UsingExactDistance);
+                Assert.AreEqual(exact ? 36864 + 512 * 16 : 0, active.ExactScratchBytes);
+                int[] ids = new int[n];
+                scan.CurrentOrder.GetData(ids, 0, 0, n);
+                Assert.AreEqual(256, ids[0]);
+                Assert.AreEqual((fill ? 0 : 512) + (exact ? 1 : 0), ids[1]);
+                yield return null;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator CompletedExactJobCannotPublishAfterAnOptOut()
+        {
+            using var scan = new LiveScan(false, true, true, true);
+            var active = scan.Renderer;
+            active.ConfigureLiveQuality(true, true);
+            scan.Tick(320, draw: false, mix: false);
+            scan.Join();
+            // The thread has returned, but the result has not been consumed.
+            active.ConfigureLiveQuality(false, false);
+            scan.Tick(320, draw: false, mix: false);
+            Assert.IsFalse(active.HasOrder);
+            Assert.IsFalse(active.UsingExactDistance);
+            Assert.Zero(active.FilledVisibleCount);
+            Assert.Zero(active.ExactScratchBytes);
+            scan.Join();
+            yield return null;
+            scan.Tick(320, draw: false, mix: false);
+            Assert.AreEqual(65, active.SubmittedCount);
+            Assert.IsFalse(active.UsingExactDistance);
+            Assert.Zero(active.FilledVisibleCount);
+        }
+
+        [UnityTest]
+        public IEnumerator DisablingQualityRetiresBothTaggedAndPlainBlendParents()
+        {
+            foreach (bool originals in new[] { false, true })
+            {
+                using var scan = new LiveScan(originals: originals);
+                scan.Refine = true;
+                var active = scan.Renderer;
+                active.ConfigureLiveQuality(true, true);
+                int target = originals ? 320 : 20;
+                if (originals) yield return StartOriginalUpgrade(scan);
+                else
+                {
+                    scan.Tick(4);
+                    scan.Join();
+                    yield return null;
+                    scan.Tick(4);
+                    yield return null;
+                    scan.Tick(20);
+                    scan.Join();
+                    yield return null;
+                    scan.Tick(20);
+                }
+                Assert.IsTrue(active.UsingExactDistance);
+                Assert.AreEqual(originals ? 64 : 4, active.AdditionalProxies);
+                Assert.LessOrEqual(active.SubmittedCount, target);
+                yield return null;
+                active.ConfigureLiveQuality(false, false);
+                scan.Tick(target, draw: false, mix: false);
+                Assert.Zero(active.AdditionalProxies);
+                // The old clean GPU list can still cover this pose until
+                // replacement. Its reported mode must describe that list.
+                Assert.AreEqual(originals ? 256 : 16, active.SubmittedCount);
+                Assert.IsTrue(active.UsingExactDistance);
+                scan.Join();
+                yield return null;
+                scan.Tick(target, draw: false, mix: false);
+                Assert.IsFalse(active.UsingExactDistance);
+                Assert.Zero(active.ExactScratchBytes);
+                if (originals) CleanOriginals(scan);
+                else Assert.AreEqual(16, active.SubmittedCount);
+                yield return null;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ProtectedViewsCannotReuseAnExactLiveOrder()
+        {
+            using var scan = new LiveScan(true);
+            scan.Refine = true;
+            var active = scan.Renderer;
+            active.ConfigureLiveQuality(true, true);
+            scan.Tick(24, draw: false, mix: false);
+            scan.Join();
+            yield return null;
+            scan.Tick(24, draw: false, mix: false);
+            Assert.IsTrue(active.UsingExactDistance);
+            active.AllowDetailViews = true;
+            scan.Tick(24, draw: false, mix: false);
+            Assert.IsFalse(active.UsingExactDistance);
+            scan.Join();
+            for (int i = 0; i < 4 && !active.UsingDetailView; ++i)
+            {
+                yield return null;
+                scan.Tick(24, draw: false, mix: false);
+                scan.JoinIfPending();
+                scan.JoinIfPending("reserve");
+            }
+            Assert.IsTrue(active.UsingDetailView);
+            Assert.IsFalse(active.UsingExactDistance);
+            Assert.Zero(active.ExactScratchBytes);
+            Assert.Zero(active.FilledVisibleCount);
+        }
+
+        [UnityTest]
+        public IEnumerator PortalPairDropsThePreviousQualityAndUsesTheOrdinaryOrder()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            active.ConfigureLiveQuality(true, true);
+            yield return StartOriginalUpgrade(scan);
+            Assert.IsTrue(active.UsingExactDistance);
+            var eyes = new Camera[2];
+            try
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Live quality portal").AddComponent<Camera>();
+                    eye.CopyFrom(scan.Eye);
+                    eye.enabled = false;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.targetTexture = new RenderTexture(scan.Eye.targetTexture.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                scan.Tick(320, draw: false, portals: eyes);
+                Assert.IsFalse(active.UsingExactDistance);
+                Assert.Zero(active.AdditionalProxies);
+                scan.Join();
+                yield return null;
+                scan.Tick(320, draw: false, portals: eyes);
+                Assert.Zero(active.ExactScratchBytes);
+                Assert.Zero(active.FilledVisibleCount);
+                CleanOriginals(scan);
+            }
+            finally
+            {
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    var copy = eye.targetTexture;
+                    eye.targetTexture = null;
+                    if (copy && copy != scan.Eye.targetTexture) { copy.Release(); Object.Destroy(copy); }
+                    Object.Destroy(eye.gameObject);
+                }
+            }
+        }
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator JoiningAScanGroupRetiresAnExactSoloOrderAndItsScratch()
+        {
+            using var first = new LiveScan(originals: true);
+            using var second = new LiveScan(originals: true, paged: true);
+            var active = first.Renderer;
+            first.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                LoadWriter(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), QuestScanGroup.RequiredEntries(640)));
+            active.Projection.Enabled = true;
+            active.ConfigureLiveQuality(true, true);
+            yield return StartOriginalUpgrade(first);
+            Assert.IsTrue(active.UsingExactDistance);
+            Assert.IsTrue(QuestScanGroup.TryBind(new[] { active, second.Renderer }, 640, out var group));
+            using (group)
+            {
+                Assert.IsFalse(active.UsingExactDistance);
+                Assert.Zero(active.AdditionalProxies);
+                for (int n = 0; n < 8; ++n)
+                {
+                    second.Tick(320, alternate: first.Eye);
+                    first.Tick(320);
+                    if (group.QueuedInFrame(Time.frameCount)) break;
+                    first.JoinIfPending();
+                    second.JoinIfPending();
+                    yield return null;
+                }
+                Assert.IsTrue(group.QueuedInFrame(Time.frameCount), group.Status.ToString());
+                Assert.AreEqual(512, group.Count);
+                Assert.Zero(active.FilledVisibleCount);
+                Assert.IsFalse(active.UsingExactDistance);
+                Assert.Zero(active.ExactScratchBytes);
+            }
+            yield return null;
+            first.Tick(320, draw: false, mix: false);
+            first.Join();
+            yield return null;
+            first.Tick(320, draw: false, mix: false);
+            Assert.IsTrue(active.UsingExactDistance);
+        }
+#endif
+
+        [UnityTest]
+        public IEnumerator DisposalRetiresAnUnpublishedExactWorker()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            var selection = scan.Member<QuestSplatSelection>("selection");
+            active.ConfigureLiveQuality(true, true);
+            scan.Tick(64, draw: false);
+            active.Dispose();
+            scan.JoinIfPending();
+            for (int i = 0; i < 8 && selection.ExactScratchBytes != 0; ++i) yield return null;
+            Assert.IsFalse(active.Ready);
+            Assert.IsFalse(active.UsingExactDistance);
+            Assert.Zero(active.ExactScratchBytes);
+            Assert.Zero(selection.ExactScratchBytes);
         }
 
         [UnityTest]

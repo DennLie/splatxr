@@ -476,10 +476,16 @@ namespace SplatXR
                 if (n < MaxGroups) ++n;
             }
 
+            internal void CompleteExact() => Finished = true;
+
             // After culling, before the histogram prefix pass. capacity is the
             // existing order length, additionally capped for any downstream
             // expansion. No growth and no displacement of the base selection.
-            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] buckets, bool refined = false)
+            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] buckets, bool refined = false) =>
+                FinishLive(count, capacity, folded, buckets, refined, null);
+
+            internal int FinishLive(int count, int capacity, in Matrix4x4 folded, int[] buckets, bool refined,
+                QuestSplatSelection.DepthRadix depth)
             {
                 int room = Math.Min(MaxExtra, Math.Min(capacity, cap) - count);
                 int s = 0, l = 0, n = 0;
@@ -524,7 +530,13 @@ namespace SplatXR
                         float y = folded.m10 * p.x + folded.m11 * p.y + folded.m12 * p.z + folded.m13;
                         float z = folded.m20 * p.x + folded.m21 * p.y + folded.m22 * p.z + folded.m23;
                         float squared = x * x + y * y + z * z;
-                        if (refined)
+                        if (depth != null)
+                        {
+                            Positions[extras] = chosen[j].At + 4 * (i - g.OldBase);
+                            depth.Add(count + extras, i, squared);
+                            ++extras;
+                        }
+                        else if (refined)
                         {
                             Positions[extras] = QuestSplatSelection.RecordKey(squared,
                                 QuestSplatSelection.FirstTag + extras, extras, extraKeys, buckets);

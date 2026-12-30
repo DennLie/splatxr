@@ -41,6 +41,10 @@ namespace SplatXR
         public bool questPreciseRoomSort;
         [Tooltip("With Precise Room Sort, use two passes on live lists to reduce flicker while moving. Costs extra CPU time. Scan groups and scenes above 16,777,136 entries including proxies keep the single pass.")]
         public bool questRefineRoomSort;
+        [Tooltip("Experimental. Sort positive float distances exactly in three CPU passes. Requires Precise and Refine Room Sort on an eligible single live scan. The extra sorter uses about 4.8 MiB at 300k, excluding output IDs.")]
+        public bool questExactDistance;
+        [Tooltip("Experimental. Spend slots freed by frustum rejection on complete visible LoD cells near the center. Requires stabilized count-only sorting on a single packed scan. Can increase draw cost.")]
+        public bool questFillVisible;
         [Tooltip("With baked LoD, shorten the minimum sort interval to 20 ms during turns if it is longer. Anticipate also prepares extra detail ahead of sustained rotation. This can increase CPU and GPU load.")]
         public QuestTurnMode questTurnMode;
         [Min(0), Tooltip("Extra space outside the eye frusta in world units, to tolerate head motion.")]
@@ -153,6 +157,9 @@ namespace SplatXR
         public int QuestProxyCount => ActiveRenderer?.ProxyCount ?? 0;
         public int QuestBlendingGroups => ActiveRenderer?.BlendingGroups ?? 0;
         public int QuestAdditionalProxies => ActiveRenderer?.AdditionalProxies ?? 0;
+        public bool QuestUsesExactDistance => ActiveRenderer?.UsingExactDistance ?? false;
+        public int QuestFilledVisibleCount => ActiveRenderer?.FilledVisibleCount ?? 0;
+        public int QuestExactScratchBytes => ActiveRenderer?.ExactScratchBytes ?? 0;
         // A prepared view reports the baker's stereo reference estimate. It is
         // independent of the current render scale, gaze and screen resolution.
         public bool QuestUsesPreparedDetail => ActiveRenderer?.UsingDetailView ?? false;
@@ -495,6 +502,7 @@ namespace SplatXR
         internal void DrawQuest(QuestSplatRenderer target, Camera camera, Material source, Camera left, Camera right,
             bool prepareHidden = false)
         {
+            target.ConfigureLiveQuality(questFillVisible && !questUsePortalPair, questExactDistance && !questUsePortalPair);
             bool submit = meshRenderer.enabled && !meshRenderer.forceRenderingOff;
             if (!submit && !prepareHidden) return;
             // A grab or a tracked target can move between the signal update

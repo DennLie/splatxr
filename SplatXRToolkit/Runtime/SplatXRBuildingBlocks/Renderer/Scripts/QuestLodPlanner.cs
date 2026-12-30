@@ -11,6 +11,7 @@ namespace SplatXR
         public bool PrioritizeLocalDetail;
         public bool StabilizeLod;
         public bool SkipPixelEstimate;
+        internal bool FillVisible, ExactDistance;
         // Independent, offline views cannot retain the previous camera's levels.
         public bool ResetHistory;
         // A cancelled expansion must not feed its unused levels to a new view.
@@ -83,6 +84,18 @@ namespace SplatXR
                 priority *= 1f - view.PeripheralReduction * (t * t * (3f - 2f * t));
             }
             return priority;
+        }
+
+        // Squared tangent of the center direction, relative to the image
+        // midpoint. The existing base plan already accounts for cell extent.
+        internal float CenterDistance2(Vector3 center, float near)
+        {
+            if (maxAxis == 0f) return float.MaxValue;
+            float w = clip.m30 * center.x + clip.m31 * center.y + clip.m32 * center.z + clip.m33;
+            if (!(w > near)) return float.MaxValue;
+            float x = (clip.m00 * center.x + clip.m01 * center.y + clip.m02 * center.z + clip.m03) / fx;
+            float y = (clip.m10 * center.x + clip.m11 * center.y + clip.m12 * center.z + clip.m13) / fy;
+            return (x * x + y * y) / (w * w);
         }
 
         // A count-only view needs neither clip Z nor the projected pixel bounds.
@@ -173,7 +186,8 @@ namespace SplatXR
         {
             // Levels are -1..3. Pack both to reuse the existing storage
             // for a pending-cell link during count-only refinement.
-            public short Level;
+            public sbyte Level;
+            public byte Supplemental; // bit 0 current, bit 1 previous. Base decisions stay independent.
             public sbyte Previous;
             public byte PendingEyes;
             public int Next;
@@ -206,9 +220,13 @@ namespace SplatXR
         private Bounds[] centerBounds;
         private Matrix4x4 toWorld;
 
-        // Includes all planned ranges before individual frustum and crop tests.
+        // Includes all base ranges before individual frustum and crop tests.
+        // After a rejection, supplemental steps can use the remaining slots.
         // May exceed the requested budget when even the coarsest level is too large.
         public int PlannedCount => total;
+        // Edge rejection can free a whole upgrade. Size the fill pass for
+        // block-visible originals only, independent of prior sort capacity.
+        internal int FillCapacity => Math.Min(fullCount, view.SplatBudget);
         public float EstimatedPixels => (float)pixels;
         public bool OverBudget => (view.SplatBudget > 0 && total > view.SplatBudget) ||
             (view.PixelBudget > 0 && pixels > view.PixelBudget);
@@ -240,23 +258,37 @@ namespace SplatXR
         }
 
         private sbyte[] beforePulse;
+        // A newly enabled fill starts at full admission, even when the
+        // camera already owns a stable base plan. Save the input for pulses.
+        private bool previousFill, pulseFill;
 
         // Replay the inputs, not the result of the last refinement. A second
         // retention bonus on its output can change a budget-limited selection.
         internal void SavePulseHistory()
         {
+            pulseFill = previousFill;
             beforePulse ??= new sbyte[choices.Length];
-            for (int i = 0; i < choices.Length; ++i) beforePulse[i] = choices[i].Previous;
+            for (int i = 0; i < choices.Length; ++i)
+                beforePulse[i] = (sbyte)(((choices[i].Previous + 1) << 1) | (choices[i].Supplemental >> 1));
         }
 
         internal void RestorePulseHistory()
         {
-            for (int i = 0; i < choices.Length; ++i) choices[i].Level = beforePulse[i];
+            view.FillVisible = pulseFill;
+            for (int i = 0; i < choices.Length; ++i)
+            {
+                choices[i].Level = (sbyte)((beforePulse[i] >> 1) - 1);
+                choices[i].Supplemental = (byte)(beforePulse[i] & 1);
+            }
         }
 
         private void ResetLevels()
         {
-            for (int i = 0; i < choices.Length; ++i) choices[i].Level = -1;
+            for (int i = 0; i < choices.Length; ++i)
+            {
+                choices[i].Level = -1;
+                choices[i].Supplemental = 0;
+            }
         }
 
         public void Begin(QuestLodView view, Matrix4x4 matrix, Bounds[] centers = null)
@@ -266,6 +298,7 @@ namespace SplatXR
             centerBounds = centers;
             toWorld = matrix;
             bool policyChanged = this.view.StabilizeLod != view.StabilizeLod;
+            if (!view.DiscardLastLevels) previousFill = this.view.FillVisible;
             this.view = view;
             // A pixel limit must always see the full stereo cost, including
             // when the limit is enabled between successive sorts.
@@ -275,7 +308,11 @@ namespace SplatXR
             if (view.ResetHistory || policyChanged || nextDetail != detail) ResetLevels();
             else if (view.DiscardLastLevels)
             {
-                for (int i = 0; i < choices.Length; ++i) choices[i].Level = choices[i].Previous;
+                for (int i = 0; i < choices.Length; ++i)
+                {
+                    choices[i].Level = choices[i].Previous;
+                    choices[i].Supplemental >>= 1;
+                }
             }
             detail = nextDetail;
             scaleSquared = (matrix.GetColumn(0).sqrMagnitude + matrix.GetColumn(1).sqrMagnitude +
@@ -288,7 +325,8 @@ namespace SplatXR
         public void Consider(int i, Bounds bounds, Matrix4x4 matrix, bool left, bool right)
         {
             ref Choice choice = ref choices[i];
-            choice.Previous = (sbyte)choice.Level;
+            choice.Previous = choice.Level;
+            choice.Supplemental = (byte)((choice.Supplemental & 1) << 1);
             choice.PendingEyes = 0;
             choice.Level = -1;
             if (!left && !right) return;
@@ -296,7 +334,7 @@ namespace SplatXR
             float extent = bounds.extents.magnitude * scale;
             var cell = cells[i];
             bool unlimited = (view.SplatBudget <= 0 || view.SplatBudget >= originalCount) && view.PixelBudget <= 0;
-            choice.Level = (short)(unlimited ? 0 : 3);
+            choice.Level = (sbyte)(unlimited ? 0 : 3);
             if (view.SkipPixelEstimate)
             {
                 float l = left ? view.Left.ProjectPriority(center, extent, view) : 0f;
@@ -414,7 +452,7 @@ namespace SplatXR
                     if (view.PixelBudget > 0 && cost > view.PixelBudget && cost >= pixels) continue;
                     total = next;
                     pixels = cost;
-                    choice.Level = (short)finer;
+                    choice.Level = (sbyte)finer;
                     break;
                 }
                 // Only the root changed. Replace it with its next refinement
@@ -494,9 +532,63 @@ namespace SplatXR
             return true;
         }
 
+        // Refine has drained the base heap. Use its links and heap again for
+        // one independently retained step on complete, fully visible cells.
+        internal void OfferVisible(int i)
+        {
+            ref Choice c = ref choices[i];
+            int old = c.Level;
+            if (old <= 0 || cells[i].Count != 256) return;
+            float score = Score(i);
+            if (!(score > 0f)) return;
+
+            Vector3 p = toWorld.MultiplyPoint3x4(centerBounds[i].center);
+            float r2 = Math.Min(view.Left.CenterDistance2(p, view.Near), view.Right.CenterDistance2(p, view.Near));
+            // Smoothly taper only the spare budget between 15 and 35 degrees.
+            const float inner = .07179677f, outer = .4902906f;
+            float t = Mathf.Clamp01((outer - r2) / (outer - inner));
+            score *= 1f + 11f * t * t * (3f - 2f * t);
+            if (old == 1) score *= 1.8f; // favor real samples over an intermediate proxy step
+
+            // Score already retains a step from a finer base level. Retain the
+            // supplemental level separately so it cannot bias the next base plan.
+            bool retained = c.Previous == old && (c.Supplemental & 2) != 0;
+            if (retained) score *= 2.15f;
+            // Leave two 192-slot steps of admission hysteresis on a running
+            // view. Restore existing detail up to the cap, fill reset views fully.
+            c.Next = 3 * cells[i].Size(old) + (!previousFill || retained || c.Previous < old ? 0 : 384);
+            heap[heapCount++] = new Step { Cell = i, Score = score };
+        }
+
+        internal int PromoteVisible(int room)
+        {
+            int before = room;
+            Heapify();
+            while (heapCount > 0 && room >= 12)
+            {
+                int i = heap[0].Cell;
+                ref Choice c = ref choices[i];
+                if (c.Next > room)
+                {
+                    // Monotone room and only three step costs with two thresholds.
+                    int keep = 0;
+                    for (int j = 1; j < heapCount; ++j)
+                        if (choices[heap[j].Cell].Next <= room) heap[keep++] = heap[j];
+                    heapCount = keep;
+                    Heapify();
+                    continue;
+                }
+                room -= 3 * cells[i].Size(c.Level);
+                c.Supplemental |= 1;
+                if (--heapCount > 0) SiftDown(0, heap[heapCount]);
+            }
+            heapCount = 0;
+            return before - room;
+        }
+
         public bool Range(int index, out int start, out int count, out bool proxy)
         {
-            int level = choices[index].Level;
+            int level = choices[index].Level - (choices[index].Supplemental & 1);
             proxy = level > 0;
             if (level < 0)
             {

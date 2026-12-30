@@ -287,7 +287,15 @@ namespace SplatXR
                 }
             }
 
-            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] histogram, int[] packed)
+            // Exact IDs already carry the flags. Reuse the temporary tag table
+            // for first-child positions in the stable depth merge instead.
+            internal int[] DepthSplits => markers;
+
+            internal int Finish(int count, int capacity, in Matrix4x4 folded, int[] histogram, int[] packed) =>
+                FinishLive(count, capacity, folded, histogram, packed, null);
+
+            internal int FinishLive(int count, int capacity, in Matrix4x4 folded, int[] histogram, int[] packed,
+                QuestSplatSelection.DepthRadix depth)
             {
                 if (!detached && spare == null && count > 0 && cap >= 20 && cap <= 400000)
                     spare = new int[Math.Min(cap, originals)];
@@ -310,10 +318,22 @@ namespace SplatXR
                         float x = folded.m00 * p.x + folded.m01 * p.y + folded.m02 * p.z + folded.m03;
                         float y = folded.m10 * p.x + folded.m11 * p.y + folded.m12 * p.z + folded.m13;
                         float z = folded.m20 * p.x + folded.m21 * p.y + folded.m22 * p.z + folded.m23;
+                        if (depth != null)
+                        {
+                            markers[extras] = c.Start + 4 * (i - first);
+                            depth.Add(count + extras, parent | i, x*x + y*y + z*z);
+                            ++extras;
+                            continue;
+                        }
                         parentKey[extras] = QuestSplatSelection.RecordKey(x*x + y*y + z*z,
                             FirstTag + tag, extras, parentLow, histogram);
                         ++extras;
                         markers[tag++] = parent | i;
+                    }
+                    if (depth != null)
+                    {
+                        depth.Tag(c.Start, c.Count, cohort);
+                        continue;
                     }
                     for (int i = c.Start; i < c.Start + c.Count; ++i)
                     {

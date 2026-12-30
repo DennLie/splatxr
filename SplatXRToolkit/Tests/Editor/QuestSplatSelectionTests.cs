@@ -20,6 +20,201 @@ namespace SplatXR.Tests
                 Assert.That(selection.Order[i], Is.EqualTo(expected[i]), $"Draw slot {i}");
         }
 
+        // The large crossing cell wins the first 256 slots. Only one
+        // original in it survives the plane; the central cell costs 64.
+        private static QuestSplatSelection NewVisiblePair(out QuestLodView view)
+        {
+            var cells = new[] { new QuestLodCell(0, 256, 0), new QuestLodCell(256, 256, 84) };
+            var points = new Vector3[680];
+            for (int i = 0; i < points.Length; ++i)
+            {
+                bool center = i < 256 || (i >= 512 && i < 596);
+                int local = i < 512 ? i % 256 : (i - 512) % 84;
+                points[i] = center
+                    ? new Vector3((local & 1) == 0 ? -.04f : .04f, 0, local == 1 ? 2.00000024f : 2f)
+                    : new Vector3(local == 0 ? .2f : 30f, 0, 2f);
+            }
+            var vp = new Matrix4x4 { m00 = 1, m11 = 1, m32 = 1 };
+            view = new QuestLodView
+            {
+                SplatBudget = 320, StabilizeLod = true, SkipPixelEstimate = true,
+                Near = .05f, Far = 100, HalfSize = new Vector2(320, 320),
+                Left = new QuestLodEye(vp, Matrix4x4.identity), Right = new QuestLodEye(vp, Matrix4x4.identity)
+            };
+            return new QuestSplatSelection(points, new float[points.Length], 512, cells, new Vector4[2], null, false);
+        }
+
+        private static int VisiblePair(QuestSplatSelection s, QuestLodView view,
+            bool precise = true, bool refine = true, bool crop = false)
+        {
+            var left = new[] { new Plane(new Vector3(-1, 0, 0), 1f) };
+            var right = new[] { new Plane(new Vector3(-1, 0, 0), 1.03f) };
+            return s.Select(Matrix4x4.identity, default, left, right, 0, crop,
+                new Vector3(-100, -100, -100), new Vector3(100, 100, 100),
+                Quaternion.identity, view, precise, 1, null, refine);
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        public void VisibleCellsAndExactDistanceAreIndependent(bool fill, bool exact)
+        {
+            var s = NewVisiblePair(out var v);
+            v.FillVisible = fill;
+            v.ExactDistance = exact;
+            int n = VisiblePair(s, v);
+            Assert.AreEqual(fill ? 257 : 65, n);
+            Assert.AreEqual(fill ? 192 : 0, s.FilledVisibleCount);
+            Assert.AreEqual(fill ? 0 : 64, s.ProxyCount);
+            Assert.AreEqual(exact, s.UsedExactDistance);
+            Assert.AreEqual(exact ? 36864 + 512 * 16 : 0, s.ExactScratchBytes);
+            int start = fill ? 0 : 512;
+            Assert.AreEqual(256, s.Order[0]);
+            Assert.AreEqual(start + (exact ? 1 : 0), s.Order[1]);
+            Assert.AreEqual(start + (exact ? 0 : 1), s.Order[2]);
+            for (int i = 3; i < n; ++i) Assert.AreEqual(start + i - 1, s.Order[i]);
+            var parked = s.ExchangeOrder(null);
+            Assert.IsFalse(s.UsedExactDistance);
+            Assert.Zero(s.FilledVisibleCount);
+            Assert.AreEqual(n, VisiblePair(s, v));
+            for (int i = 0; i < n; ++i) Assert.AreEqual(parked[i], s.Order[i]);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ColdFillDoesNotDependOnExactSortCapacity(bool exact)
+        {
+            // 191 original cells and four 64-proxy cells total 49,152.
+            // Culling a single original frees the last slot for one upgrade.
+            const int n = 195, budget = 49152 + 191;
+            var cells = new QuestLodCell[n];
+            var points = new Vector3[n * 340];
+            for (int i = 0; i < n; ++i) cells[i] = new QuestLodCell(i * 256, 256, i * 84);
+            for (int i = 0; i < points.Length; ++i)
+                points[i] = new Vector3((i & 1) == 0 ? -.04f : .04f, 0, 2f);
+            points[0].x = 1.1f;
+            var s = new QuestSplatSelection(points, new float[points.Length], n * 256,
+                cells, new Vector4[n], null, false);
+            var eye = new QuestLodEye(new Matrix4x4 { m00 = 1, m11 = 1, m32 = 1 }, Matrix4x4.identity);
+            var v = new QuestLodView
+            {
+                SplatBudget = budget, StabilizeLod = true, SkipPixelEstimate = true,
+                FillVisible = true, ExactDistance = exact, Near = .05f, Far = 100,
+                Left = eye, Right = eye, HalfSize = new Vector2(320, 320)
+            };
+            Assert.AreEqual(budget, VisiblePair(s, v));
+            Assert.AreEqual(192, s.FilledVisibleCount);
+            Assert.AreEqual(192, s.ProxyCount);
+            Assert.AreEqual(exact, s.UsedExactDistance);
+        }
+
+        [Test]
+        public void FirstFillAfterLiveOptInIsNotBlockedByAdmissionHysteresis()
+        {
+            var s = NewVisiblePair(out var v);
+            Assert.AreEqual(65, VisiblePair(s, v));
+            v.FillVisible = true;
+            Assert.AreEqual(257, VisiblePair(s, v));
+            s.SavePulseHistory();
+            var moved = v;
+            moved.SplatBudget = 64;
+            VisiblePair(s, moved);
+            s.RestorePulseHistory();
+            Assert.AreEqual(257, VisiblePair(s, v));
+            v.FillVisible = false;
+            Assert.AreEqual(65, VisiblePair(s, v));
+            v.DiscardLastLevels = true;
+            v.FillVisible = true;
+            Assert.AreEqual(257, VisiblePair(s, v));
+        }
+
+        [Test]
+        public void LiveQualityRechecksEveryGuardAndReturnsToTheLegacyLayout()
+        {
+            var s = NewVisiblePair(out var v);
+            v.ExactDistance = v.FillVisible = true;
+            Assert.AreEqual(257, VisiblePair(s, v));
+            Assert.AreEqual(257, VisiblePair(s, v, refine: false));
+            Assert.IsFalse(s.UsedExactDistance);
+            Assert.Zero(s.ExactScratchBytes);
+            Assert.AreEqual(192, s.FilledVisibleCount);
+            for (int mode = 0; mode < 6; ++mode)
+            {
+                var guarded = v;
+                guarded.ResetHistory = true;
+                if (mode == 0) guarded.PixelBudget = 10000000;
+                if (mode == 1) guarded.StabilizeLod = false;
+                if (mode == 2) guarded.SkipPixelEstimate = false;
+                if (mode == 3) guarded.SplatBudget = 0;
+                int n = VisiblePair(s, guarded, precise: mode != 4, crop: mode == 5);
+                Assert.IsFalse(s.UsedExactDistance);
+                Assert.Zero(s.FilledVisibleCount);
+                Assert.Zero(s.ExactScratchBytes);
+                int[] expected = s.Order.AsSpan(0, n).ToArray();
+                guarded.FillVisible = guarded.ExactDistance = false;
+                Assert.AreEqual(n, VisiblePair(s, guarded, precise: mode != 4, crop: mode == 5));
+                for (int i = 0; i < n; ++i) Assert.AreEqual(expected[i], s.Order[i]);
+            }
+        }
+
+        [Test]
+        public void SupplementalHistoryReplaysAndExactScratchCanBeRetiredAfterJoining()
+        {
+            var s = NewVisiblePair(out var v);
+            v.FillVisible = v.ExactDistance = true;
+            int count = VisiblePair(s, v);
+            Assert.AreEqual(257, count);
+            int[] accepted = s.Order.AsSpan(0, count).ToArray();
+            s.SavePulseHistory();
+            var pulse = v;
+            pulse.SplatBudget = 64;
+            Assert.LessOrEqual(VisiblePair(s, pulse), 64);
+            s.RestorePulseHistory();
+            Assert.AreEqual(count, VisiblePair(s, v));
+            v.DiscardLastLevels = true;
+            Assert.AreEqual(count, VisiblePair(s, v));
+            s.ReleaseExactScratch();
+            Assert.IsFalse(s.UsedExactDistance);
+            Assert.Zero(s.ExactScratchBytes);
+            for (int i = 0; i < count; ++i) Assert.AreEqual(accepted[i], s.Order[i]);
+        }
+
+        [Test]
+        public void LiveQualityFieldsAreSeparateSerializedOptIns()
+        {
+            var owner = new GameObject("Live quality defaults");
+            owner.SetActive(false);
+            try
+            {
+                var renderer = owner.AddComponent<BaseRendererSplatXR>();
+                var serialized = new UnityEditor.SerializedObject(renderer);
+                var fill = serialized.FindProperty("questFillVisible");
+                var exact = serialized.FindProperty("questExactDistance");
+                Assert.IsNotNull(fill);
+                Assert.IsNotNull(exact);
+                Assert.IsFalse(fill.boolValue || exact.boolValue);
+                exact.boolValue = true;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                Assert.IsTrue(renderer.questExactDistance);
+                Assert.IsFalse(renderer.questFillVisible);
+                Assert.IsFalse(renderer.QuestUsesExactDistance);
+                Assert.Zero(renderer.QuestFilledVisibleCount);
+                Assert.Zero(renderer.QuestExactScratchBytes);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(owner); }
+        }
+
+        [Test]
+        public void LiveQualityKeepsTheOriginalCallSignatures()
+        {
+            var select = typeof(QuestSplatSelection).GetMethod("Select").GetParameters();
+            var render = typeof(QuestSplatRenderer).GetMethod("Render").GetParameters();
+            Assert.AreEqual(15, select.Length);
+            Assert.AreEqual("cascade", select[select.Length - 1].Name);
+            Assert.AreEqual("blendOriginals", render[render.Length - 1].Name);
+        }
+
         [TestCase(31, false)]
         [TestCase(32, true)]
         [TestCase(33, false)]

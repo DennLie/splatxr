@@ -55,6 +55,7 @@ namespace SplatXR
                     owner.BeginOrderFrame();
                     owner.StopBlend();
                 }
+                owner.SetLiveQuality(default, false);
                 Group = group;
                 owner.groupSlot = this;
                 DetachPass();
@@ -82,7 +83,7 @@ namespace SplatXR
             // job may mutate Order. Never read a worker's arrays from Offer.
             internal void Publish(int[] ids, bool joined)
             {
-                if (owner.cascading || owner.taggedOrder)
+                if (owner.cascading || owner.taggedOrder || owner.publishedView.UsesLiveQuality)
                 {
                     publication = QuestScanOrder.Result.Stale;
                     return;

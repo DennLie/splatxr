@@ -48,16 +48,31 @@ namespace SplatXR
         private readonly int originalCount;
         private int[] candidates;
         private ushort[] keys;
-        private readonly int[] buckets = new int[1 << 16];
+        private int[] buckets = Array.Empty<int>();
+        private DepthRadix depth;
+        internal bool CanSortExact => centers.Length > 0 && centers.Length <= FirstTag;
+        // Only inspect after joining the worker, before detaching its output.
+        internal bool UsedExactDistance { get; private set; }
+        internal int FilledVisibleCount { get; private set; }
+        internal int ExactScratchBytes => depth?.Bytes ?? 0;
+
+        // Join first. A switch to a different renderer path may not call
+        // Select again. Keep the published prefix and the planner intact.
+        internal void ReleaseExactScratch()
+        {
+            depth = null;
+            UsedExactDistance = false;
+        }
+
         private readonly QuestLodPlanner planner;
         internal Vector3[] Centers => centers;
         internal int Originals => originalCount;
         // Only between joining and rescheduling the matching sort. The
-        // group reuses a single 16-bit scatter. Reject a two-pass snapshot
+        // group reuses a single 16-bit scatter. Reject multi-pass snapshots
         // here so a newly joined group will recapture from the final IDs.
         internal QuestScanOrder.Result CaptureGroup(QuestScanOrder list, QuestScanOrder.Source target,
             ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye) =>
-            refined ? QuestScanOrder.Result.Stale : list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
+            refined || buckets.Length == 0 ? QuestScanOrder.Result.Stale : list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
 
         public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
@@ -105,7 +120,7 @@ namespace SplatXR
             }
             else
             {
-                EnsureCapacity(originalCount);
+                Order = new int[originalCount];
                 blocks = new Bounds[(centers.Length + BlockSize - 1) / BlockSize];
             }
 
@@ -201,6 +216,8 @@ namespace SplatXR
         // supplies that array again. Sorting scratch stays with the selector.
         internal int[] ExchangeOrder(int[] spare)
         {
+            UsedExactDistance = false;
+            FilledVisibleCount = 0;
             var completed = Order;
             Order = spare ?? Array.Empty<int>();
             return completed;
@@ -226,10 +243,21 @@ namespace SplatXR
             return clean;
         }
 
-        // Power-of-two growth keeps small pose changes from allocating every frame.
+        // Keep the existing growth policy outside the opt-in exact path.
         // No copy is needed. The completed prefix is uploaded before the next Select.
         private void EnsureCapacity(int required)
         {
+            if (depth != null)
+            {
+                if (required <= Order.Length && required <= depth.Capacity) return;
+                int slots = 1;
+                if (required > 16384) slots = (required + 16383) & ~16383;
+                else while (slots < required) slots *= 2;
+                slots = Math.Min(slots, originalCount);
+                if (required > Order.Length) Order = new int[slots];
+                depth.Reserve(slots);
+                return;
+            }
             if (required <= Order.Length && required <= keys.Length) return;
             int capacity = 1;
             while (capacity < required && capacity <= originalCount / 2) capacity *= 2;
@@ -246,6 +274,8 @@ namespace SplatXR
             QuestLodBlend.Worker blend = null, bool refineDistance = false,
             QuestLodCascade.Worker cascade = null)
         {
+            UsedExactDistance = false;
+            FilledVisibleCount = 0;
             if (cascade != null && (blend != null || !CanCascade || !preciseDistance || !refineDistance || crop))
                 throw new InvalidOperationException("Unsupported cascade selection.");
             if (nextBlock != blocks.Length)
@@ -257,6 +287,25 @@ namespace SplatXR
             Vector3 cropCenter = (cropMin + cropMax) * 0.5f;
             Vector3 halfSize = (cropMax - cropMin) * 0.5f;
             ProxyCount = 0;
+            refined = refineDistance && preciseDistance && centers.Length <= FirstTag;
+            bool live = planner != null && cull && !crop && preciseDistance &&
+                lodView.SkipPixelEstimate && lodView.PixelBudget <= 0f && lodView.StabilizeLod &&
+                lodView.SplatBudget > 0;
+            lodView.FillVisible &= live && lodView.SplatBudget < originalCount;
+            if (lodView.ExactDistance && live && refined && CanSortExact)
+            {
+                if (depth == null)
+                {
+                    candidates = buckets = Array.Empty<int>();
+                    keys = Array.Empty<ushort>();
+                    depth = new DepthRadix();
+                }
+            }
+            else
+            {
+                depth = null;
+                if (buckets.Length == 0) buckets = new int[1 << 16];
+            }
             if (planner != null)
             {
                 planner.Begin(lodView, localToWorld, centerBounds);
@@ -292,9 +341,10 @@ namespace SplatXR
                 int slack = cascade != null ? QuestLodCascade.MaxExtra : blend != null ? QuestLodBlend.MaxExtra : 0;
                 if (slack > 0 && lodView.SplatBudget > required)
                     required = Math.Min(originalCount, Math.Min(lodView.SplatBudget, required + slack));
+                if (lodView.FillVisible) required = Math.Max(required, planner.FillCapacity);
                 EnsureCapacity(required);
             }
-            else if (Order.Length < originalCount)
+            else
             {
                 // A caller can detach the last order even without a LoD planner.
                 EnsureCapacity(originalCount);
@@ -308,11 +358,30 @@ namespace SplatXR
             bool diagonal = localToWorld.m01 == 0 && localToWorld.m02 == 0 &&
                 localToWorld.m10 == 0 && localToWorld.m12 == 0 &&
                 localToWorld.m20 == 0 && localToWorld.m21 == 0;
-            // A refined order uses a private high byte while sorting. Leave room
-            // for the temporary outgoing proxies at the end of the ID range.
-            refined = refineDistance && preciseDistance && centers.Length <= FirstTag;
-            Array.Clear(buckets, 0, refined ? LowBins + 256 : buckets.Length);
+            if (depth != null) depth.Begin();
+            else Array.Clear(buckets, 0, refined ? LowBins + 256 : buckets.Length);
             int count = 0;
+            int[] visible = null;
+            if (lodView.FillVisible && !planner.OverBudget)
+            {
+                // In the two-pass path candidates[] is idle until scattering.
+                // With a single pass or exact records, Order[] is idle.
+                visible = depth == null && refined ? candidates : Order;
+                int limit = Math.Min(lodView.SplatBudget, Math.Min(Order.Length, depth?.Capacity ?? candidates.Length));
+                int spare = cascade != null ? QuestLodCascade.MaxExtra : blend != null ? QuestLodBlend.MaxExtra : 0;
+                int removed = CaptureEdges(visible);
+                int free = limit - (planner.PlannedCount - removed) - spare;
+                if (removed > 0 && free >= 12)
+                {
+                    for (int b = 0; b < blocks.Length; ++b)
+                    {
+                        ref readonly BlockMasks mark = ref blockMasks[b];
+                        if (mark.Left >= -1 && (mark.Left == 0 || mark.Right == 0))
+                            planner.OfferVisible(b);
+                    }
+                    FilledVisibleCount = planner.PromoteVisible(free);
+                }
+            }
 
             for (int b = 0; b < blocks.Length; ++b)
             {
@@ -322,6 +391,14 @@ namespace SplatXR
                 if (planner != null && !planner.Range(b, out start, out size, out proxy)) continue;
                 int leftMask = planner != null ? blockMasks[b].Left : cull ? leftEye.ClipBlock(blocks[b]) : 0;
                 int rightMask = planner != null ? blockMasks[b].Right : stereo ? rightEye.ClipBlock(blocks[b]) : -1;
+                if (leftMask < -1 && visible != null)
+                {
+                    if (rightMask == size) cascade?.Observe(b, start, size, count);
+                    GatherEdges(visible, -2 - leftMask, rightMask, count, localToWorld, diagonal);
+                    if (proxy) ProxyCount += rightMask;
+                    count += rightMask;
+                    continue;
+                }
                 if (leftMask < 0 && rightMask < 0) continue;
                 bool clip = leftMask != 0 && rightMask != 0;
                 if (clip)
@@ -390,10 +467,18 @@ namespace SplatXR
                 if (proxy) ProxyCount += count - before;
             }
 
-            int capacity = refined ? Math.Min(Order.Length, candidates.Length) : Order.Length;
-            int extra = cascade != null ? cascade.Finish(count, capacity, localToWorld, buckets, Order) :
-                blend?.Finish(count, capacity, localToWorld, buckets, refined) ?? 0;
+            int capacity = refined ? Math.Min(Order.Length, depth?.Capacity ?? candidates.Length) : Order.Length;
+            int extra = cascade != null ? cascade.FinishLive(count, capacity, localToWorld, buckets, Order, depth) :
+                blend?.FinishLive(count, capacity, localToWorld, buckets, refined, depth) ?? 0;
             if (count == 0) return 0;
+            if (depth != null)
+            {
+                depth.Sort(count, extra, Order, cascade?.DepthSplits ?? blend?.Positions, blend != null);
+                if (extra != 0) blend?.CompleteExact();
+                ProxyCount += extra;
+                UsedExactDistance = true;
+                return count + extra;
+            }
             if (refined)
             {
                 SortRefined(count, extra, blend, cascade);
@@ -413,6 +498,68 @@ namespace SplatXR
             return count;
         }
 
+        // Only cells requiring per-splat tests get an entry in the idle
+        // output buffer. Mark.Left <= -2 encodes the start, Right the count.
+        private int CaptureEdges(int[] visible)
+        {
+            int rejects = 0, pos = 0;
+            for (int b = 0; b < blocks.Length; ++b)
+            {
+                ref BlockMasks mark = ref blockMasks[b];
+                int l = mark.Left, r = mark.Right;
+                if (l == 0 || r == 0 || (l < 0 && r < 0)) continue;
+                if (!planner.Range(b, out int start, out int size, out _)) continue;
+                var limits = size >= 16 ? blockMasks : null;
+                if (l > 0 && !leftEye.Prepare(l, limits, b)) { mark.Left = 0; continue; }
+                if (r > 0 && !rightEye.Prepare(r, limits, b)) { mark.Right = 0; continue; }
+                int at = pos;
+                for (int i = start; i < start + size; ++i)
+                {
+                    var p = centers[i];
+                    float radius = radii[i];
+                    if ((l > 0 && leftEye.Intersects(p, radius)) || (r > 0 && rightEye.Intersects(p, radius)))
+                        visible[pos++] = i;
+                }
+                mark.Left = -2 - at;
+                mark.Right = pos - at;
+                rejects += size - mark.Right;
+            }
+            return rejects;
+        }
+
+        private void GatherEdges(int[] visible, int at, int n, int pos, in Matrix4x4 matrix, bool diagonal)
+        {
+            var input = centers;
+            var histogram = buckets;
+            var distances = keys;
+            bool fine = refined;
+            var ids = fine ? Order : candidates;
+            if (diagonal)
+            {
+                float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
+                float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
+                for (int j = at; j < at + n; ++j)
+                {
+                    int id = visible[j];
+                    ref readonly Vector3 p = ref input[id];
+                    float x = sx * p.x + tx;
+                    float y = sy * p.y + ty;
+                    float z = sz * p.z + tz;
+                    GatherRoom(x, y, z, id, pos++, ids, distances, histogram, fine, depth);
+                }
+                return;
+            }
+            for (int j = at; j < at + n; ++j)
+            {
+                int id = visible[j];
+                ref readonly Vector3 p = ref input[id];
+                float x = matrix.m00 * p.x + matrix.m01 * p.y + matrix.m02 * p.z + matrix.m03;
+                float y = matrix.m10 * p.x + matrix.m11 * p.y + matrix.m12 * p.z + matrix.m13;
+                float z = matrix.m20 * p.x + matrix.m21 * p.y + matrix.m22 * p.z + matrix.m23;
+                GatherRoom(x, y, z, id, pos++, ids, distances, histogram, fine, depth);
+            }
+        }
+
         // Preserve the eye union, key rounding and original candidate order
         // for partially clipped ranges with a diagonal transform and no crop.
         private int AddCrossingRange(int start, int end, int pos, in Matrix4x4 matrix, bool left, bool right)
@@ -422,6 +569,7 @@ namespace SplatXR
             var histogram = buckets;
             var distances = keys;
             bool fine = refined;
+            var exact = depth;
             var ids = fine ? Order : candidates;
             var l = leftEye;
             var r = rightEye;
@@ -439,7 +587,7 @@ namespace SplatXR
                     float x = sx * center.x + tx;
                     float y = sy * center.y + ty;
                     float z = sz * center.z + tz;
-                    GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
+                    GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine, exact);
                 }
                 return pos;
             }
@@ -452,7 +600,7 @@ namespace SplatXR
                 float x = sx * center.x + tx;
                 float y = sy * center.y + ty;
                 float z = sz * center.z + tz;
-                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
+                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine, exact);
             }
             return pos;
         }
@@ -465,6 +613,7 @@ namespace SplatXR
             var histogram = buckets;
             var distances = keys;
             bool fine = refined;
+            var exact = depth;
             var ids = fine ? Order : candidates;
             float sx = matrix.m00, sy = matrix.m11, sz = matrix.m22;
             float tx = matrix.m03, ty = matrix.m13, tz = matrix.m23;
@@ -473,7 +622,7 @@ namespace SplatXR
                 for (int i = start; i < end; ++i)
                 {
                     ref readonly Vector3 center = ref input[i];
-                    GatherRoom(center.x + tx, center.y + ty, center.z + tz, i, pos++, ids, distances, histogram, fine);
+                    GatherRoom(center.x + tx, center.y + ty, center.z + tz, i, pos++, ids, distances, histogram, fine, exact);
                 }
                 return;
             }
@@ -483,7 +632,7 @@ namespace SplatXR
                 float x = sx * center.x + tx;
                 float y = sy * center.y + ty;
                 float z = sz * center.z + tz;
-                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine);
+                GatherRoom(x, y, z, i, pos++, ids, distances, histogram, fine, exact);
             }
         }
 
@@ -527,9 +676,14 @@ namespace SplatXR
         // on legacy x86 Mono runtimes with extended intermediates.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void GatherRoom(float x, float y, float z, int id, int pos,
-            int[] ids, ushort[] low, int[] histogram, bool fine)
+            int[] ids, ushort[] low, int[] histogram, bool fine, DepthRadix exact)
         {
             float squared = x * x + y * y + z * z;
+            if (exact != null)
+            {
+                exact.Add(pos, id, squared);
+                return;
+            }
             if (fine)
             {
                 ids[pos] = RecordKey(squared, id, pos, low, histogram);
@@ -606,13 +760,121 @@ namespace SplatXR
         {
             if (preciseDistance)
             {
-                GatherRoom(x, y, z, i, position, refined ? Order : candidates, keys, buckets, refined);
+                GatherRoom(x, y, z, i, position, refined ? Order : candidates, keys, buckets, refined, depth);
                 return;
             }
             ushort key = DistanceKey(x * x + y * y + z * z);
             ++buckets[key];
             keys[position] = key;
             candidates[position] = i;
+        }
+
+        // Exact positive binary32 distances. The output stays one word per
+        // splat because the renderer can park it or size an upload from it.
+        internal sealed class DepthRadix
+        {
+            private struct Entry
+            {
+                internal int Key, Id;
+            }
+
+            private readonly int[] low = new int[512], mid = new int[512], high = new int[8192];
+            private Entry[] records = Array.Empty<Entry>(), scratch = Array.Empty<Entry>();
+            internal int Capacity => records.Length;
+            internal int Bytes => 16 * Capacity + 4 * (low.Length + mid.Length + high.Length);
+
+            internal void Reserve(int capacity)
+            {
+                if (capacity <= records.Length) return;
+                records = new Entry[capacity];
+                scratch = new Entry[capacity];
+            }
+
+            internal void Begin()
+            {
+                Array.Clear(low, 0, low.Length);
+                Array.Clear(mid, 0, mid.Length);
+                Array.Clear(high, 0, high.Length);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void Add(int slot, int id, float squared)
+            {
+                int key = new FloatBits { Value = squared }.Bits & int.MaxValue;
+                ++low[key & 511];
+                ++mid[(key >> 9) & 511];
+                ++high[key >> 18];
+                records[slot] = new Entry { Key = key, Id = id };
+            }
+
+            internal void Tag(int start, int count, int cohort)
+            {
+                for (int i = start; i < start + count; ++i) records[i].Id |= cohort;
+            }
+
+            // Parents occupy the reserved tail of records. Merge them before
+            // their four children in the first scatter, including equal keys.
+            // Legacy blend slots hold first the split, then the original ID,
+            // finally its destination. Cascade words retain all drawing flags.
+            internal void Sort(int count, int extra, int[] order, int[] splits, bool trackSlots)
+            {
+                int[] l = low, m = mid, h = high;
+                Entry[] a = records, b = scratch;
+                int n = count + extra;
+                Prefix(l, 0, l.Length);
+                Prefix(m, 0, m.Length);
+                Prefix(h, 0, h.Length);
+
+                int i = 0;
+                for (int e = 0; e < extra; ++e)
+                {
+                    int stop = splits[e];
+                    for (; i < stop; ++i)
+                    {
+                        Entry item = a[i];
+                        b[l[item.Key & 511]++] = item;
+                    }
+                    Entry parent = a[count + e];
+                    if (trackSlots)
+                    {
+                        splits[e] = parent.Id;
+                        parent.Id = ~e;
+                    }
+                    b[l[parent.Key & 511]++] = parent;
+                }
+                for (; i < count; ++i)
+                {
+                    Entry item = a[i];
+                    b[l[item.Key & 511]++] = item;
+                }
+                for (i = 0; i < n; ++i)
+                {
+                    Entry item = b[i];
+                    a[m[(item.Key >> 9) & 511]++] = item;
+                }
+                if (!trackSlots || extra == 0)
+                {
+                    for (i = 0; i < n; ++i)
+                    {
+                        Entry item = a[i];
+                        order[h[item.Key >> 18]++] = item.Id;
+                    }
+                    return;
+                }
+                for (i = 0; i < n; ++i)
+                {
+                    Entry item = a[i];
+                    int dst = h[item.Key >> 18]++;
+                    int id = item.Id;
+                    if (id < 0)
+                    {
+                        int index = ~id;
+                        id = splits[index];
+                        splits[index] = dst;
+                    }
+                    order[dst] = id;
+                }
+            }
         }
 
         // Also works on Unity profiles without BitConverter.SingleToInt32Bits.

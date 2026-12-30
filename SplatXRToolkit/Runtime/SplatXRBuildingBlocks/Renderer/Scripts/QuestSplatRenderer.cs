@@ -359,6 +359,83 @@ namespace SplatXR
         private int OutgoingCount => cascading ? cascade.Extras : blend.Extras;
         internal int AdditionalProxies => mixEnabled && HasOrder ? OutgoingCount : 0;
 
+        // Requests are sampled into each immutable View. A late worker may
+        // still own its sort arrays after the user has changed either option.
+        private bool requestFillVisible, requestExactDistance;
+        private bool activeFillVisible, activeExactDistance;
+        private int qualityRevision;
+        private bool publishedExactDistance;
+        private int publishedFilledVisibleCount;
+        internal bool UsingExactDistance => Ready && HasOrder && !hideOrder && publishedExactDistance;
+        internal int FilledVisibleCount => Ready && HasOrder && !hideOrder ? publishedFilledVisibleCount : 0;
+        // Byte payload of the exact sorter at the last join, excluding the
+        // ordinary output/parked IDs. The main thread never samples busy arrays.
+        internal int ExactScratchBytes { get; private set; }
+
+        internal void ConfigureLiveQuality(bool fillVisible, bool exactDistance)
+        {
+            requestFillVisible = fillVisible;
+            requestExactDistance = exactDistance;
+            if (!exactDistance && ExactScratchBytes != 0 && pending == null && reserve == null)
+                ReleaseExact();
+        }
+
+        private void ReleaseExact()
+        {
+            selection?.ReleaseExactScratch();
+            ExactScratchBytes = 0;
+        }
+
+        private void SetLiveQuality(in View next, bool solo)
+        {
+            bool changed = activeFillVisible != next.Lod.FillVisible || activeExactDistance != next.Lod.ExactDistance;
+            if (HasOrder && publishedView.UsesLiveQuality &&
+                (changed || publishedView.QualityRevision != qualityRevision))
+            {
+                // While a replacement runs, a clean solo list can still cover
+                // the same scan. Check it on each draw, never as a new result.
+                var previous = next;
+                previous.QualityRevision = publishedView.QualityRevision;
+                previous.Lod.FillVisible = publishedView.Lod.FillVisible;
+                previous.Lod.ExactDistance = publishedView.Lod.ExactDistance;
+                if (!solo || previous.RefineDistance != publishedView.RefineDistance ||
+                    (!publishedView.SameStaticView(previous) && !publishedView.CanCover(previous, 0f)))
+                    ClearOrder();
+            }
+            if (!changed) return;
+            activeFillVisible = next.Lod.FillVisible;
+            activeExactDistance = next.Lod.ExactDistance;
+            qualityRevision = unchecked(qualityRevision + 1);
+            // Do not mutate lastView, reserveView or a worker's scratch here.
+            // Retire secondary IDs and held snapshots before a new policy
+            // could expose them to a protected pass, a group or a portal.
+            hasView = canRestorePulse = false;
+            StopBlend();
+            if (liveView.UsesLiveQuality)
+            {
+                compacted = default;
+                InvalidateWorkerFallback();
+            }
+            if (!activeExactDistance && pending == null && reserve == null) ReleaseExact();
+        }
+
+        private void DisposeLiveQuality()
+        {
+            publishedExactDistance = requestFillVisible = requestExactDistance = false;
+            activeFillVisible = activeExactDistance = false;
+            publishedFilledVisibleCount = ExactScratchBytes = 0;
+            var owner = selection;
+            if (owner == null) return;
+            // A detail worker uses separate storage. A live or reserve worker
+            // keeps exclusive ownership until its task returns, even on failure.
+            var job = reserve ?? (lastView.Detail == null ? pending : null);
+            if (job == null || job.IsCompleted) owner.ReleaseExactScratch();
+            else if (lastView.Lod.ExactDistance)
+                job.ContinueWith(_ => owner.ReleaseExactScratch(),
+                    System.Threading.CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
         private View lastView;
         private double startedAt, displayedAt;
         private QuestTurnTracker turnTracker;
@@ -930,6 +1007,11 @@ namespace SplatXR
             public Motion Motion;
             public float Padding;
             public QuestLodView Lod;
+            public int QualityRevision;
+            public bool UsesLiveQuality => Lod.FillVisible || Lod.ExactDistance;
+            public bool SameQuality(in View other) =>
+                QualityRevision == other.QualityRevision && Lod.FillVisible == other.Lod.FillVisible &&
+                Lod.ExactDistance == other.Lod.ExactDistance;
             public QuestDetailView Detail;
             public PulseHistory History;
 
@@ -967,7 +1049,7 @@ namespace SplatXR
             // Both current frusta have already been checked. Turning in
             // place and cap changes that select the same IDs leave sort keys intact.
             public bool SamePrepared(in View other, bool allowHold, double elapsed) =>
-                Detail != null && Detail == other.Detail && Matrix.Equals(other.Matrix) &&
+                SameQuality(other) && Detail != null && Detail == other.Detail && Matrix.Equals(other.Matrix) &&
                 (Eye.Equals(other.Eye) || (allowHold &&
                     Detail.CanHoldOrder(Eye - other.Eye, ((Vector3)Matrix.GetColumn(0)).magnitude, elapsed)));
 
@@ -990,7 +1072,7 @@ namespace SplatXR
                 Similar(Matrix, next.Matrix, Vector3.zero, Vector3.zero, .25f, .5f);
 
             private bool SameLimits(in View next) =>
-                Stereo == next.Stereo && Portal == next.Portal && Motion.Kind == next.Motion.Kind &&
+                SameQuality(next) && Stereo == next.Stereo && Portal == next.Portal && Motion.Kind == next.Motion.Kind &&
                 Lod.SplatBudget == next.Lod.SplatBudget && Lod.PixelBudget == next.Lod.PixelBudget &&
                 Lod.Near == next.Lod.Near && Lod.Far == next.Lod.Far &&
                 Crop == next.Crop && (!Crop || (CropMin == next.CropMin && CropMax == next.CropMax && Rotation == next.Rotation));
@@ -1020,7 +1102,7 @@ namespace SplatXR
                 Motion.Matches(other.Motion) &&
                 // A turn can cross the same pose twice with opposite velocities.
                 !Predicting && !other.Predicting && PreciseDistance == other.PreciseDistance &&
-                RefineDistance == other.RefineDistance &&
+                RefineDistance == other.RefineDistance && SameQuality(other) &&
                 Lod.SplatBudget == other.Lod.SplatBudget && Lod.PixelBudget == other.Lod.PixelBudget &&
                 Lod.PeripheralReduction == other.Lod.PeripheralReduction &&
                 Lod.PrioritizeLocalDetail == other.Lod.PrioritizeLocalDetail &&
@@ -1278,6 +1360,22 @@ namespace SplatXR
                     view.Lod.PeripheralReduction = 1f - peripheralPriority;
             }
 
+            // Keep the new policies local to one count-limited live scan.
+            // Detail, bridges and reserves keep their own stable order format.
+            bool eligible = (requestFillVisible || requestExactDistance || activeFillVisible ||
+                activeExactDistance || (HasOrder && publishedView.UsesLiveQuality)) &&
+                LodActive && Packed && baseShader && source.shader == material.shader && groupSlot == null &&
+                portalLeft == null && portalRight == null && !queuePortal && !camera.orthographic &&
+                !crop && backdropStart <= 0f && denseProxies && trimEdges && view.PreciseDistance &&
+                view.Lod.StabilizeLod && view.Lod.SkipPixelEstimate && view.Lod.SplatBudget > 0 &&
+                (detailViews == null || !AllowDetailViews) && displayedDetail == null && !requireLive &&
+                reserve == null && !TemporaryCoverage && !gameColor.Field.IsPassage &&
+                (motion.Kind == Effect.Static || motion.Kind == Effect.LocalPulse);
+            view.Lod.FillVisible = eligible && requestFillVisible;
+            view.Lod.ExactDistance = eligible && requestExactDistance && view.RefineDistance && selection.CanSortExact;
+            SetLiveQuality(view, eligible);
+            view.QualityRevision = qualityRevision;
+
             // Only prepared, intact proxy ranges in the live order qualify.
             // Music colors, interior hits and base-shader motion keep their
             // normal response. Do not mix across a different projection.
@@ -1399,7 +1497,8 @@ namespace SplatXR
             // successor. Find already validated the new list against both eyes
             // and the current cap. Publish that exact result before falling back.
             bool completed = pending != null && pending.IsCompleted;
-            bool readySuccessor = completed && view.Detail != null && lastView.Detail == view.Detail;
+            bool readySuccessor = completed && lastView.SameQuality(view) &&
+                view.Detail != null && lastView.Detail == view.Detail;
             bool bridged = false;
             bool cancelledExpansion = false;
             if (displayedDetail != null && !displayedValid && !changingLevel && !readySuccessor)
@@ -1421,6 +1520,11 @@ namespace SplatXR
             {
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
+                if (lastView.Detail == null)
+                {
+                    if (view.Lod.ExactDistance) ExactScratchBytes = selection.ExactScratchBytes;
+                    else if (lastView.Lod.ExactDistance || ExactScratchBytes != 0) ReleaseExact();
+                }
                 var completedBlend = pendingBlend;
                 var completedCascade = pendingCascade;
                 pendingBlend = null;
@@ -1454,7 +1558,18 @@ namespace SplatXR
                 // minimum-coverage request may exceed its cap by design.
                 bool staleLimit = applicationCap > 0 && count > applicationCap &&
                     (lastView.Lod.SplatBudget <= 0 || lastView.Lod.SplatBudget > applicationCap);
-                if (liveMix && (cancelBlend || !mixEnabled || staleLimit || (outgoing > 0 && count > splatBudget) ||
+                if (!lastView.SameQuality(view) || (lastView.UsesLiveQuality && staleLimit))
+                {
+                    // Including A -> B -> A before the first task joined. A
+                    // superseded job cannot become the fallback or the new seed.
+                    hasView = canRestorePulse = false;
+                    if (lastView.Detail == null)
+                    {
+                        cancelledExpansion = true;
+                        InvalidateWorkerFallback();
+                    }
+                }
+                else if (liveMix && (cancelBlend || !mixEnabled || staleLimit || (outgoing > 0 && count > splatBudget) ||
                     (completedCascade != null ? !cascading || !cascade.CanPublishAt(Time.frameCount)
                                               : cascading || !blend.CanPublishAt(Time.frameCount))))
                 {
@@ -1538,7 +1653,7 @@ namespace SplatXR
             double elapsed = now - startedAt;
             bool allowHold = ReuseNearbyDetailOrder && displayedDetail != null && displayedDetail == view.Detail;
             if (pending == null && (view.Detail != null || reserve == null) &&
-                (!hasView || view.Detail != lastView.Detail || !motion.Matches(lastView.Motion) ||
+                (!hasView || !view.SameQuality(lastView) || view.Detail != lastView.Detail || !motion.Matches(lastView.Motion) ||
                 (elapsed >= interval && !view.SamePrepared(lastView, allowHold, elapsed) && !view.Matches(lastView))))
             {
                 // Plane arrays and lastView are immutable for the duration of one task.
@@ -2017,7 +2132,8 @@ namespace SplatXR
             canRestorePulse = false;
             displayedDetail = null;
             TemporaryCoverage = false;
-            orderCount = orderProxyCount = 0;
+            orderCount = orderProxyCount = publishedFilledVisibleCount = 0;
+            publishedExactDistance = false;
             taggedOrder = false;
             EstimatedPixels = SelectionMs = 0;
             PixelEstimateSkipped = false;
@@ -2031,6 +2147,13 @@ namespace SplatXR
         {
             TemporaryCoverage = coarse != null;
             publishedView = finished;
+            // Read only a newly joined live worker here, before any Detach.
+            // Held orders, prepared IDs, transitions and coarse coverage cannot
+            // inherit a running worker's mode or its number of extra entries.
+            bool own = count > 0 && finished.Detail == null && transition == null &&
+                coarse == null && saved.Ids == null;
+            publishedExactDistance = own && finished.Lod.ExactDistance && selection.UsedExactDistance;
+            publishedFilledVisibleCount = own && finished.Lod.FillVisible ? selection.FilledVisibleCount : 0;
             // A bridge was sorted at the capture, before the current head
             // pose was known. Keep that key until the live worker publishes.
             if (transition != null)
@@ -2197,6 +2320,7 @@ namespace SplatXR
         {
             if (disposed) return;
             disposed = true;
+            DisposeLiveQuality();
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
             groupSlot?.Group.Dispose();

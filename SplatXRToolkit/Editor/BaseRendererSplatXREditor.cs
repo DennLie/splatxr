@@ -116,7 +116,7 @@ namespace SplatXR
 
         private static readonly string[] customPropertyNames = cropPropertyNames.Concat(new[]
         {
-            "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questRefineRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
+            "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questRefineRoomSort", "questExactDistance", "questFillVisible", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questMatchViewFilter", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
             "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questBlendLod", "questBlendLodFallback", "questBlendOriginals", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalCommands", "questPortalLeft", "questPortalRight"
@@ -416,6 +416,20 @@ namespace SplatXR
                     new GUIContent("Allow One Wider Blend", "Try one upgrade within 30 degrees only when no transition is selected. Experimental. Check GPU cost and motion on device."));
             var refine = serializedObject.FindProperty("questRefineRoomSort");
             var precise = serializedObject.FindProperty("questPreciseRoomSort");
+            bool Missing(string property)
+            {
+                var value = serializedObject.FindProperty(property);
+                return !value.boolValue && !value.hasMultipleDifferentValues;
+            }
+            bool unavailable = Missing("questPreciseRoomSort") || Missing("questStabilizeLod") ||
+                Missing("questSkipPixelEstimate") || Missing("questDenseProxies") || Missing("questTrimEdges");
+            using (new EditorGUI.DisabledScope(unavailable))
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questFillVisible"),
+                    new GUIContent("Fill Visible LoD", "Use spare slots after visibility tests for complete central cells. Requires one packed live scan, a positive splat limit, zero pixel budget, precise sort, stabilized LoD, skipped pixel estimates, dense proxies and edge trim."));
+            using (new EditorGUI.DisabledScope(unavailable || Missing("questRefineRoomSort")))
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questExactDistance"),
+                    new GUIContent("Exact Distance", "Use full float distances for the same eligible live scan with Refine Room Sort. Independent of Fill Visible LoD. Three CPU passes and about 4.8 MiB of sorting scratch at 300k."));
+
             using (new EditorGUI.DisabledScope((!blend.boolValue && !blend.hasMultipleDifferentValues) ||
                                                (!refine.boolValue && !refine.hasMultipleDifferentValues) ||
                                                (!precise.boolValue && !precise.hasMultipleDifferentValues)))
