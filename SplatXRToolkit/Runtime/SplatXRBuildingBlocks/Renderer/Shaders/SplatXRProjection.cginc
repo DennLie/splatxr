@@ -2,6 +2,8 @@
 // by Mark Kellogg (https://github.com/mkkellogg/GaussianSplats3D).
 // MIT License, Copyright (c) 2023 Mark Kellogg. See THIRD_PARTY_NOTICES.md.
 
+#define SPLATXR_TAGGED_ORDER_V1 1
+
 #if defined(SPLATXR_BUFFERED)
     // One transform for the whole draw, regardless of instance count.
     #define UNITY_DONT_INSTANCE_OBJECT_MATRICES
@@ -264,6 +266,19 @@ float ProxyFade(uint id, float4 values)
     return (id - group.x < (group.z >> 2u)) ? (values.z < 0.0 ? w - 1.0 : 1.0 - w) :
            (id - group.y < group.z) ? w : 1.0;
 }
+// Negative order words are reserved for tagged, single-scan transitions.
+// Phase weights advance only on submitted frames. The z component remains
+// zero so the legacy five-proxy path is inactive for the rest of the list.
+float CascadedOpacity(uint word, float opacity)
+{
+    uint flags = word >> 24u;
+    uint cohort = flags & 3u;
+    float w = cohort == 1u ? _SplatProxyFade0.x :
+        cohort == 2u ? _SplatProxyFade0.y : _SplatProxyFade0.w;
+    w = (flags & 4u) != 0u ? 1.0 - w : w;
+    float oldWeight = (flags & 8u) != 0u ? w : 0.0;
+    return opacity * (w + 0.5 * saturate(opacity) * oldWeight * (1.0 - oldWeight));
+}
 #endif
 #endif
 #endif
@@ -496,7 +511,10 @@ v2f vert (appdata v)
         skip.vertex = float4(0.0, 0.0, 2.0, 1.0);
         return skip;
     }
-    uint splatIndex = _SplatOrder[orderIndex];
+    // Decode before any buffer lookup, including a late vertex fallback.
+    // Positive indices may use more than 24 bits on ordinary scenes.
+    uint orderWord = _SplatOrder[orderIndex];
+    uint splatIndex = (int)orderWord < 0 ? orderWord & 0x00ffffffu : orderWord;
     SplatData splat = loadSplat(splatIndex);
     #if defined(SPLATXR_PACKED)
     float3 centerPos = asfloat(splat.centerRG.xyz);
@@ -940,19 +958,24 @@ v2f vert (appdata v)
         color = SplatRayColor(splatIndex, lightCenter);
     #endif
 #if defined(SPLATXR_BLEND_LOD)
-    UNITY_BRANCH if (_SplatProxyFade0.z != 0.0 && splatIndex >= _SplatOriginalCount)
+    UNITY_BRANCH if ((int)orderWord < 0 || (_SplatProxyFade0.z != 0.0 && splatIndex >= _SplatOriginalCount))
     {
-        float fade = ProxyFade(splatIndex, _SplatProxyFade0) *
-                     ProxyFade(splatIndex, _SplatProxyFade1) *
-                     ProxyFade(splatIndex, _SplatProxyFade2) *
-                     ProxyFade(splatIndex, _SplatProxyFade3) *
-                     ProxyFade(splatIndex, _SplatProxyFade4);
-        // Each proxy occurs in at most one group. Negative weights
-        // select parents in groups with gaps. Retain some of their
-        // coverage during the transition to limit transparency dips.
-        float oldWeight = saturate(-fade);
-        fade = abs(fade) + 0.5 * saturate(o.colorOpacity.a) * oldWeight * (1.0 - oldWeight);
-        o.colorOpacity.a *= fade;
+        UNITY_BRANCH if ((int)orderWord < 0)
+            o.colorOpacity.a = CascadedOpacity(orderWord, o.colorOpacity.a);
+        else
+        {
+            float fade = ProxyFade(splatIndex, _SplatProxyFade0) *
+                         ProxyFade(splatIndex, _SplatProxyFade1) *
+                         ProxyFade(splatIndex, _SplatProxyFade2) *
+                         ProxyFade(splatIndex, _SplatProxyFade3) *
+                         ProxyFade(splatIndex, _SplatProxyFade4);
+            // Each proxy occurs in at most one group. Negative weights
+            // select parents in groups with gaps. Retain some of their
+            // coverage during the transition to limit transparency dips.
+            float oldWeight = saturate(-fade);
+            fade = abs(fade) + 0.5 * saturate(o.colorOpacity.a) * oldWeight * (1.0 - oldWeight);
+            o.colorOpacity.a *= fade;
+        }
     }
 #endif
     #if defined(SPLATXR_FIELD_ACTIVE)

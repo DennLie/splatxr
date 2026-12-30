@@ -71,6 +71,8 @@ namespace SplatXR
 
         internal bool CanBlend => proxyOpacity != null && cells != null && centers.Length < (1 << 24);
         internal QuestLodBlend CreateBlend() => new QuestLodBlend(cells, originalCount, centers, proxyOpacity);
+        internal bool CanCascade => CanBlend && centers.Length <= QuestLodCascade.FirstTag;
+        internal QuestLodCascade CreateCascade() => new QuestLodCascade(cells, originalCount, centers, proxyOpacity);
         private int nextBlock;
         private Vector3 low, high;
 
@@ -214,6 +216,16 @@ namespace SplatXR
             return clean;
         }
 
+        internal int DropOutgoing(QuestLodCascade.Worker completed, int count)
+        {
+            if (completed.Extras == 0) return count;
+            int clean = QuestLodCascade.Compact(Order, count);
+            if (count - clean != completed.Extras)
+                throw new InvalidOperationException("Stale original transition.");
+            ProxyCount -= completed.Extras;
+            return clean;
+        }
+
         // Power-of-two growth keeps small pose changes from allocating every frame.
         // No copy is needed. The completed prefix is uploaded before the next Select.
         private void EnsureCapacity(int required)
@@ -231,8 +243,11 @@ namespace SplatXR
         public int Select(Matrix4x4 localToWorld, Vector3 cameraPosition, Plane[] left, Plane[] right,
             float padding, bool crop, Vector3 cropMin, Vector3 cropMax, Quaternion inverseCropRotation,
             QuestLodView lodView = default, bool preciseDistance = false, float radiusScale = 1f,
-            QuestLodBlend.Worker blend = null, bool refineDistance = false)
+            QuestLodBlend.Worker blend = null, bool refineDistance = false,
+            QuestLodCascade.Worker cascade = null)
         {
+            if (cascade != null && (blend != null || !CanCascade || !preciseDistance || !refineDistance || crop))
+                throw new InvalidOperationException("Unsupported cascade selection.");
             if (nextBlock != blocks.Length)
                 throw new InvalidOperationException("Splat bounds are not ready.");
             bool cull = left != null && left.Length != 0;
@@ -274,8 +289,9 @@ namespace SplatXR
                 }
                 planner.Refine();
                 int required = planner.PlannedCount;
-                if (blend != null && lodView.SplatBudget > required)
-                    required = Math.Min(originalCount, Math.Min(lodView.SplatBudget, required + QuestLodBlend.MaxExtra));
+                int slack = cascade != null ? QuestLodCascade.MaxExtra : blend != null ? QuestLodBlend.MaxExtra : 0;
+                if (slack > 0 && lodView.SplatBudget > required)
+                    required = Math.Min(originalCount, Math.Min(lodView.SplatBudget, required + slack));
                 EnsureCapacity(required);
             }
             else if (Order.Length < originalCount)
@@ -341,12 +357,14 @@ namespace SplatXR
                             AddCandidate(i, count++, x, y, z, false);
                         }
                     }
+                    cascade?.Observe(b, start, size, before);
                     if (proxy) ProxyCount += size;
                     continue;
                 }
                 if (diagonal && !crop && preciseDistance)
                 {
                     count = AddCrossingRange(start, end, count, localToWorld, leftMask > 0, rightMask > 0);
+                    if (count - before == size) cascade?.Observe(b, start, size, before);
                     if (proxy) ProxyCount += count - before;
                     continue;
                 }
@@ -368,15 +386,17 @@ namespace SplatXR
                     float z = localToWorld.m20 * center.x + localToWorld.m21 * center.y + localToWorld.m22 * center.z + localToWorld.m23;
                     AddCandidate(i, count++, x, y, z, preciseDistance);
                 }
+                if (count - before == size) cascade?.Observe(b, start, size, before);
                 if (proxy) ProxyCount += count - before;
             }
 
             int capacity = refined ? Math.Min(Order.Length, candidates.Length) : Order.Length;
-            int extra = blend?.Finish(count, capacity, localToWorld, buckets, refined) ?? 0;
+            int extra = cascade != null ? cascade.Finish(count, capacity, localToWorld, buckets, Order) :
+                blend?.Finish(count, capacity, localToWorld, buckets, refined) ?? 0;
             if (count == 0) return 0;
             if (refined)
             {
-                SortRefined(count, extra, blend);
+                SortRefined(count, extra, blend, cascade);
                 ProxyCount += extra;
                 return count + extra;
             }
@@ -469,7 +489,7 @@ namespace SplatXR
 
         // Scratch layout: low key in keys[], upper byte in Order[] above each
         // 24-bit id. The first scatter writes candidates[], the second restores
-        // plain ids to Order[]. No changes to the uploaded id layout.
+        // plain ids to Order[]. Only a tagged transition adds flags after sorting.
         private bool refined;
         private const int IdMask = (1 << 24) - 1;
         internal const int FirstTag = (1 << 24) - QuestLodBlend.MaxExtra;
@@ -532,7 +552,7 @@ namespace SplatXR
             }
         }
 
-        private void SortRefined(int count, int extra, QuestLodBlend.Worker blend)
+        private void SortRefined(int count, int extra, QuestLodBlend.Worker blend, QuestLodCascade.Worker cascade)
         {
             var histogram = buckets;
             var target = Order;
@@ -549,6 +569,17 @@ namespace SplatXR
                     int item = scratch[i];
                     int upper = (int)(unchecked((uint)item) >> 24);
                     target[histogram[LowBins + upper]++] = item & IdMask;
+                }
+                return;
+            }
+            if (cascade != null)
+            {
+                cascade.Scatter(target, low, histogram, scratch, count);
+                for (int i = 0; i < count + extra; ++i)
+                {
+                    int item = scratch[i];
+                    int upper = (int)(unchecked((uint)item) >> 24);
+                    target[histogram[LowBins + upper]++] = cascade.Decode(item & IdMask);
                 }
                 return;
             }

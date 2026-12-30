@@ -1,5 +1,9 @@
 Shader "Hidden/SplatXR/QuestScanComposite"
 {
+    Properties
+    {
+        [HideInInspector] _SplatTaggedOrderV1 ("Signed LoD order layout", Float) = 1
+    }
     SubShader
     {
         Tags { "RenderType"="Transparent" "Queue"="Transparent" "IgnoreProjector"="True" }

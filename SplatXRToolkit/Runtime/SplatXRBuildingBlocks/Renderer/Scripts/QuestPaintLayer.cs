@@ -83,11 +83,13 @@ namespace SplatXR
         internal QuestPaintLayer CreateProbe(GraphicsBuffer[] samples) =>
             samples.Length == pages.Length ? Create(shader, samples, 1) : null;
 
+        internal bool TaggedOrderReady => QuestScanProjection.HasTaggedLayout(shader);
+
         internal GraphicsBuffer Prepare(in QuestSplatField field, MaterialPropertyBlock properties,
-            float scale, GraphicsBuffer order)
+            float scale, GraphicsBuffer order, QuestSplatRenderer owner = null, bool tagged = false)
         {
             int count = properties.GetInteger(CountId);
-            if (!shader || commands == null || output == null || !output.IsValid() ||
+            if ((tagged && !TaggedOrderReady) || !shader || commands == null || output == null || !output.IsValid() ||
                 order == null || !order.IsValid() || count < 1 || count > order.count ||
                 count > output.count / 3 || !QuestSplatField.IsPainting(field.Painting)) return null;
             for (int i = 0; i < pages.Length; ++i)
@@ -96,6 +98,7 @@ namespace SplatXR
             int kernel = field.Painting < QuestFieldPattern.LeadGlass ? studio : canvas;
             try
             {
+                if (owner != null && !owner.ProtectPaint(ref output)) return null;
                 commands.SetComputeBufferParam(shader, kernel, OutputId, output);
                 commands.SetComputeBufferParam(shader, kernel, OrderId, order);
                 commands.SetComputeIntParam(shader, CountId, count);
@@ -114,7 +117,8 @@ namespace SplatXR
                 Graphics.ExecuteCommandBuffer(commands);
                 return output;
             }
-            catch (Exception e) when (e is UnityException || e is ArgumentException || e is InvalidOperationException)
+            catch (Exception e) when (e is UnityException || e is ArgumentException || e is InvalidOperationException ||
+                                       e is OutOfMemoryException)
             {
                 // A failed writer must not expose stale colors or indices from the previous order.
                 commands.Release();

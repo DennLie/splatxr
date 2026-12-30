@@ -48,6 +48,7 @@
 #pragma kernel SplatXRPaintV1StudioPaged SPLATXR_FIELD_STUDIO SPLATXR_PAINT_WRITER SPLATXR_PAGED
 #pragma kernel SplatXRPaintV1Canvas SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER
 #pragma kernel SplatXRPaintV1CanvasPaged SPLATXR_FIELD_CANVAS SPLATXR_PAINT_WRITER SPLATXR_PAGED
+#pragma kernel SplatXRTaggedOrderV1
 
 #define SPLATXR_BASE_PROJECTION
 #define SPLATXR_BUFFERED
@@ -56,6 +57,9 @@
 #define SPLATXR_DENSE_PROXIES
 #define SPLATXR_SCAN_FOCUS
 #include "SplatXRProjection.cginc"
+#ifndef SPLATXR_TAGGED_ORDER_V1
+#error Expected a matching SplatXRProjection.cginc with signed LoD indices.
+#endif
 // The conditional include in SplatXRProjection is invisible to the Unity
 // importer on kernels without a field keyword. Track this dependency too.
 #include "SplatXRField.cginc"
@@ -166,7 +170,8 @@ RWStructuredBuffer<uint> _SplatPaintOrder;
 void WriteBrush(uint i)
 {
     if (i >= _SplatOrderCount) return;
-    uint id = _SplatOrder[i];
+    uint orderWord = _SplatOrder[i];
+    uint id = (int)orderWord < 0 ? orderWord & 0x00ffffffu : orderWord;
     SplatData splat = loadSplat(id);
     float3 center = asfloat(splat.centerRG.xyz) * _ScaleFactor;
     float3x3 factor = unpackCholesky(splat.blueOpacityL.yzw);
@@ -179,7 +184,7 @@ void WriteBrush(uint i)
     axis *= (axis.z < 0.0 ? -1.0 : 1.0) / max(dot(abs(axis), float3(1.0, 1.0, 1.0)), 1.0e-8);
     uint4 rgba = (uint4)round(saturate(pigment) * 255.0);
     uint4 shape = (uint4)round(saturate(float4(.5 + .5 * axis.xy, grow / 1.1, tighten / .42)) * 255.0);
-    _SplatPaintOrder[i] = id;
+    _SplatPaintOrder[i] = orderWord;
     _SplatPaintOrder[i + _SplatOrderCount] = rgba.x | (rgba.y << 8u) | (rgba.z << 16u) | (rgba.w << 24u);
     _SplatPaintOrder[i + 2u * _SplatOrderCount] = shape.x | (shape.y << 8u) | (shape.z << 16u) | (shape.w << 24u);
 }
@@ -206,7 +211,8 @@ void ProjectScan(uint i)
         destination = _SplatProjected[word >> 2u][word & 3u];
     }
     uint row = destination * 4u;
-    uint id = _SplatOrder[i];
+    uint orderWord = _SplatOrder[i];
+    uint id = (int)orderWord < 0 ? orderWord & 0x00ffffffu : orderWord;
     SplatData splat = loadSplat(id);
     uint opacityBits = splat.blueOpacityL.x >> 16u;
     float opacity = f16tof32(opacityBits);
@@ -252,13 +258,18 @@ void ProjectScan(uint i)
         return;
     }
     // Preserve the full ellipse through each old/new LoD crossfade.
-    UNITY_BRANCH if (_SplatProxyFade0.z != 0.0 && id >= _SplatOriginalCount)
+    UNITY_BRANCH if ((int)orderWord < 0 || (_SplatProxyFade0.z != 0.0 && id >= _SplatOriginalCount))
     {
-        float fade = ProxyFade(id, _SplatProxyFade0) * ProxyFade(id, _SplatProxyFade1) *
-                     ProxyFade(id, _SplatProxyFade2) * ProxyFade(id, _SplatProxyFade3) *
-                     ProxyFade(id, _SplatProxyFade4);
-        float oldWeight = saturate(-fade);
-        alpha *= abs(fade) + 0.5 * saturate(alpha) * oldWeight * (1.0 - oldWeight);
+        UNITY_BRANCH if ((int)orderWord < 0)
+            alpha = CascadedOpacity(orderWord, alpha);
+        else
+        {
+            float fade = ProxyFade(id, _SplatProxyFade0) * ProxyFade(id, _SplatProxyFade1) *
+                         ProxyFade(id, _SplatProxyFade2) * ProxyFade(id, _SplatProxyFade3) *
+                         ProxyFade(id, _SplatProxyFade4);
+            float oldWeight = saturate(-fade);
+            alpha *= abs(fade) + 0.5 * saturate(alpha) * oldWeight * (1.0 - oldWeight);
+        }
     }
     float3 color = f16tof32(uint3(splat.centerRG.w, splat.centerRG.w >> 16, splat.blueOpacityL.x));
 #if defined(SPLATXR_FIELD_ACTIVE)
@@ -406,3 +417,7 @@ void SplatXRProjectV3Physics(uint3 thread : SV_DispatchThreadID) { ProjectScan(t
 
 [numthreads(64, 1, 1)]
 void SplatXRProjectV3PhysicsPaged(uint3 thread : SV_DispatchThreadID) { ProjectScan(thread.x); }
+
+// Layout marker only. Existing kernel indices remain unchanged.
+[numthreads(1, 1, 1)]
+void SplatXRTaggedOrderV1(uint3 thread : SV_DispatchThreadID) { }

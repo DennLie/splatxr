@@ -1,5 +1,9 @@
 Shader "Hidden/SplatXR/QuestScanPrepared"
 {
+    Properties
+    {
+        [HideInInspector] _SplatTaggedOrderV1 ("Signed LoD order layout", Float) = 1
+    }
     SubShader
     {
         Tags { "SplatXRProjectionLayout" = "3" }
@@ -23,6 +27,9 @@ Shader "Hidden/SplatXR/QuestScanPrepared"
             #define SPLATXR_DENSE_PROXIES
             // Share the scan's data layout, nonlinear diagonal fit and fragment filter.
             #include "SplatXRProjection.cginc"
+            #ifndef SPLATXR_TAGGED_ORDER_V1
+            #error Expected a matching SplatXRProjection.cginc with signed LoD indices.
+            #endif
             #include "SplatXRScanRecord.cginc"
 
             StructuredBuffer<uint4> _SplatProjected;

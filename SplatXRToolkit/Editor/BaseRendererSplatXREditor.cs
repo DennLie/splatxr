@@ -118,7 +118,7 @@ namespace SplatXR
         {
             "useQuestRenderer", "questRequireBuffered", "questPreciseRoomSort", "questRefineRoomSort", "questSortInterval", "questFrustumPadding", "sortingRate",
             "questPacked", "questInitializationBudgetMs", "questTrimEdges", "questFilterThinSplats", "questFilterReferenceHeight", "questMatchViewFilter", "questCorrectSplatShape", "questScanComposite", "questBackdropStart", "questLod", "questSplatBudget", "questPixelBudget",
-            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questBlendLod", "questBlendLodFallback", "questDenseProxies", "questTurnMode",
+            "questAdaptiveBudget", "questSkipPixelEstimate", "questPeripheralPriority", "questPrioritizeLocalDetail", "questStabilizeLod", "questBlendLod", "questBlendLodFallback", "questBlendOriginals", "questDenseProxies", "questTurnMode",
             "questUsePortalPair", "questPortalCommands", "questPortalLeft", "questPortalRight"
         }).ToArray();
 
@@ -414,6 +414,13 @@ namespace SplatXR
             using (new EditorGUI.DisabledScope(!blend.boolValue && !blend.hasMultipleDifferentValues))
                 EditorGUILayout.PropertyField(serializedObject.FindProperty("questBlendLodFallback"),
                     new GUIContent("Allow One Wider Blend", "Try one upgrade within 30 degrees only when no transition is selected. Experimental. Check GPU cost and motion on device."));
+            var refine = serializedObject.FindProperty("questRefineRoomSort");
+            var precise = serializedObject.FindProperty("questPreciseRoomSort");
+            using (new EditorGUI.DisabledScope((!blend.boolValue && !blend.hasMultipleDifferentValues) ||
+                                               (!refine.boolValue && !refine.hasMultipleDifferentValues) ||
+                                               (!precise.boolValue && !precise.hasMultipleDifferentValues)))
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("questBlendOriginals"),
+                    new GUIContent("Blend Original Detail", "Try complete upgrades to originals with Refine Room Sort. Uses spare slots within the live limit. Overrides Allow One Wider Blend while active."));
             var detail = serializedObject.FindProperty("questPrioritizeLocalDetail");
             EditorGUILayout.PropertyField(detail, new GUIContent("Prioritize Local Detail",
                 "Use baked color variation, density and opacity to choose which cells to refine first."));

@@ -140,6 +140,15 @@ namespace SplatXR.Tests
                 Assert.AreEqual(1, Attached());
                 Assert.IsTrue(a.LastSubmission.PreparedProjection && b.LastSubmission.PreparedProjection);
                 CollectionAssert.AreEqual(new[] { 1, 3, 5, 0, 2, 4 }, group.Order.Targets);
+                // Hiding the second scan before PreCull must withdraw the
+                // entire group, including the leader's recorded commands.
+                b.Render(camera, material, item.transform, 0, 0, false, default, default, default, 3, 0,
+                    trimEdges: true, denseProxies: true, preciseDistance: true, skipPixelEstimate: true, submit: false);
+                Assert.AreEqual(QuestScanGroupStatus.Waiting, group.Status);
+                Assert.Zero(Attached());
+                Draw(b, item); Draw(a, room);
+                Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                Assert.AreEqual(1, Attached());
                 var red = Capture();
                 Assert.Greater(red.r, red.b + .2f);
                 yield return null;

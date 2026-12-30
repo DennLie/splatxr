@@ -327,7 +327,7 @@ namespace SplatXR
         internal bool UsingDetailView => displayedDetail != null && !hideOrder;
         private Upload upload;
         private BoundsJob boundsJob;
-        public bool Ready => selection != null;
+        public bool Ready => !disposed && selection != null;
         internal QuestFieldFragments Fragments { get; set; }
         internal bool HasOrder { get; private set; }
         private QuestScenePackage preparing;
@@ -353,7 +353,8 @@ namespace SplatXR
         // blending is off. Later draws clear only previously bound slots.
         private int boundGroups = QuestLodBlend.MaxGroups;
         internal int BlendingGroups { get; private set; }
-        internal int AdditionalProxies => mixEnabled && HasOrder ? blend.Extras : 0;
+        private int OutgoingCount => cascading ? cascade.Extras : blend.Extras;
+        internal int AdditionalProxies => mixEnabled && HasOrder ? OutgoingCount : 0;
 
         private View lastView;
         private double startedAt, displayedAt;
@@ -372,6 +373,12 @@ namespace SplatXR
             get => material.shader;
             set
             {
+                if (material.shader == value) { SetShaderMode(value); return; }
+                groupSlot?.Group.BeforeMemberUpdate(groupSlot);
+                scanPass?.Detach();
+                portalCommands?.Detach();
+                BeginOrderFrame();
+                PreserveDirectMaterial();
                 material.shader = value;
                 SetShaderMode(value);
             }
@@ -383,6 +390,8 @@ namespace SplatXR
             hasDirectionalKeyword = shader && shader.keywordSpace.FindKeyword(QuestHarmonicBuffer.Keyword).isValid;
             baseShader = shader == Shader.Find("SplatXR/SplatShader");
             supportsBlend = baseShader && shader && material.HasProperty(ProxyFadeIds[QuestLodBlend.MaxGroups - 1]);
+            tagShader = supportsBlend && shader.keywordSpace.FindKeyword("SPLATXR_DENSE_PROXIES").isValid &&
+                QuestScanProjection.HasTaggedLayout(shader) ? shader : null;
             hasDualKeyword = baseShader && shader && shader.keywordSpace.FindKeyword(GameDualKeyword).isValid;
             supportsWave = shader && material.HasProperty(WaveTintId);
             supportsField = baseShader && shader && material.HasProperty(FieldClockId);
@@ -1100,13 +1109,20 @@ namespace SplatXR
             Shader scanComposite = null, bool queuePortal = false, bool matchViewFilter = false,
             QuestSplatColor gameColor = default, QuestLocalPulse gamePulse = default, int isolatedScanSide = 0,
             QuestLocalPulse secondPulse = default, bool blendLod = false, QuestLocalPulse pulseRegion = default,
-            bool blendLodFallback = false, bool refineDistance = false)
+            bool blendLodFallback = false, bool refineDistance = false, bool blendOriginals = false)
         {
             var probe = scanProbe?.Take(Time.frameCount);
             UsingDirectionalColors = false;
             UsingSphereShadow = false;
             UsingLocalPulse = false;
             if (!Ready) { scanPass?.Detach(); portalCommands?.Detach(); return; }
+            BeginOrderFrame();
+            groupSlot?.Group.BeforeMemberUpdate(groupSlot);
+            if (LastSubmission.InFrame(Time.frameCount))
+            {
+                scanPass?.Detach();
+                portalCommands?.Detach();
+            }
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
             Matrix4x4 model = transform.localToWorldMatrix;
@@ -1275,11 +1291,16 @@ namespace SplatXR
             }
             // If a lowered target consumes the spare space, evict outgoing
             // IDs immediately. The clean order keeps the usual update policy.
-            if (!blendPose.Valid || (mixEnabled && blend.Extras > 0 && orderCount > splatBudget))
+            bool useCascade = blendPose.Valid && blendOriginals && view.RefineDistance &&
+                selection.CanCascade && CanTag(source, scanComposite);
+            if (!blendPose.Valid || (mixEnabled && (cascading != useCascade ||
+                (OutgoingCount > 0 && orderCount > splatBudget))))
                 StopBlend();
             if (blendPose.Valid && !mixEnabled)
             {
-                blend ??= selection.CreateBlend();
+                cascading = useCascade;
+                if (cascading) cascade ??= selection.CreateCascade();
+                else blend ??= selection.CreateBlend();
                 mixEnabled = true;
                 // Schedule a baseline even if a plain request is still in flight.
                 // Keep its immutable inputs intact until completion.
@@ -1398,23 +1419,41 @@ namespace SplatXR
                 int count = pending.GetAwaiter().GetResult();
                 pending = null;
                 var completedBlend = pendingBlend;
+                var completedCascade = pendingCascade;
                 pendingBlend = null;
+                pendingCascade = null;
+                int outgoing = completedCascade?.Extras ?? completedBlend?.Extras ?? 0;
                 bool accepted = false;
                 // Once detail views are enabled, a finished live order still
                 // covers the same view until the first prepared list arrives.
                 // Keep its clean IDs even if there were no outgoing proxies
                 // in the previously displayed list. Never restore stale masks.
-                if (completedBlend != null && cancelBlend && !mixEnabled &&
-                    detailViews != null && AllowDetailViews && !requireLive && !bridged &&
-                    completedBlend.Finished && count > completedBlend.Extras &&
-                    count - completedBlend.Extras <= splatBudget && lastView.CanCover(view, 0f))
+                if (cancelBlend && !mixEnabled && detailViews != null && AllowDetailViews && !requireLive && !bridged &&
+                    (completedCascade?.Finished ?? completedBlend?.Finished ?? false) &&
+                    count > outgoing && count - outgoing <= splatBudget && lastView.CanCover(view, 0f))
                 {
-                    count = selection.DropOutgoing(completedBlend, count);
-                    blend.Discard();
-                    completedBlend = null;
+                    if (completedCascade != null)
+                    {
+                        count = selection.DropOutgoing(completedCascade, count);
+                        cascade.Discard();
+                        completedCascade = null;
+                    }
+                    else
+                    {
+                        count = selection.DropOutgoing(completedBlend, count);
+                        blend.Discard();
+                        completedBlend = null;
+                    }
                 }
-                if (completedBlend != null && (cancelBlend || !mixEnabled || !blend.CanPublishAt(Time.frameCount) ||
-                    (completedBlend.Extras > 0 && count > splatBudget)))
+                bool liveMix = completedCascade != null || completedBlend != null;
+                // A job that fitted a previous request can exceed the new
+                // application cap even with no outgoing proxies. A current
+                // minimum-coverage request may exceed its cap by design.
+                bool staleLimit = applicationCap > 0 && count > applicationCap &&
+                    (lastView.Lod.SplatBudget <= 0 || lastView.Lod.SplatBudget > applicationCap);
+                if (liveMix && (cancelBlend || !mixEnabled || staleLimit || (outgoing > 0 && count > splatBudget) ||
+                    (completedCascade != null ? !cascading || !cascade.CanPublishAt(Time.frameCount)
+                                              : cascading || !blend.CanPublishAt(Time.frameCount))))
                 {
                     // A publication can arrive after a mode change, an
                     // unsubmitted quarter or a reduction in available space.
@@ -1473,12 +1512,14 @@ namespace SplatXR
                         liveStarted = startedAt;
                         liveMs = workerMs;
                     }
-                    accepted = completedBlend != null;
-                    SetOrder(lastView, count, workerMs, startedAt, acceptBlend: accepted);
+                    accepted = liveMix;
+                    SetOrder(lastView, count, workerMs, startedAt, acceptBlend: accepted,
+                        tagged: completedCascade != null && outgoing > 0);
                 }
-                if (completedBlend != null && !accepted)
+                if (liveMix && !accepted)
                 {
-                    blend.Discard();
+                    if (completedCascade != null) cascade.Discard();
+                    else blend.Discard();
                     InvalidateWorkerFallback();
                 }
             }
@@ -1514,9 +1555,12 @@ namespace SplatXR
                 lastView = view;
                 hasView = true;
                 cancelBlend = false;
-                pendingBlend = mixEnabled && view.Detail == null
-                    ? blend.Capture(blendPose, splatBudget, Time.frameCount, submit && SubmittedCount > 0)
-                    : null;
+                bool prepareMix = mixEnabled && view.Detail == null;
+                bool visible = submit && SubmittedCount > 0;
+                pendingBlend = prepareMix && !cascading
+                    ? blend.Capture(blendPose, splatBudget, Time.frameCount, visible) : null;
+                pendingCascade = prepareMix && cascading
+                    ? cascade.Capture(blendPose, splatBudget, Time.frameCount, visible) : null;
                 pending = Task.Run(Select);
             }
 
@@ -1562,6 +1606,7 @@ namespace SplatXR
             using (DrawMarker.Auto())
             {
                 // Keep the source asset and its keyword state intact, including in Play Mode.
+                PreserveDirectMaterial();
                 material.CopyPropertiesFromMaterial(source);
                 // Keep the last complete order. Time and color remain live. If the
                 // rain path changes every frame, draw the path covered by that order
@@ -1602,6 +1647,8 @@ namespace SplatXR
                     properties.SetFloat(BackdropId, backdropStart > 0f ? backdropStart * backdropStart : 0f);
                 }
                 else material.DisableKeyword("SPLATXR_TRIM");
+                // The raw order must also be safe on a vertex fallback.
+                if (taggedOrder && !QuestScanProjection.CanReadTags(material)) StopBlend();
                 // Keep the planner in target pixels. With an explicit opt-in, changing
                 // shader or opening the portal need not change the angular filter.
                 if (Packed)
@@ -1713,7 +1760,7 @@ namespace SplatXR
                 if (supportsPaint || paintLayer != null)
                 {
                     GraphicsBuffer painted = SubmittedCount > 0 && field && supportsPaint && gameColor.Field.Painting != QuestFieldPattern.Off
-                        ? paintLayer?.Prepare(gameColor.Field, properties, materialScale, drawOrder) : null;
+                        ? paintLayer?.Prepare(gameColor.Field, properties, materialScale, drawOrder, this, taggedOrder) : null;
                     if (painted != null)
                     {
                         painting = gameColor.Field.Painting;
@@ -1803,12 +1850,14 @@ namespace SplatXR
                     bounds.Expand(4f);
                     renderParams.worldBounds = bounds;
                 }
-                var weights = mixEnabled ? blend.Weights(Time.frameCount) : default;
-                int activeGroups = BindBlend(weights);
+                var weights = mixEnabled && !cascading ? blend.Weights(Time.frameCount) : default;
+                var phases = cascading ? cascade.Weights(Time.frameCount) : default;
+                int activeGroups = taggedOrder ? BindCascade(phases) : BindBlend(weights);
                 int instances = 1 + (SubmittedCount - 1) / batchSize;
                 void Record(int passes, bool scanPass)
                 {
-                    if (mixEnabled) blend.Record(Time.frameCount, weights, blendPose);
+                    if (cascading) cascade.Record(Time.frameCount, phases, blendPose);
+                    else if (mixEnabled) blend.Record(Time.frameCount, weights, blendPose);
                     BlendingGroups = activeGroups;
                     UsingDirectionalColors = directional;
                     UsingSphereShadow = shadow;
@@ -1863,7 +1912,7 @@ namespace SplatXR
                         projection, drawOrder, field ? gameColor.Field.Family : -1,
                         brush: field && !deform && !dual && !view.Crop && !TemporaryCoverage &&
                             !shadow && motion.Kind == Effect.Static ? BrushLayer : null,
-                        brushField: gameColor.Field))
+                        brushField: gameColor.Field, tagged: taggedOrder))
                     {
                         Record(1, true);
                         return;
@@ -1878,6 +1927,7 @@ namespace SplatXR
                         Record(2, false);
                     return;
                 }
+                RememberDirect(drawOrder);
                 Graphics.RenderMeshPrimitives(renderParams, quads, 0, instances);
                 pieces?.Draw(renderParams, flightProperties);
                 Record(1, false);
@@ -1903,8 +1953,9 @@ namespace SplatXR
         private void ForgetBlend()
         {
             if (!mixEnabled) return;
-            if (pendingBlend != null) cancelBlend = true;
-            blend.Replace();
+            if (pendingBlend != null || pendingCascade != null) cancelBlend = true;
+            if (cascading) cascade.Replace();
+            else blend.Replace();
             BlendingGroups = 0;
         }
 
@@ -1913,10 +1964,12 @@ namespace SplatXR
         private void StopBlend()
         {
             if (!mixEnabled) return;
-            int extra = blend.Extras;
+            int extra = OutgoingCount;
             if (HasOrder && extra != 0)
             {
-                orderCount = blend.Compact(mixedIds, orderCount);
+                int clean = cascading ? QuestLodCascade.Compact(mixedIds, orderCount) : blend.Compact(mixedIds, orderCount);
+                if (clean != orderCount - extra) throw new InvalidOperationException("Stale mixed order.");
+                orderCount = clean;
                 orderProxyCount -= extra;
                 if (detailViews != null)
                 {
@@ -1932,7 +1985,7 @@ namespace SplatXR
                 orderVersion = unchecked(orderVersion + 1);
             }
             ForgetBlend();
-            mixEnabled = false;
+            cascading = mixEnabled = false;
             if (HasOrder && extra != 0) groupSlot?.Publish(mixedIds, false);
         }
 
@@ -1961,6 +2014,7 @@ namespace SplatXR
             displayedDetail = null;
             TemporaryCoverage = false;
             orderCount = orderProxyCount = 0;
+            taggedOrder = false;
             EstimatedPixels = SelectionMs = 0;
             PixelEstimateSkipped = false;
             OverBudget = false;
@@ -1969,7 +2023,7 @@ namespace SplatXR
         }
 
         private void SetOrder(in View finished, int count, float ms, double started, int[] coarse = null,
-            HeldOrder saved = default, int[] transition = null, bool acceptBlend = false)
+            HeldOrder saved = default, int[] transition = null, bool acceptBlend = false, bool tagged = false)
         {
             TemporaryCoverage = coarse != null;
             publishedView = finished;
@@ -1997,18 +2051,20 @@ namespace SplatXR
             }
             SelectionMs = ms;
             displayedAt = started;
-            if (count > 0) UploadOrder(order, count);
+            if (count > 0) UploadOrder(order, count, tagged);
+            else taggedOrder = false;
             orderVersion = unchecked(orderVersion + 1);
             HasOrder = true;
             if (acceptBlend)
             {
-                blend.Publish();
-                if (blend.Extras > 0)
+                if (cascading) cascade.Publish(Time.frameCount);
+                else blend.Publish();
+                if (OutgoingCount > 0)
                 {
                     // Keep the exact CPU order for a rare material change.
                     // Give the worker the previous spare without copying the
                     // full list every frame. This union is no live fallback.
-                    mixedIds = selection.ExchangeOrder(mixedIds);
+                    mixedIds = cascading ? cascade.Detach(selection, mixedIds) : selection.ExchangeOrder(mixedIds);
                     liveCount = 0;
                     liveView = default;
                 }
@@ -2017,11 +2073,11 @@ namespace SplatXR
             groupSlot?.Publish(order, transition == null && coarse == null && saved.Ids == null);
         }
 
-        private void UploadOrder(int[] order, int count)
+        private void UploadOrder(int[] order, int count, bool tagged = false)
         {
             using (UploadMarker.Auto())
             {
-                front ^= 1;
+                front = WritableSlot();
                 // Size the inactive buffer from the completed plan. Keep the
                 // other buffer intact while the previous draw may still need it.
                 if (orders[front] == null || orders[front].count < count)
@@ -2032,6 +2088,7 @@ namespace SplatXR
                     orders[front] = replacement;
                 }
                 orders[front].SetData(order, 0, 0, count);
+                taggedOrder = tagged;
                 properties.SetInteger(OrderCountId, count);
                 properties.SetBuffer(OrderId, orders[front]);
             }
@@ -2068,14 +2125,15 @@ namespace SplatXR
             return new Bounds(center, width * 2);
         }
 
-        private int SelectLive(in View snapshot, QuestLodBlend.Worker transition = null)
+        private int SelectLive(in View snapshot, QuestLodBlend.Worker transition = null,
+            QuestLodCascade.Worker original = null)
         {
             if (snapshot.History == PulseHistory.Save) selection.SavePulseHistory();
             else if (snapshot.History == PulseHistory.Restore) selection.RestorePulseHistory();
             return selection.Select(snapshot.Matrix, snapshot.Eye, left, snapshot.Stereo ? right : null,
                 snapshot.Padding, snapshot.Crop, snapshot.CropMin, snapshot.CropMax,
                 snapshot.InverseCropRotation, snapshot.Lod, snapshot.PreciseDistance, snapshot.Motion.RadiusScale,
-                transition, snapshot.RefineDistance);
+                transition, snapshot.RefineDistance, original);
         }
 
         private int PrepareReserve()
@@ -2098,7 +2156,7 @@ namespace SplatXR
                 int count;
                 if (lastView.Detail == null)
                 {
-                    count = SelectLive(lastView, pendingBlend);
+                    count = SelectLive(lastView, pendingBlend, pendingCascade);
                 }
                 else
                 {
@@ -2128,25 +2186,57 @@ namespace SplatXR
             }
         }
 
+        private bool disposed, released;
+
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
             groupSlot?.Group.Dispose();
-            harmonicBuffer?.Dispose();
             scanPass?.Dispose();
             BrushLayer?.Release();
             BrushLayer = null;
-            paintLayer?.Dispose();
             Projection?.Dispose();
             scanProbe?.Dispose();
             Projection = null;
             portalCommands?.Dispose();
-            Fragments?.Dispose();
-            Fragments = null;
             boundsJob?.Discard();
             boundsJob = null;
+
+            // Unlike a command buffer, a direct draw cannot be detached. A
+            // scene swap in LateUpdate can precede its camera in this frame.
+            if (directDraw && useFrame == Time.frameCount && Application.isPlaying &&
+                System.Threading.SynchronizationContext.Current != null)
+                RetireAfterDraw();
+            else
+                ReleaseDrawResources();
+        }
+
+        // Called on Unity's main thread only. The first yield may resume in
+        // the current frame. The exit callback also covers a stopped player.
+        private async void RetireAfterDraw()
+        {
+            var exit = Application.exitCancellationToken;
+            using (exit.Register(ReleaseDrawResources))
+            {
+                while (!released && useFrame == Time.frameCount)
+                    await Task.Yield();
+                ReleaseDrawResources();
+            }
+        }
+
+        private void ReleaseDrawResources()
+        {
+            if (released) return;
+            released = true;
+            harmonicBuffer?.Dispose();
+            paintLayer?.Dispose();
+            Fragments?.Dispose();
+            Fragments = null;
             foreach (var page in pages) page?.Dispose();
+            ReleaseDirect();
             foreach (var order in orders) order?.Dispose();
             DestroyOwned(quads);
             DestroyOwned(material);

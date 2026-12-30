@@ -85,6 +85,8 @@ namespace SplatXR
         public bool questBlendLod;
         [Tooltip("With Blend Central LoD, try one upgrade within 30 degrees when no transition is selected. Experimental. Compare GPU time and detail stability on device.")]
         public bool questBlendLodFallback;
+        [Tooltip("Experimental. With Blend Central LoD and Refine Room Sort, also blend upgrades to originals. Uses up to 1024 spare entries within the limit. Single live scan with matching shaders only. Replaces Allow One Wider Blend when active.")]
+        public bool questBlendOriginals;
         [Tooltip("Increase coverage around the centers of opaque LoD proxies. Can reduce holes on dense surfaces but thicken thin features and increase GPU time.")]
         public bool questDenseProxies;
 
@@ -507,7 +509,8 @@ namespace SplatXR
                 questSkipPixelEstimate, questFilterThinSplats, questStabilizeLod, questFilterReferenceHeight,
                 questCorrectSplatShape, questScanComposite, questPortalCommands, questMatchViewFilter, QuestColor, QuestPulse,
                 questIsolatedScanSide, SignalSource ? SignalSource.CurrentSecondPulse : default, questBlendLod,
-                SignalSource ? SignalSource.CurrentPulseRegion : default, questBlendLodFallback, questRefineRoomSort);
+                SignalSource ? SignalSource.CurrentPulseRegion : default, questBlendLodFallback, questRefineRoomSort,
+                questBlendOriginals);
         }
 
         private void Update()

@@ -155,6 +155,22 @@ namespace SplatXR
             return kernels;
         }
 
+        // Only participating readers of the signed order format opt in.
+        // Old compute assets still support the ordinary unsigned index path.
+        internal static bool HasTaggedLayout(Shader shader) =>
+            shader && shader.isSupported && shader.FindPropertyIndex("_SplatTaggedOrderV1") >= 0;
+
+        internal static bool HasTaggedLayout(ComputeShader shader) =>
+            shader && shader.HasKernel("SplatXRTaggedOrderV1") && shader.HasKernel("SplatXRGroupLayoutV1");
+
+        internal static bool CanReadTags(Material draw) =>
+            draw && HasTaggedLayout(draw.shader) && draw.IsKeywordEnabled("SPLATXR_BUFFERED") &&
+            draw.IsKeywordEnabled("SPLATXR_PACKED") && draw.IsKeywordEnabled("SPLATXR_DENSE_PROXIES") &&
+            draw.IsKeywordEnabled("SPLATXR_TRIM");
+
+        internal bool TaggedOrderReady => capture && Draw && HasTaggedLayout(capture.shader) &&
+            HasTaggedLayout(Draw.shader) && HasTaggedLayout(project);
+
         internal bool CanGroup(int entries) => Enabled && capacity >= entries && project && capture && Draw &&
             buffer != null && buffer.IsValid() && project.HasKernel("SplatXRGroupLayoutV1");
 
@@ -175,8 +191,9 @@ namespace SplatXR
         }
 
         internal bool Record(CommandBuffer commands, Camera camera, RenderTextureDescriptor desc, Material material,
-            MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily)
+            MaterialPropertyBlock properties, GraphicsBuffer order, int fieldFamily, bool tagged = false)
         {
+            if (tagged && (!TaggedOrderReady || !CanReadTags(material))) return false;
             return Dispatch(commands, camera, material, properties, order, fieldFamily, pages, kernels, 0, desc);
         }
 

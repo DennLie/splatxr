@@ -5,6 +5,7 @@ Shader "SplatXR/SplatShader"
 {
     Properties
     {
+        [HideInInspector] _SplatTaggedOrderV1 ("Signed LoD order layout", Float) = 1
 
         _ScaleFactor ("Scale Factor", Float) = 1.0
         [HideInInspector] _SplatPaintOffset ("Shared paint order", Integer) = 0
@@ -68,6 +69,9 @@ Shader "SplatXR/SplatShader"
 
             #define SPLATXR_BASE_PROJECTION
             #include "SplatXRProjection.cginc"
+            #ifndef SPLATXR_TAGGED_ORDER_V1
+            #error Expected a matching SplatXRProjection.cginc with signed LoD indices.
+            #endif
             ENDCG
         }
     }

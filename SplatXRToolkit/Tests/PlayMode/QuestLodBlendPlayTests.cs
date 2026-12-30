@@ -19,7 +19,7 @@ namespace SplatXR.Tests
             private readonly Texture2D pixel;
             private readonly GameObject model;
 
-            internal LiveScan(bool withDetail = false)
+            internal LiveScan(bool withDetail = false, bool originals = false, bool paged = false)
             {
                 Eye = new GameObject("Live LoD camera").AddComponent<Camera>();
                 Eye.enabled = false;
@@ -28,7 +28,8 @@ namespace SplatXR.Tests
                 Eye.cullingMask = 1 << 29;
                 Eye.clearFlags = CameraClearFlags.SolidColor;
                 Eye.backgroundColor = Color.clear;
-                target = new RenderTexture(129, 129, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+                int side = originals ? 513 : 129;
+                target = new RenderTexture(side, side, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
                 Eye.targetTexture = target;
                 pixel = new Texture2D(1, 1, TextureFormat.RGBA32, false, true);
                 model = new GameObject("Live LoD mesh") { layer = 29 };
@@ -49,9 +50,29 @@ namespace SplatXR.Tests
                 proxies[0] = Point(Vector3.forward, .9f);
                 proxies[64] = Point(Vector3.up, .9f);
                 proxies[80] = Point(Vector3.right, .9f);
-                var tree = new QuestLodTree(ids, new[] { new QuestLodCell(0, 256, 0) }, proxies);
+                var cells = new[] { new QuestLodCell(0, 256, 0) };
+                var detail = new[] { 1f, 1f, 1f };
+                if (originals)
+                {
+                    // A second, fully culled cell leaves space below the
+                    // original count for all 64 outgoing proxies.
+                    var outside = new QuestSplatData(new Vector3(50, 0, 2), Vector3.zero, .1f,
+                        new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+                    System.Array.Resize(ref objects, 512);
+                    System.Array.Resize(ref proxies, 168);
+                    System.Array.Resize(ref ids, 512);
+                    objects[0] = Point(Vector3.right, .9f);
+                    for (int i = 1; i < 256; ++i) objects[i] = Point(Vector3.zero, 0);
+                    for (int i = 256; i < 512; ++i) { objects[i] = outside; ids[i] = i; }
+                    for (int i = 84; i < proxies.Length; ++i) proxies[i] = outside;
+                    cells = new[] { cells[0], new QuestLodCell(256, 256, 84) };
+                    detail = new[] { 1f, 1f, 1f, 1f, 1f, 1f };
+                    Refine = Originals = true;
+                    Eye.renderingPath = RenderingPath.Forward;
+                }
+                var tree = new QuestLodTree(ids, cells, proxies);
                 using var bytes = new System.IO.MemoryStream();
-                QuestScenePackage.Write(bytes, objects, tree, new[] {1f, 1f, 1f});
+                QuestScenePackage.Write(bytes, objects, tree, detail);
                 bytes.Position = 0;
                 var data = QuestScenePackage.Read(bytes);
                 QuestDetailViews views = null;
@@ -63,22 +84,29 @@ namespace SplatXR.Tests
                         1500, .12f, 5, 2400f, 256, slots);
                     views = new QuestDetailViews(data.ContentId, 256, new[] {level});
                 }
-                Renderer = new QuestSplatRenderer(Source, 256, true, null, prepared: data, detailViews: views)
+                Renderer = new QuestSplatRenderer(Source, ids.Length, true, null,
+                    paged ? 256 * QuestPackedSplatData.Stride : long.MaxValue, prepared: data, detailViews: views)
                     { AllowDetailViews = false };
                 Assert.IsTrue(Renderer.PreparePackage(1000));
             }
 
-            internal bool Refine;
+            internal bool Refine, Originals;
+            internal Shader Composite;
+
+            internal T Member<T>(string name) => (T)typeof(QuestSplatRenderer).GetField(name,
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(Renderer);
+            internal GraphicsBuffer CurrentOrder => Member<GraphicsBuffer[]>("orders")[Member<int>("front")];
 
             internal void Tick(int limit, bool draw = true, bool mix = true, bool dense = true,
                 QuestLocalPulse first = default, QuestLocalPulse second = default, QuestSplatColor color = default,
-                Camera[] portals = null, bool fallback = false)
+                Camera[] portals = null, bool fallback = false, Camera alternate = null)
             {
-                Renderer.Render(Eye, Source, model.transform, 0, 0, false, default, default, default, limit,
+                Renderer.Render(alternate ? alternate : Eye, Source, model.transform, 0, 0, false, default, default, default, limit,
                     0, trimEdges: true, denseProxies: dense, preciseDistance: true, submit: draw,
                     skipPixelEstimate: true, stabilizeLod: true, gamePulse: first, secondPulse: second,
                     gameColor: color, blendLod: mix, portalLeft: portals?[0], portalRight: portals?[1],
-                    queuePortal: portals != null, blendLodFallback: fallback, refineDistance: Refine);
+                    queuePortal: portals != null, blendLodFallback: fallback, refineDistance: Refine,
+                    blendOriginals: Originals, scanComposite: Composite, isolatedScanSide: Composite ? 401 : 0);
             }
 
             internal void Join()
@@ -130,7 +158,7 @@ namespace SplatXR.Tests
                 try
                 {
                     RenderTexture.active = camera.targetTexture;
-                    pixel.ReadPixels(new Rect(64, 64, 1, 1), 0, 0);
+                    pixel.ReadPixels(new Rect(camera.targetTexture.width / 2, camera.targetTexture.height / 2, 1, 1), 0, 0);
                     return pixel.GetPixels32()[0];
                 }
                 finally { RenderTexture.active = previous; }
@@ -147,6 +175,533 @@ namespace SplatXR.Tests
                 Object.Destroy(model);
                 Object.Destroy(Source);
             }
+        }
+
+        [UnityTest]
+        public IEnumerator DisposingAfterADirectDrawHoldsDataForThatCameraOnly()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320);
+            Assert.AreEqual(64, active.AdditionalProxies);
+            var order = scan.CurrentOrder;
+            var page = scan.Member<GraphicsBuffer[]>("pages")[0];
+            active.Dispose();
+            active.Dispose();
+            Assert.IsTrue(order.IsValid(), "The submitted order must outlive the camera");
+            Assert.IsTrue(page.IsValid(), "The submitted scan data must outlive the camera");
+            Assert.IsFalse(active.Ready);
+            var pixel = scan.Read();
+            Assert.Greater(pixel.b, pixel.r);
+            Assert.Greater(pixel.r, 2);
+            yield return null;
+            yield return null;
+            Assert.IsFalse(order.IsValid());
+            Assert.IsFalse(page.IsValid());
+        }
+
+        [UnityTest]
+        public IEnumerator DisposingAHiddenSelectionReleasesImmediately()
+        {
+            using var scan = new LiveScan(originals: true);
+            scan.Tick(64, draw: false);
+            scan.Join();
+            yield return null;
+            scan.Tick(64, draw: false);
+            var order = scan.CurrentOrder;
+            var page = scan.Member<GraphicsBuffer[]>("pages")[0];
+            Assert.IsTrue(order.IsValid() && page.IsValid());
+            scan.Renderer.Dispose();
+            Assert.IsFalse(order.IsValid() || page.IsValid());
+            Assert.IsFalse(scan.Renderer.Ready);
+        }
+
+        private static IEnumerator StartOriginalUpgrade(LiveScan scan)
+        {
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320);
+            Assert.AreEqual(64, scan.Renderer.AdditionalProxies);
+            Assert.AreEqual(320, scan.Renderer.SubmittedCount);
+        }
+
+        private static void CleanOriginals(LiveScan scan)
+        {
+            Assert.Zero(scan.Renderer.AdditionalProxies);
+            Assert.Zero(scan.Renderer.BlendingGroups);
+            Assert.AreEqual(256, scan.Renderer.SubmittedCount);
+            var ids = new int[256];
+            scan.CurrentOrder.GetData(ids, 0, 0, ids.Length);
+            for (int i = 0; i < ids.Length; ++i) Assert.AreEqual(i, ids[i]);
+        }
+
+        [UnityTest]
+        public IEnumerator PortalsOnlyReceiveCleanOriginalIds()
+        {
+            using var scan = new LiveScan(originals: true);
+            yield return StartOriginalUpgrade(scan);
+            var eyes = new Camera[2];
+            try
+            {
+                for (int i = 0; i < eyes.Length; ++i)
+                {
+                    var eye = eyes[i] = new GameObject("Portal camera").AddComponent<Camera>();
+                    eye.CopyFrom(scan.Eye);
+                    eye.transform.SetParent(scan.Eye.transform, false);
+                    eye.enabled = true;
+                    eye.stereoTargetEye = StereoTargetEyeMask.None;
+                    eye.transform.position = (i == 0 ? Vector3.left : Vector3.right) * .01f;
+                    eye.targetTexture = new RenderTexture(scan.Eye.targetTexture.descriptor);
+                    Assert.IsTrue(eye.targetTexture.Create());
+                }
+                scan.Tick(320, portals: eyes);
+                CleanOriginals(scan);
+                Assert.IsTrue(scan.Renderer.PortalQueued(eyes[0], eyes[1]));
+                foreach (var eye in eyes)
+                {
+                    var p = scan.Read(eye);
+                    Assert.Greater(p.r, 170);
+                    Assert.Zero(p.b);
+                }
+            }
+            finally
+            {
+                foreach (var eye in eyes)
+                {
+                    if (!eye) continue;
+                    var texture = eye.targetTexture;
+                    eye.enabled = false;
+                    eye.targetTexture = null;
+                    if (texture && texture != scan.Eye.targetTexture)
+                    {
+                        texture.Release();
+                        Object.Destroy(texture);
+                    }
+                    Object.Destroy(eye.gameObject);
+                }
+            }
+        }
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator JoiningASecondScanRetiresTheSignedSoloOrder()
+        {
+            using var first = new LiveScan(originals: true);
+            using var second = new LiveScan(originals: true, paged: true);
+            var active = first.Renderer;
+            first.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                LoadWriter(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), QuestScanGroup.RequiredEntries(640)));
+            active.Projection.Enabled = true;
+            yield return StartOriginalUpgrade(first);
+            Assert.IsTrue(active.LastSubmission.PreparedProjection);
+            Assert.IsTrue(QuestScanGroup.TryBind(new[] { active, second.Renderer }, 640, out var group));
+            using (group)
+            {
+                CleanOriginals(first);
+                Assert.Zero(first.Eye.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
+                for (int n = 0; n < 8; ++n)
+                {
+                    second.Tick(320, alternate: first.Eye);
+                    first.Tick(320);
+                    if (group.QueuedInFrame(Time.frameCount)) break;
+                    first.JoinIfPending();
+                    second.JoinIfPending();
+                    yield return null;
+                }
+                Assert.IsTrue(group.QueuedInFrame(Time.frameCount), group.Status.ToString());
+                Assert.AreEqual(512, group.Count);
+                CleanOriginals(first);
+                CleanOriginals(second);
+                var p = first.Read();
+                Assert.Greater(p.r, 170);
+                Assert.Zero(p.b);
+            }
+            yield return null;
+            first.Tick(320);
+            CleanOriginals(first);
+            Assert.Greater(first.Read().r, 170);
+        }
+
+        [UnityTest]
+        public IEnumerator LateLensChangeKeepsOriginalWeightsOnTheVertexFallback()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            scan.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                LoadWriter(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 320));
+            active.Projection.Enabled = true;
+            yield return StartOriginalUpgrade(scan);
+            var pass = scan.Member<QuestScanPass>("scanPass");
+            Assert.IsTrue(pass.PreparedProjection);
+            var prior = scan.Eye.projectionMatrix;
+            var skew = prior;
+            skew.m20 = .01f;
+            scan.Eye.projectionMatrix = skew;
+            var p = scan.Read();
+            Assert.IsFalse(pass.PreparedProjection);
+            Assert.Greater(p.b, p.r);
+            Assert.Greater(p.r, 2);
+            scan.Eye.projectionMatrix = prior;
+            yield return null;
+            scan.Tick(320);
+            Assert.IsTrue(pass.PreparedProjection);
+            var second = scan.Read();
+            Assert.Greater(second.r, p.r);
+            Assert.Less(second.b, p.b);
+        }
+
+        [UnityTest]
+        public IEnumerator MissingTagSupportWithdrawsTheQueuedPass()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            scan.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                LoadWriter(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 320));
+            active.Projection.Enabled = true;
+            yield return StartOriginalUpgrade(scan);
+            var pass = scan.Member<QuestScanPass>("scanPass");
+            Assert.IsTrue(pass.PreparedProjection);
+            var material = scan.Member<Material>("material");
+            material.DisableKeyword("SPLATXR_TRIM");
+            Assert.Zero(scan.Read().a);
+            Assert.Zero(scan.Eye.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
+            Assert.IsFalse(pass.PreparedProjection);
+            yield return null;
+            scan.Source.shader = Shader.Find("SplatXR/SplatEffectPulse");
+            Assert.IsFalse(QuestScanProjection.HasTaggedLayout(scan.Source.shader));
+            active.SplatShader = scan.Source.shader;
+            scan.Tick(320);
+            CleanOriginals(scan);
+            Assert.Greater(scan.Read().r, 170);
+        }
+#endif
+
+        [UnityTest]
+        public IEnumerator SmallerLiveCapRejectsCompletedLargerListWithoutParents()
+        {
+            using var scan = new LiveScan(originals: true);
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            Assert.AreEqual(64, scan.Renderer.SubmittedCount);
+            int version = scan.Renderer.LastSubmission.Order;
+            yield return null;
+            scan.Tick(256);
+            scan.Join();
+            yield return null;
+            // All 256 originals would fit the old request exactly. It has no
+            // outgoing IDs, so a check on the parent count alone misses this.
+            scan.Tick(64);
+            Assert.AreEqual(64, scan.Renderer.SubmittedCount);
+            Assert.AreEqual(version, scan.Renderer.LastSubmission.Order);
+            Assert.Greater(scan.Read().b, 170);
+            scan.JoinIfPending();
+            yield return null;
+            scan.Tick(64);
+            Assert.AreEqual(64, scan.Renderer.SubmittedCount);
+            scan.Tick(1);
+            scan.Join();
+            yield return null;
+            scan.Tick(1);
+            // A fresh job at the minimum level must still cover the cell.
+            Assert.AreEqual(4, scan.Renderer.SubmittedCount);
+            Assert.IsTrue(scan.Renderer.OverBudget);
+        }
+
+        [UnityTest]
+        public IEnumerator HiddenUpgradeCannotReuseAnEarlierDirectBuffer()
+        {
+            using var scan = new LiveScan(originals: true);
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            var first = scan.CurrentOrder;
+            var expected = new int[64];
+            first.GetData(expected, 0, 0, expected.Length);
+            scan.Tick(320, draw: false);
+            Assert.AreEqual(64, scan.Renderer.AdditionalProxies);
+            scan.Tick(256, draw: false, mix: false);
+            Assert.AreEqual(256, scan.Renderer.SubmittedCount);
+            Assert.IsTrue(first.IsValid());
+            var retained = new int[64];
+            first.GetData(retained, 0, 0, retained.Length);
+            CollectionAssert.AreEqual(expected, retained);
+            Assert.AreNotSame(first, scan.CurrentOrder);
+            Assert.Greater(scan.Read().b, 170);
+        }
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator MixedPaintKeepsTheFirstCameraUntilEndOfFrame()
+        {
+            using var scan = new LiveScan(originals: true);
+            var active = scan.Renderer;
+            Assert.IsTrue(active.PreparePaintLayer(LoadWriter(), 320));
+            var layer = scan.Member<QuestPaintLayer>("paintLayer");
+            GraphicsBuffer Paint() => (GraphicsBuffer)typeof(QuestPaintLayer).GetField("output",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(layer);
+            var motion = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, Vector3.forward * 2f,
+                1.36, new Vector3(.9f, .8f, .7f), .95f).WithQuietZone(.1f);
+            var oil = default(QuestSplatColor).WithField(motion.WithPainting(QuestFieldPattern.Oil, Vector3.one, .75f));
+            var glass = default(QuestSplatColor).WithField(motion.WithPainting(QuestFieldPattern.LeadGlass, Vector3.one, 1));
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(256, color: oil);
+            scan.Join();
+            Assert.AreEqual(QuestFieldPattern.Oil, active.LastSubmission.GamePainting);
+            var original = Paint();
+            var first = scan.Member<Material>("material");
+            var expected = new int[192];
+            original.GetData(expected, 0, 0, expected.Length);
+            var camera = new GameObject("Second pigment camera").AddComponent<Camera>();
+            camera.enabled = false;
+            try
+            {
+                camera.CopyFrom(scan.Eye);
+                camera.enabled = false;
+                camera.targetTexture = scan.Eye.targetTexture;
+                scan.Tick(256, color: glass, alternate: camera);
+                Assert.AreEqual(256, active.SubmittedCount);
+                Assert.Zero(active.AdditionalProxies);
+                Assert.AreEqual(QuestFieldPattern.LeadGlass, active.LastSubmission.GamePainting);
+                Assert.AreNotSame(original, Paint());
+                Assert.AreNotSame(first, scan.Member<Material>("material"));
+                var retained = new int[192];
+                original.GetData(retained, 0, 0, retained.Length);
+                CollectionAssert.AreEqual(expected, retained);
+                scan.Read();
+                scan.Read(camera);
+                yield return null;
+                scan.Tick(256);
+                Assert.IsFalse(original.IsValid());
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                Object.Destroy(camera.gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator MixedPaintRetainsTaggedIdsOnBothProjectionPaths()
+        {
+            using var scan = new LiveScan(originals: true, paged: true);
+            var active = scan.Renderer;
+            var writer = LoadWriter();
+            Assert.IsTrue(active.PreparePaintLayer(writer, 320));
+            Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                writer, Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 320));
+            var motion = QuestSplatField.Sample(QuestFieldPattern.VoxelWave, Vector3.forward * 2f,
+                .4, new Vector3(.2f, .1f, .3f), .1f).WithQuietZone(.1f);
+            var style = default(QuestSplatColor).WithField(motion.WithPainting(QuestFieldPattern.Oil, Vector3.one, .8f));
+            scan.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            active.Projection.Enabled = true;
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320, color: style);
+            Assert.AreEqual(64, active.AdditionalProxies);
+            Assert.IsTrue(active.LastSubmission.PreparedProjection);
+            Assert.AreEqual(QuestFieldPattern.Oil, active.LastSubmission.GamePainting);
+            var a = scan.Read();
+            var layer = scan.Member<QuestPaintLayer>("paintLayer");
+            var output = (GraphicsBuffer)typeof(QuestPaintLayer).GetField("output",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(layer);
+            var ids = new int[320];
+            var painted = new int[320];
+            scan.CurrentOrder.GetData(ids, 0, 0, ids.Length);
+            output.GetData(painted, 0, 0, painted.Length);
+            Assert.Less(ids[0], 0);
+            CollectionAssert.AreEqual(ids, painted);
+            active.Projection.Enabled = false;
+            scan.Tick(320, color: style);
+            Assert.IsFalse(active.LastSubmission.PreparedProjection);
+            Assert.AreEqual(QuestFieldPattern.Oil, active.LastSubmission.GamePainting);
+            var b = scan.Read();
+            Assert.Greater(a.a, 25);
+            Assert.That((int)b.a, Is.EqualTo((int)a.a).Within(4));
+            Assert.That((int)b.r, Is.EqualTo((int)a.r).Within(4));
+            Assert.That((int)b.b, Is.EqualTo((int)a.b).Within(4));
+        }
+#endif
+
+        [UnityTest]
+        public IEnumerator LiveOriginalUpgradeAdvancesOnSubmissions() => OriginalUpgrade(false, false);
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator ProjectedOriginalUpgradeHasTheSameEndpoints() => OriginalUpgrade(true, false);
+
+        [UnityTest]
+        public IEnumerator PagedOriginalUpgradeHasTheSameEndpoints() => OriginalUpgrade(true, true);
+
+        private static ComputeShader LoadWriter()
+        {
+            string asset = UnityEditor.AssetDatabase.GUIDToAssetPath("df7104a321fe4977b634b76f242af262");
+            return UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(asset);
+        }
+#endif
+
+        private static IEnumerator OriginalUpgrade(bool compute, bool paged)
+        {
+            using var scan = new LiveScan(originals: true, paged: paged);
+            var active = scan.Renderer;
+#if UNITY_EDITOR
+            if (compute)
+            {
+                scan.Composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+                Assert.IsTrue(active.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                    LoadWriter(), Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 320));
+                active.Projection.Enabled = true;
+            }
+#endif
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            Assert.AreEqual(64, active.SubmittedCount);
+            Assert.Greater(scan.Read().b, 170);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320);
+            Assert.AreEqual(320, active.SubmittedCount);
+            Assert.AreEqual(64, active.ProxyCount);
+            Assert.AreEqual(64, active.AdditionalProxies);
+            Assert.AreEqual(1, active.BlendingGroups);
+            Assert.AreEqual(compute, active.LastSubmission.PreparedProjection);
+            int version = active.LastSubmission.Order;
+            var a = scan.Read();
+            Assert.Greater(a.b, a.r);
+            Assert.Greater(a.r, 2);
+            yield return null;
+            scan.Tick(320, false);
+            yield return null;
+            scan.Tick(320);
+            var b = scan.Read();
+            Assert.Less(b.b, a.b);
+            Assert.Greater(b.r, a.r);
+            scan.Tick(320);
+            yield return null;
+            scan.Tick(320);
+            var c = scan.Read();
+            Assert.Less(c.b, b.b);
+            Assert.Greater(c.r, b.r);
+            Assert.Greater(c.b, 0);
+            yield return null;
+            scan.Tick(320);
+            var end = scan.Read();
+            Assert.AreEqual(0, end.b);
+            Assert.Greater(end.r, c.r);
+            Assert.Zero(active.BlendingGroups);
+            Assert.AreEqual(version, active.LastSubmission.Order);
+            Assert.AreEqual(64, active.AdditionalProxies);
+            yield return null;
+            scan.Originals = false;
+            scan.Tick(320);
+            Assert.AreEqual(256, active.SubmittedCount);
+            Assert.Zero(active.ProxyCount);
+            Assert.Zero(active.AdditionalProxies);
+            Assert.AreEqual(end, scan.Read());
+            var ids = new int[256];
+            scan.CurrentOrder.GetData(ids, 0, 0, ids.Length);
+            for (int i = 0; i < ids.Length; ++i) Assert.AreEqual(i, ids[i]);
+        }
+
+        [UnityTest]
+        public IEnumerator PendingOriginalUpgradeCannotReachAnIneligibleDraw()
+        {
+            using var scan = new LiveScan(originals: true);
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320, dense: false);
+            Assert.Zero(scan.Renderer.AdditionalProxies);
+            Assert.Zero(scan.Renderer.BlendingGroups);
+            scan.JoinIfPending();
+            yield return null;
+            scan.Tick(320, dense: false);
+            Assert.AreEqual(256, scan.Renderer.SubmittedCount);
+            Assert.Greater(scan.Read().r, 210);
+            var ids = new int[256];
+            scan.CurrentOrder.GetData(ids, 0, 0, ids.Length);
+            for (int i = 0; i < ids.Length; ++i) Assert.AreEqual(i, ids[i]);
+        }
+
+        [UnityTest]
+        public IEnumerator RepeatedLiveUploadKeepsTheSubmittedOrderAndShaderAlive()
+        {
+            using var scan = new LiveScan(originals: true);
+            var renderer = scan.Renderer;
+            scan.Tick(64);
+            scan.Join();
+            yield return null;
+            scan.Tick(64);
+            yield return null;
+            scan.Tick(320);
+            scan.Join();
+            yield return null;
+            scan.Tick(320);
+            Assert.AreEqual(64, renderer.AdditionalProxies);
+            var first = scan.CurrentOrder;
+            var original = scan.Member<Material>("material");
+            var baseline = new int[320];
+            first.GetData(baseline, 0, 0, baseline.Length);
+            Assert.Less(baseline[0], 0);
+            scan.Tick(256, mix: false, dense: false);
+            Assert.AreEqual(256, renderer.SubmittedCount);
+            scan.Join();
+            scan.Tick(256, mix: false, dense: false);
+            Assert.AreNotSame(original, scan.Member<Material>("material"));
+            Assert.IsTrue(original.IsKeywordEnabled("SPLATXR_DENSE_PROXIES"));
+            Assert.IsTrue(original.IsKeywordEnabled("SPLATXR_TRIM"));
+            Assert.IsTrue(first.IsValid());
+            var retained = new int[320];
+            first.GetData(retained, 0, 0, retained.Length);
+            CollectionAssert.AreEqual(baseline, retained);
+            Assert.AreNotSame(first, scan.CurrentOrder);
+            yield return null;
+            scan.Tick(256, mix: false, dense: false);
+            Assert.Zero(renderer.AdditionalProxies);
+            var clean = scan.Read();
+            Assert.Greater(clean.r, 210);
+            Assert.Zero(clean.b);
         }
 
         [UnityTest]

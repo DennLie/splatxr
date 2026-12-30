@@ -49,6 +49,8 @@ namespace SplatXR
         internal QuestScanWarmup Warmup { get; private set; }
         private CommandBuffer commands;
         private Material composite;
+        private Material taggedDraw;
+        private QuestScanProjection taggedWriter;
         private int frame;
         private int layerMask;
         private RenderTexture destination;
@@ -117,8 +119,10 @@ namespace SplatXR
             int isolatedScanSide = 0, QuestFieldFragments pieces = null,
             MaterialPropertyBlock flight = null, bool warmup = false, QuestScanProjection projection = null,
             GraphicsBuffer order = null, int fieldFamily = -1, QuestScanGroup group = null,
-            QuestBrushLayer brush = null, QuestSplatField brushField = default)
+            QuestBrushLayer brush = null, QuestSplatField brushField = default, bool tagged = false)
         {
+            if (tagged && (group != null || !QuestScanProjection.HasTaggedLayout(shader) ||
+                           !QuestScanProjection.CanReadTags(material))) return false;
             if ((camera.cullingMask & (1 << layer)) == 0 || !Neutral(material) ||
                 !Target(camera, out var desc)) return false;
 
@@ -179,7 +183,7 @@ namespace SplatXR
             // Never route an idle request through the visible vertex fallback.
             if (warmup && !prepared) pieces = null;
             bool projected = isolated && projection != null && (group == null
-                ? projection.Record(commands, camera, desc, material, properties, order, fieldFamily)
+                ? projection.Record(commands, camera, desc, material, properties, order, fieldFamily, tagged)
                 : group.Record(commands, camera, desc, raster));
             if (group != null && !projected)
             {
@@ -267,6 +271,8 @@ namespace SplatXR
             brushCount = marks;
             fallback = group == null && (projected || hidden.SharedProjection || marks > 0 || shapes > 0) ? (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
+            taggedDraw = tagged ? material : null;
+            taggedWriter = tagged && projected ? projection : null;
             frame = Time.frameCount;
             layerMask = group?.LayerMask ?? (1 << layer);
             destination = camera.targetTexture;
@@ -275,12 +281,19 @@ namespace SplatXR
             return true;
         }
 
+        // A late camera change can replace the queued compute projection
+        // with a vertex draw. Both readers must still accept this order.
+        private bool LayoutCurrent() => ReferenceEquals(taggedDraw, null) ||
+            (QuestScanProjection.CanReadTags(taggedDraw) && composite &&
+             QuestScanProjection.HasTaggedLayout(composite.shader) &&
+             (taggedWriter == null || taggedWriter.TaggedOrderReady));
+
         private void Expire(Camera camera)
         {
             // A command buffer outlives its submission. A camera may be
             // reused by another view between Update and the render callback.
             if (frame != Time.frameCount || !attached ||
-                (camera == attached && ((camera.cullingMask & layerMask) != layerMask ||
+                (camera == attached && (!LayoutCurrent() || (camera.cullingMask & layerMask) != layerMask ||
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
@@ -290,7 +303,8 @@ namespace SplatXR
                 var draw = fallback;
                 if (!draw.material || !draw.mesh || !composite ||
                     !Queue(camera, composite.shader, draw.layer, draw.mesh, draw.material, draw.properties,
-                        draw.instances, null, draw.side, queuedPieces, draw.flight, draw.warmup))
+                        draw.instances, null, draw.side, queuedPieces, draw.flight, draw.warmup,
+                        tagged: !ReferenceEquals(taggedDraw, null)))
                     Detach();
             }
         }
@@ -305,6 +319,8 @@ namespace SplatXR
             attached = null;
             PreparedFlight = false;
             PreparedProjection = false;
+            taggedDraw = null;
+            taggedWriter = null;
             brushCount = wingCount = 0;
             Warmup = default;
             fallback = default;

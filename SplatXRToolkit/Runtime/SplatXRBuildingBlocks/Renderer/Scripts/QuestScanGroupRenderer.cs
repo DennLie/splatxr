@@ -49,6 +49,12 @@ namespace SplatXR
 
             internal void Attach(QuestScanGroup group)
             {
+                if (owner.cascading)
+                {
+                    owner.scanPass?.Detach();
+                    owner.BeginOrderFrame();
+                    owner.StopBlend();
+                }
                 Group = group;
                 owner.groupSlot = this;
                 DetachPass();
@@ -76,6 +82,11 @@ namespace SplatXR
             // job may mutate Order. Never read a worker's arrays from Offer.
             internal void Publish(int[] ids, bool joined)
             {
+                if (owner.cascading || owner.taggedOrder)
+                {
+                    publication = QuestScanOrder.Result.Stale;
+                    return;
+                }
                 var list = Group.Order;
                 int count = owner.orderCount;
                 int version = owner.orderVersion;
@@ -102,7 +113,7 @@ namespace SplatXR
                 QuestLodBlend.Pose pose, int groups, bool pulse, QuestScanProbe probe,
                 QuestFieldFragments pieces, MaterialPropertyBlock flight, bool warmup)
             {
-                if (!QuestScanPass.Neutral(owner.material) ||
+                if (owner.cascading || owner.taggedOrder || !QuestScanPass.Neutral(owner.material) ||
                     (Index == 0 ? !composite || side <= 0 : pieces != null))
                 {
                     Group.Reject(QuestScanGroupStatus.Unsupported);

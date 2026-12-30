@@ -419,8 +419,9 @@ namespace SplatXR.Tests
             Assert.IsFalse(active.UsingDetailView);
             Assert.IsTrue(active.TemporaryCoverage);
             Assert.AreEqual(1, active.SubmittedCount, "missing coverage on effect start");
-            var copy = (Material)typeof(QuestSplatRenderer).GetField("material",
+            Material CurrentMaterial() => (Material)typeof(QuestSplatRenderer).GetField("material",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(active);
+            var copy = CurrentMaterial();
             Assert.Zero(copy.GetFloat("_EffectActive"));
             Assert.AreEqual(1f, material.GetFloat("_EffectActive"));
             FinishSelection(active);
@@ -429,7 +430,14 @@ namespace SplatXR.Tests
             Assert.Greater(active.SubmittedCount, 0);
             Assert.AreEqual(1f, material.GetFloat("_EffectActive"));
             Assert.AreEqual(.25f, material.GetFloat("_EffectTime"));
-            Assert.AreEqual(1f, copy.GetFloat("_EffectActive"));
+            // The first draw can still be waiting for this camera. Its
+            // temporary coverage must not acquire the resumed effect.
+            var resumed = CurrentMaterial();
+            Assert.AreNotSame(copy, resumed);
+            Assert.Zero(copy.GetFloat("_EffectActive"));
+            Assert.Zero(copy.GetFloat("_EffectTime"));
+            Assert.AreEqual(1f, resumed.GetFloat("_EffectActive"));
+            Assert.AreEqual(.25f, resumed.GetFloat("_EffectTime"));
         }
 
         private static void NoDetailSort(QuestSplatRenderer active, int budget)

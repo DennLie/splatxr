@@ -113,6 +113,16 @@ namespace SplatXR
             foreach (var slot in slots) slot.Attach(this);
         }
 
+        // A visibility change on a secondary member can happen before
+        // PreCull. Its order and material also belong to the leader.
+        internal void BeforeMemberUpdate(Slot slot)
+        {
+            if (Frame != Time.frameCount) return;
+            if (Status == QuestScanGroupStatus.Queued ||
+                (Status == QuestScanGroupStatus.Waiting && offered != 0 && members[slot.Index].Data != null))
+                Reject(QuestScanGroupStatus.Waiting);
+        }
+
         internal void Reject(QuestScanGroupStatus status)
         {
             slots[0].DetachPass();

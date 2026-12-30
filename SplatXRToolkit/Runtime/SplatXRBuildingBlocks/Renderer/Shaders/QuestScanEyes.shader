@@ -1,5 +1,9 @@
 Shader "Hidden/SplatXR/QuestScanEyes"
 {
+    Properties
+    {
+        [HideInInspector] _SplatTaggedOrderV1 ("Signed LoD order layout", Float) = 1
+    }
     SubShader
     {
         Pass
