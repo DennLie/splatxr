@@ -92,6 +92,10 @@ A switch uses a live order at the proposed pose. The loader checks a source samp
 
 Wait for `sceneChanged` to acknowledge the new file. On failure check `LastError` when `IsLoading` clears. `CancelLoad()` abandons the request and keeps the previous room. `ClearScene()` also forgets the room saved while disabled. Budget for both rooms during a switch. Once framed, `TryFrameCurrent(camera)` explicitly reapplies the start relative to that camera and returns false if the placement check fails. Resuming the same file preserves the current pose.
 
+After a successful framed load, call `TryGetFramedAnchor(out Vector3 point, out int slot, out int sourceIndex)` to target the scan in a game effect. The point is in scan coordinates before the material's scale, including the X reflection performed when packing the source. Do not reflect it again. The packed slot and the original source index can differ. The loader samples up to 256 depth ranges of the first live order and records a qualifying original near the proposed view target. This identifies a submitted center inside the camera frustum, including both eyes in stereo. Later movement, occlusion and changing detail levels can hide it.
+
+Do not reuse a previous scene's point if the method returns false. It returns false while loading, on a clear, after a load without framing and if no original was confirmed. Visible proxies can suffice for the view but cannot provide a source index. A change to the crop or an opacity threshold stricter than the one confirmed at load time may also disable the anchor. A resume of the same verified file retains the anchor. Wait for the new `sceneChanged` event before restarting a local effect.
+
 ## Quest detail views (experimental)
 
 An optional `.sxrv` file stores compact lists of 3D splats for selected viewpoints. Unity prepares the lists from the matching `.sxrq` scene. Both eyes use the same membership. The renderer projects the splats from the current eye positions and reorders them as the viewer moves. Each list favors visible detail near the prepared forward direction. No eye tracking or background texture is required.
@@ -400,8 +404,12 @@ surface in the packed base shader. It works with a prepared scene loaded by
    on your target headset.
 
 The vertex shader evaluates each original or proxy at its world center
-for every quad corner. The factor multiplies graded RGB. Opacity, coverage, ordering and
-visibility selection stay unchanged. Both portal cameras use the same
+for every quad corner. The factor attenuates the final linear RGB after
+grading and game lighting. On a scan target the shader encodes that result
+before blending. Signed and over-range channels retain their previous
+multiplication. Quantization and display-space blending can affect the
+result for overlapping splats. Opacity, coverage, ordering and visibility
+selection stay unchanged. Both portal cameras use the same
 world-space shadow. Packed animation shaders omit this effect. There is no
 additional texture or shadow render pass. Large splats can soften the
 boundary. A single sphere approximates light occlusion along a single

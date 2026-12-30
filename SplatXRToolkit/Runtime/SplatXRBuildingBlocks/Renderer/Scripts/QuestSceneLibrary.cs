@@ -75,9 +75,11 @@ namespace SplatXR
             public readonly string Scene, Views, Colors, Archive;
             public readonly bool Frame;
             public readonly QuestSceneStart? Home;
+            public readonly int Anchor;
+            public readonly ushort AlphaCutoff;
 
             public PayloadIds(string scene, string views, string colors, string archive = null,
-                bool frame = false, QuestSceneStart? home = null)
+                bool frame = false, QuestSceneStart? home = null, int anchor = -1, ushort alphaCutoff = 0)
             {
                 Scene = scene;
                 Views = views;
@@ -85,6 +87,8 @@ namespace SplatXR
                 Archive = archive;
                 Frame = frame;
                 Home = home;
+                Anchor = anchor;
+                AlphaCutoff = alphaCutoff;
             }
 
             public bool Valid => QuestScenePackage.ValidId(Scene) &&
@@ -266,6 +270,36 @@ namespace SplatXR
             if (IsLoading || Current?.Fragments != fragments || !TryGetSourceIndex(slot, out sourceIndex))
                 return false;
             anchor = Centers[slot];
+            return true;
+        }
+
+        /// <summary>
+        /// Return an original selected and in view at the first framed draw.
+        /// Coordinates are scan-local, before material scaling. The slot is a
+        /// packed index, the source index refers to the original input.
+        /// A later viewpoint, occlusion or LoD change can hide that point.
+        /// A frame with only proxies never supplies an original. Re-enabling
+        /// the same verified file preserves its anchor without moving the rig.
+        /// </summary>
+        public bool TryGetFramedAnchor(out Vector3 point, out int slot, out int sourceIndex)
+        {
+            point = default;
+            slot = sourceIndex = -1;
+            var ids = currentIds;
+            if (IsLoading || Current == null || ids?.Home == null || ids.Anchor < 0 ||
+                !owner || !owner.isActiveAndEnabled || !TryGetSourceIndex(ids.Anchor, out int source))
+                return false;
+            var mesh = GetComponent<MeshRenderer>();
+            if (!mesh || !mesh.enabled || mesh.forceRenderingOff) return false;
+            var material = mesh.sharedMaterial;
+            if (!material || !material.HasProperty("_Transparency") ||
+                QuestSceneStart.AlphaFloor(material.GetFloat("_Transparency")) > ids.AlphaCutoff)
+                return false;
+            var center = Centers[ids.Anchor];
+            if (!QuestSceneStart.InCrop(owner, center)) return false;
+            point = center;
+            slot = ids.Anchor;
+            sourceIndex = source;
             return true;
         }
 
@@ -688,7 +722,7 @@ namespace SplatXR
                             float opacity = source.GetFloat("_Transparency");
                             if (QuestSceneStart.AlphaFloor(opacity) > startSamples.Cutoff || !nextStart.Value.CanTarget(owner, opacity))
                                 throw new InvalidOperationException("The selected start is cropped or transparent.");
-                            var pose = candidate.StartPlacement ??= new QuestSceneStart.Placement(nextStart.Value, camera, scale, startSamples);
+                            var pose = candidate.StartPlacement ??= new QuestSceneStart.Placement(nextStart.Value, camera, scale, startSamples, owner);
                             if (!pose.InView(camera, scale))
                                 throw new InvalidOperationException("The proposed scan start is outside this view.");
                         }
@@ -711,11 +745,12 @@ namespace SplatXR
                         var pose = candidate.StartPlacement;
                         transform.SetPositionAndRotation(pose.Position, pose.Rotation);
                         candidate.StartPlacement = null;
+                        ushort cutoff = startSamples.Cutoff;
                         startSamples = null;
                         // Resume the same verified files at the current position.
                         // A recenter is a separate, explicit user action.
                         pendingIds = new PayloadIds(pendingIds.Scene, pendingIds.Views, pendingIds.Colors,
-                            pendingIds.Archive, home: nextStart);
+                            pendingIds.Archive, home: nextStart, anchor: pose.Anchor, alphaCutoff: cutoff);
                         nextStart = null;
                     }
                     owner.PackageReady();

@@ -99,6 +99,30 @@ float _SplatFilterReferenceHeight;
 float4 _SplatShadowSphere; // world center, inverse radius
 float4 _SplatShadowRay;    // direction of incoming light, strength
 float _SplatShadowReach;   // inverse maximum distance
+// Input is the final straight RGB after paint, grading and game lighting.
+// Match the scan composite's sRGB decoder. Preserve authored values outside
+// the display range and the original multiply on a linear target.
+float3 SplatShadowRGB(float3 rgb, float transmission, bool encoded)
+{
+    float3 shaded = rgb * transmission;
+    UNITY_BRANCH if (encoded && transmission > 0.0 && transmission < 1.0)
+    {
+        // At the linear toe, attenuation already commutes with encoding.
+        // On the upper segment the 1.055 factors cancel for all channels.
+        float3 upper = step(0.04045, rgb) * step(rgb, 1.0);
+        float3 offset = saturate(rgb) + 0.055;
+        float3 code = offset * pow(saturate(transmission), 1.0 / 2.4) - 0.055;
+        float3 crossed = upper * (1.0 - step(0.04045, code));
+        UNITY_BRANCH if (any(crossed > 0.5))
+        {
+            float3 toe = (12.92 * transmission) * pow(offset / 1.055, 2.4);
+            code = lerp(code, toe, crossed);
+        }
+        shaded = lerp(shaded, code, upper);
+    }
+    return shaded;
+}
+
 float SplatShadowFactor(float3 center)
 {
     // At each original or proxy center, project the sphere along a
@@ -1037,7 +1061,8 @@ v2f vert (appdata v)
 #endif
     #endif
     #if defined(SPLATXR_SPHERE_ACTIVE)
-    o.colorOpacity.rgb *= SplatShadowFactor(lightCenter);
+    o.colorOpacity.rgb = SplatShadowRGB(o.colorOpacity.rgb, SplatShadowFactor(lightCenter),
+        _SplatEncodedScan > 0.5);
     #endif
 
     return o;

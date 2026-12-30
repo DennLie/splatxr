@@ -38,10 +38,14 @@ namespace SplatXR
 
         internal bool CanTarget(BaseRendererSplatXR renderer, float transparency)
         {
-            if (probeAlpha < AlphaFloor(transparency)) return false;
+            return probeAlpha >= AlphaFloor(transparency) && InCrop(renderer, Probe);
+        }
+
+        internal static bool InCrop(BaseRendererSplatXR renderer, Vector3 center)
+        {
             if (!renderer.EnableCropping) return true;
             renderer.GetCropBounds(out var low, out var high, out var rotation);
-            var p = Quaternion.Inverse(Quaternion.Euler(rotation)) * (Probe - (low + high) * .5f);
+            var p = Quaternion.Inverse(Quaternion.Euler(rotation)) * (center - (low + high) * .5f);
             var half = (high - low) * .5f;
             return Mathf.Abs(p.x) <= half.x && Mathf.Abs(p.y) <= half.y && Mathf.Abs(p.z) <= half.z;
         }
@@ -84,6 +88,7 @@ namespace SplatXR
                 alpha[bin] = a;
             }
 
+            internal bool Original(int index) => (uint)index < originalCount;
             internal bool Passes(int index) => (drawable[index >> 5] & (1u << (index & 31))) != 0;
 
             private static bool Along(Vector3[] points, ushort[] opacity, int length, Vector3 eye,
@@ -180,8 +185,11 @@ namespace SplatXR
 
             private readonly Camera lens;
             private readonly Samples samples;
+            private readonly BaseRendererSplatXR renderer;
+            internal int Anchor { get; private set; } = -1;
 
-            internal Placement(in QuestSceneStart start, Camera camera, float scale, Samples samples = null)
+            internal Placement(in QuestSceneStart start, Camera camera, float scale, Samples samples = null,
+                BaseRendererSplatXR renderer = null)
             {
                 var facing = camera.transform.forward;
                 facing.y = 0;
@@ -189,6 +197,7 @@ namespace SplatXR
                     throw new InvalidOperationException("Look ahead to place a scan with positive scale.");
                 this.scale = scale;
                 this.samples = samples;
+                this.renderer = renderer;
                 lens = camera;
                 Rotation = Quaternion.LookRotation(facing, Vector3.up) *
                     Quaternion.Inverse(Quaternion.LookRotation(start.Forward, Vector3.up));
@@ -218,21 +227,44 @@ namespace SplatXR
             // Test up to 256 depths. Skip transparent records using the read-time mask.
             internal void CheckOrder(Vector3[] centers, int[] order, int count)
             {
+                Anchor = -1;
+                float nearest = float.PositiveInfinity;
+                bool visible = false;
                 int slices = Math.Min(256, count);
                 int begin = 0;
                 for (int s = 1; s <= slices; ++s)
                 {
+                    bool checkedProxy = visible;
                     int end = (int)((long)count * s / slices);
                     for (int i = begin; i < end; ++i)
                     {
                         int id = order[i];
                         if ((uint)id >= centers.Length || !samples.Passes(id)) continue;
-                        if (Visible(Matrix.MultiplyPoint3x4(centers[id] * scale))) return;
-                        break;
+                        bool original = samples.Original(id);
+                        if (!original && checkedProxy) continue;
+                        if (!original) checkedProxy = true;
+                        var p = centers[id];
+                        if (renderer && !InCrop(renderer, p)) continue;
+                        var world = Matrix.MultiplyPoint3x4(p * scale);
+                        float distance = (world - probe).sqrMagnitude;
+                        // Preserve the first qualifying proxy as a visibility
+                        // witness, then inspect one original per depth range.
+                        if (original)
+                        {
+                            if (distance < nearest && Visible(world))
+                            {
+                                visible = true;
+                                Anchor = id;
+                                nearest = distance;
+                                if (distance == 0f) return;
+                            }
+                            break;
+                        }
+                        if (!visible && Visible(world)) visible = true;
                     }
                     begin = end;
                 }
-                throw new InvalidOperationException("No visible start sample in the selected order.");
+                if (!visible) throw new InvalidOperationException("No visible start sample in the selected order.");
             }
         }
     }

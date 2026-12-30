@@ -6133,6 +6133,65 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator SphereTransmissionFollowsFinalColorOnLinearAndScanTargets()
+        {
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("The display-space composite requires a linear project.");
+            var composite = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            Assert.IsNotNull(composite);
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            camera.fieldOfView = 60.7716f;
+            renderer.questSplatBudget = 2;
+            renderer.questIsolatedScanSide = 0;
+            library.initialFile = Create("shadow-" + System.Guid.NewGuid().ToString("N") + ".sxrq",
+                new Vector3(.5f, .75f, .25f));
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var caster = new GameObject("Transmission probe");
+            try
+            {
+                caster.transform.position = Vector3.forward * 1.5f;
+                var collider = caster.AddComponent<SphereCollider>();
+                collider.radius = .1f;
+                library.shadowDirection = Vector3.forward;
+                library.shadowDistance = 1.5f;
+                library.shadowStrength = .7f;
+                var tint = QuestSplatColor.Global(Vector3.forward, .35f);
+                var wave = QuestLightWave.Shell(Vector3.forward * 2f, 0f, .5f, Vector3.up, .6f);
+                foreach (var color in new[] { default(QuestSplatColor), tint, tint.WithWave(wave) })
+                foreach (bool scan in new[] { false, true })
+                {
+                    renderer.QuestColor = color;
+                    renderer.questScanComposite = scan ? composite : null;
+                    library.shadowCaster = null;
+                    yield return null;
+                    yield return null;
+                    var lit = Sample();
+                    Assert.AreEqual(scan, renderer.QuestLastSubmission.ScanPass);
+                    Assert.AreEqual(color.Active, renderer.QuestLastSubmission.GameColor);
+                    Assert.AreEqual(color.Wave.Active, renderer.QuestLastSubmission.GameWave);
+                    Assert.Greater(lit.a, .9f);
+                    Assert.Greater(lit.g, .1f);
+                    library.shadowCaster = collider;
+                    yield return null;
+                    yield return null;
+                    var shaded = Sample();
+                    Assert.IsTrue(library.UsingSphereShadow);
+                    Assert.AreEqual(scan, renderer.QuestLastSubmission.ScanPass);
+                    Assert.IsFalse(renderer.QuestLastSubmission.PreparedProjection);
+                    Assert.AreEqual(lit.a, shaded.a, .001f);
+                    // The scan target quantizes the two samples independently to UNorm8.
+                    for (int c = 0; c < 3; ++c)
+                        Assert.AreEqual(lit[c] * .3f, shaded[c], scan ? .008f : .002f,
+                            $"channel {c}, scan {scan}, wave {color.Wave.Active}, lit {lit}, shaded {shaded}");
+                }
+            }
+            finally { Object.Destroy(caster); }
+        }
+
+        [UnityTest]
         public IEnumerator MovingSphereShadesScanWithoutRedrawingTheOrder()
         {
             library.initialFile = red;
@@ -6899,6 +6958,114 @@ namespace SplatXR.Tests
                 Assert.AreEqual(origin, scene.transform.localToWorldMatrix);
                 if (requireRed) Assert.Greater(Sample().r, .9f);
             }
+        }
+
+        private void AssertNoFramedAnchor()
+        {
+            Assert.IsFalse(library.TryGetFramedAnchor(out var point, out int slot, out int source));
+            Assert.AreEqual(Vector3.zero, point);
+            Assert.AreEqual(-1, slot);
+            Assert.AreEqual(-1, source);
+        }
+
+        private Vector3 AssertFramedAnchor(int expectedSlot, int expectedSource)
+        {
+            Assert.IsTrue(library.TryGetFramedAnchor(out var point, out int slot, out int source),
+                "A framed scan must expose an original in its first order.");
+            Assert.AreEqual(expectedSlot, slot);
+            Assert.AreEqual(expectedSource, source);
+            Assert.IsTrue(library.TryGetSourceIndex(slot, out int direct));
+            Assert.AreEqual(source, direct);
+            Assert.AreEqual(library.Centers[slot], point);
+            return point;
+        }
+
+        [UnityTest]
+        public IEnumerator FramedAnchorKeepsPackedSlotAndSourceIdDistinct()
+        {
+            AssertNoFramedAnchor();
+            library.streamPackedData = true;
+            var subject = StartFile(50, tail: 0);
+            int eventSlot = -1;
+            library.sceneChanged.AddListener(file =>
+            {
+                if (file == subject && library.TryGetFramedAnchor(out _, out int slot, out _))
+                    eventSlot = slot;
+            });
+            yield return LoadAtStart(subject, true);
+            var point = AssertFramedAnchor(1, 0);
+            Assert.AreEqual(1, eventSlot);
+            // QuestSplatData reflects the input X coordinate at packing time.
+            Assert.AreEqual(new Vector3(-50, 0, 2), point);
+            var view = camera.WorldToViewportPoint(scene.transform.TransformPoint(point));
+            Assert.That(view.x, Is.InRange(.02f, .98f));
+            Assert.That(view.y, Is.InRange(.02f, .98f));
+            Assert.Greater(view.z, camera.nearClipPlane);
+            Assert.Less(view.z, camera.farClipPlane);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedAnchorSelectsTheTailWhenTheFirstSourceIsTransparent()
+        {
+            var subject = StartFile(0, 0, tail: 1);
+            scene.SetActive(true);
+            library.LoadFramedScene(subject, SceneId(subject));
+            yield return WaitFor(() => library.CurrentFile == subject);
+            Assert.AreEqual(new Vector3(-.6f, 0, 2), AssertFramedAnchor(0, 1));
+        }
+
+        [UnityTest]
+        public IEnumerator FramedAnchorNeverUsesAnOpaqueProxyAsAnOriginal()
+        {
+            renderer.questSplatBudget = 1;
+            library.streamPackedData = true;
+            yield return LoadAtStart(StartFile(0), true);
+            Assert.AreEqual(1, renderer.QuestSubmittedCount);
+            AssertNoFramedAnchor();
+        }
+
+        [UnityTest]
+        public IEnumerator FramedAnchorIsUnscaledAndRespectsChangesToTheCrop()
+        {
+            material.SetFloat("_ScaleFactor", .5f);
+            yield return LoadAtStart(StartFile(0, tail: 0), true);
+            Assert.AreEqual(new Vector3(0, 0, 2), AssertFramedAnchor(1, 0));
+            renderer.SetCropBounds(new Vector3(-1, -2, 2.2f), new Vector3(1, 2, 3));
+            renderer.SetCroppingEnabled(true);
+            AssertNoFramedAnchor();
+            renderer.SetCroppingEnabled(false);
+            AssertFramedAnchor(1, 0);
+            material.SetFloat("_Transparency", 0);
+            AssertNoFramedAnchor();
+            material.SetFloat("_Transparency", 1);
+            AssertFramedAnchor(1, 0);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedAnchorBelongsOnlyToTheVerifiedPublication()
+        {
+            var subject = StartFile(0, tail: 0);
+            yield return LoadAtStart(subject, true);
+            AssertFramedAnchor(1, 0);
+            library.LoadFramedScene(green, SceneId(red));
+            Assert.IsTrue(library.IsLoading);
+            AssertNoFramedAnchor();
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            AssertFramedAnchor(1, 0);
+            scene.transform.position = Vector3.right * 2;
+            renderer.enabled = false;
+            AssertNoFramedAnchor();
+            renderer.enabled = true;
+            yield return WaitFor(() => library.CurrentFile == subject);
+            Assert.AreEqual(Vector3.right * 2, scene.transform.position);
+            AssertFramedAnchor(1, 0);
+            library.LoadVerifiedScene(subject, SceneId(subject));
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(subject, library.CurrentFile, library.LastError);
+            AssertNoFramedAnchor();
+            library.ClearScene();
+            AssertNoFramedAnchor();
         }
 
         [UnityTest]
