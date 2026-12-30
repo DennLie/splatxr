@@ -116,6 +116,40 @@ namespace SplatXR.Tests
             Assert.IsTrue(File.Exists(FileName("orphan.sxrv")));
         }
 
+        [TestCase(4)]
+        [TestCase(8)]
+        [TestCase(12)]
+        [TestCase(16)]
+        [TestCase(32)]
+        public void PlaneReorderingMatchesLayoutAndLeavesUnusedBufferBytesAlone(int width)
+        {
+            // Derive the reference independently. A round trip alone could
+            // hide two matching errors or a changed on-disk lane order.
+            int full = (1 << 20) / width;
+            foreach (int rows in new[] { 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 127, 128, 129,
+                8191, 8192, full - 1, full })
+            {
+                int count = rows * width;
+                var records = new byte[count + 37];
+                var planes = new byte[count + 37];
+                var actual = new byte[count + 37];
+                var random = new System.Random(width * 65537 + rows);
+                random.NextBytes(records);
+                random.NextBytes(planes);
+                var encoded = (byte[])planes.Clone();
+                for (int row = 0; row < rows; ++row)
+                    for (int lane = 0; lane < width; ++lane)
+                        planes[lane * rows + row] = records[row * width + lane];
+                QuestSceneCompression.Shuffle(records, encoded, count, width, false);
+                Assert.IsTrue(encoded.AsSpan().SequenceEqual(planes), $"encode rows={rows}");
+                random.NextBytes(actual);
+                Array.Copy(records, count, actual, count, 37);
+                QuestSceneCompression.Shuffle(actual, encoded, count, width, true);
+                Assert.IsTrue(actual.AsSpan().SequenceEqual(records), $"decode rows={rows}");
+                Assert.IsTrue(encoded.AsSpan().SequenceEqual(planes), $"mutated input rows={rows}");
+            }
+        }
+
         private static byte[] Compressed(byte[] raw)
         {
             using var source = new MemoryStream(raw);

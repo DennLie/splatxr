@@ -183,8 +183,25 @@ namespace SplatXR
             throw new InvalidDataException("Expected a prepared SXRQ, SXRH or SXRV file.");
         }
 
-        private static void Shuffle(byte[] records, byte[] planes, int count, int width, bool decode)
+        // Internal for the byte-layout compatibility tests. Incoming blocks
+        // have already passed the container width and bounds checks.
+        internal static void Shuffle(byte[] records, byte[] planes, int count, int width, bool decode)
         {
+            if (decode && BitConverter.IsLittleEndian)
+            {
+                if (IntPtr.Size == 8 && (width == 8 || width == 16 || width == 32) &&
+                    count % (8 * width) == 0)
+                {
+                    DecodeOctets(records, planes, count, width);
+                    return;
+                }
+                if ((width == 4 || width == 12) && count % (4 * width) == 0)
+                {
+                    DecodeQuads(records, planes, count, width);
+                    return;
+                }
+            }
+
             int i = 0;
             for (int lane = 0; lane < width; ++lane)
             {
@@ -192,6 +209,95 @@ namespace SplatXR
                     for (int j = lane; j < count; j += width) records[j] = planes[i++];
                 else
                     for (int j = lane; j < count; j += width) planes[i++] = records[j];
+            }
+        }
+
+        // Each group of eight adjacent records contributes one word to
+        // each of eight byte planes. Transpose the tile in registers, then
+        // place each result at its full record stride. No extra arrays.
+        private static void DecodeOctets(byte[] records, byte[] planes, int count, int width)
+        {
+            var source = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(planes.AsSpan(0, count));
+            var target = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(records.AsSpan(0, count));
+            int rows = count / width, stride = rows / 8, step = width / 8;
+            for (int lane = 0; lane < step; ++lane)
+            {
+                int src = lane * rows;
+                for (int dst = lane; dst < target.Length; dst += width, ++src)
+                {
+                    ulong v0 = source[src], v1 = source[src + stride];
+                    ulong v2 = source[src + 2 * stride], v3 = source[src + 3 * stride];
+                    ulong v4 = source[src + 4 * stride], v5 = source[src + 5 * stride];
+                    ulong v6 = source[src + 6 * stride], v7 = source[src + 7 * stride];
+
+                    // Transpose this 8x8 byte tile by interleaving bytes,
+                    // then adjacent pairs, then groups of four.
+                    const ulong bytes = 0x00ff00ff00ff00ffUL, pairs = 0x0000ffff0000ffffUL;
+                    ulong t = ((v0 >> 8) ^ v1) & bytes;
+                    v0 ^= t << 8; v1 ^= t;
+                    t = ((v2 >> 8) ^ v3) & bytes;
+                    v2 ^= t << 8; v3 ^= t;
+                    t = ((v4 >> 8) ^ v5) & bytes;
+                    v4 ^= t << 8; v5 ^= t;
+                    t = ((v6 >> 8) ^ v7) & bytes;
+                    v6 ^= t << 8; v7 ^= t;
+
+                    t = ((v0 >> 16) ^ v2) & pairs;
+                    v0 ^= t << 16; v2 ^= t;
+                    t = ((v1 >> 16) ^ v3) & pairs;
+                    v1 ^= t << 16; v3 ^= t;
+                    t = ((v4 >> 16) ^ v6) & pairs;
+                    v4 ^= t << 16; v6 ^= t;
+                    t = ((v5 >> 16) ^ v7) & pairs;
+                    v5 ^= t << 16; v7 ^= t;
+
+                    t = ((v0 >> 32) ^ v4) & 0xffffffffUL;
+                    v0 ^= t << 32; v4 ^= t;
+                    t = ((v1 >> 32) ^ v5) & 0xffffffffUL;
+                    v1 ^= t << 32; v5 ^= t;
+                    t = ((v2 >> 32) ^ v6) & 0xffffffffUL;
+                    v2 ^= t << 32; v6 ^= t;
+                    t = ((v3 >> 32) ^ v7) & 0xffffffffUL;
+                    v3 ^= t << 32; v7 ^= t;
+
+                    target[dst] = v0;
+                    target[dst + step] = v1;
+                    target[dst + 2 * step] = v2;
+                    target[dst + 3 * step] = v3;
+                    target[dst + 4 * step] = v4;
+                    target[dst + 5 * step] = v5;
+                    target[dst + 6 * step] = v6;
+                    target[dst + 7 * step] = v7;
+                }
+            }
+        }
+
+        // The ID, radius and priority sections have narrower records.
+        private static void DecodeQuads(byte[] records, byte[] planes, int count, int width)
+        {
+            var source = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(planes.AsSpan(0, count));
+            var target = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(records.AsSpan(0, count));
+            int rows = count / width, stride = rows / 4, step = width / 4;
+            for (int lane = 0; lane < step; ++lane)
+            {
+                int src = lane * rows;
+                for (int dst = lane; dst < target.Length; dst += width, ++src)
+                {
+                    uint v0 = source[src], v1 = source[src + stride];
+                    uint v2 = source[src + 2 * stride], v3 = source[src + 3 * stride];
+                    uint t = ((v0 >> 8) ^ v1) & 0x00ff00ffu;
+                    v0 ^= t << 8; v1 ^= t;
+                    t = ((v2 >> 8) ^ v3) & 0x00ff00ffu;
+                    v2 ^= t << 8; v3 ^= t;
+                    t = ((v0 >> 16) ^ v2) & 0xffffu;
+                    v0 ^= t << 16; v2 ^= t;
+                    t = ((v1 >> 16) ^ v3) & 0xffffu;
+                    v1 ^= t << 16; v3 ^= t;
+                    target[dst] = v0;
+                    target[dst + step] = v1;
+                    target[dst + 2 * step] = v2;
+                    target[dst + 3 * step] = v3;
+                }
             }
         }
 
