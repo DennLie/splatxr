@@ -187,6 +187,22 @@ namespace SplatXR.Tests
             Assert.AreEqual(0, stream.Length);
         }
 
+        [TestCase("OUTPUT.SXRV", true)]
+        [TestCase("output.sxrh", false)]
+        [TestCase("output.sxrv", false)]
+        public void LateCompanionPreventsPublishingAnUnrelatedScene(string file, bool colors)
+        {
+            Ply(12, 24);
+            string sibling = Path.Combine(folder, file);
+            Assert.Throws<IOException>(() => Bake(colors, (_, fraction) =>
+            {
+                if (fraction >= 1f) File.WriteAllText(sibling, "unrelated");
+            }));
+            Assert.AreEqual("unrelated", File.ReadAllText(sibling));
+            Assert.IsFalse(File.Exists(Scene));
+            CollectionAssert.AreEquivalent(new[] { Source, sibling }, Directory.GetFiles(folder));
+        }
+
         [Test]
         public void FailureDoesNotReplaceAnExistingSidecarOrPublishHalfAScene()
         {

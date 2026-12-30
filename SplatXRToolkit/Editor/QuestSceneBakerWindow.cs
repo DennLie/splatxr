@@ -157,11 +157,16 @@ namespace SplatXR
         internal static string AvailablePath(string folder, string input)
         {
             string name = Path.GetFileNameWithoutExtension(input);
-            string path = Path.Combine(folder, name + ".sxrq");
-            for (int n = 2; File.Exists(path) || Directory.Exists(path) ||
-                File.Exists(Path.ChangeExtension(path, ".sxrh")) || Directory.Exists(Path.ChangeExtension(path, ".sxrh")); ++n)
-                path = Path.Combine(folder, $"{name} ({n}).sxrq");
-            return path;
+            // Leading dots hide otherwise valid packages from the runtime and catalog.
+            if (string.IsNullOrEmpty(name) || name[0] == '.') name = "Scan" + name;
+            if (!QuestSceneLibrary.ValidName(name + ".sxrq"))
+                throw new InvalidDataException("This source name cannot be used in the Quest scene library.");
+
+            var occupied = new HashSet<string>(QuestSceneBaker.PackageStems(folder), StringComparer.OrdinalIgnoreCase);
+            string stem = name;
+            for (int n = 2; occupied.Contains(stem); ++n)
+                stem = $"{name} ({n})";
+            return Path.Combine(folder, stem + ".sxrq");
         }
 
         private void Prepare()

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 
@@ -6,6 +7,20 @@ namespace SplatXR
 {
     internal static class QuestSceneBaker
     {
+        // Reserve every package sibling, including directories. The scene catalog
+        // treats names that differ only by case as ambiguous on every platform.
+        internal static IEnumerable<string> PackageStems(string folder)
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(folder))
+            {
+                string ext = Path.GetExtension(entry);
+                if (string.Equals(ext, ".sxrq", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".sxrh", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".sxrv", StringComparison.OrdinalIgnoreCase))
+                    yield return Path.GetFileNameWithoutExtension(entry);
+            }
+        }
+
         internal static string Bake(string inputPath, string destinationPath, Quaternion rotation,
             float scale, Vector3 translation, Action<string> warning, Action<string, float> progress,
             bool balanceCellSize = false, bool directionalColors = false)
@@ -47,6 +62,12 @@ namespace SplatXR
                     colorBytes = file.Position;
                 }
                 progress?.Invoke("Finishing scene", 1f);
+                // A long bake may outlive the window's initial name check. Never
+                // attach this package to an unrelated view or color file found now.
+                string target = Path.GetFileNameWithoutExtension(destination);
+                foreach (string stem in PackageStems(Path.GetDirectoryName(destination)))
+                    if (string.Equals(stem, target, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("A scene, color or view with this name exists. Select a new file name.");
                 // Reveal the parent last. A watcher can open the pair immediately.
                 if (writeColor)
                 {

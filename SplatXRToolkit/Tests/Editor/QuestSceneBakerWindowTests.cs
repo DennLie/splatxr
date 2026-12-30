@@ -31,6 +31,47 @@ namespace SplatXR.Tests
         }
 
         [Test]
+        public void AvoidsViewAndColorSiblingsWithCaseInsensitiveNames()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), $"QuestWindow_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string view = Path.Combine(folder, "room.1.sxrv");
+                File.WriteAllText(view, "keep");
+                Directory.CreateDirectory(Path.Combine(folder, "ROOM.1 (2).SXRV"));
+                File.WriteAllText(Path.Combine(folder, "Room.1 (3).SXRH"), "keep");
+                File.WriteAllText(Path.Combine(folder, "ROOM.1 (4).SXRQ"), "keep");
+                File.WriteAllText(Path.Combine(folder, "room.1 (5).sxrv.part"), "temporary");
+                string next = QuestSceneBakerWindow.AvailablePath(folder, "room.1.ply");
+                Assert.AreEqual("room.1 (5).sxrq", Path.GetFileName(next));
+                Assert.AreEqual("keep", File.ReadAllText(view));
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        [TestCase(".hidden.splat", "Scan.hidden.sxrq")]
+        [TestCase(".ply", "Scan.sxrq")]
+        public void DotSourcesProduceVisibleSceneNames(string source, string expected)
+        {
+            string folder = Path.Combine(Path.GetTempPath(), $"QuestWindow_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string name = Path.GetFileName(QuestSceneBakerWindow.AvailablePath(folder, source));
+                Assert.AreEqual(expected, name);
+                Assert.IsTrue(QuestSceneLibrary.ValidName(name));
+                // Check the actual filename used by the catalog, including collisions.
+                File.WriteAllText(Path.Combine(folder, name), "reserved");
+                QuestSceneCatalogEditor.FindFiles(folder, out var names);
+                CollectionAssert.AreEqual(new[] { name }, names);
+                string next = QuestSceneBakerWindow.AvailablePath(folder, source);
+                Assert.AreEqual(Path.GetFileNameWithoutExtension(expected) + " (2).sxrq", Path.GetFileName(next));
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        [Test]
         public void SameNameSourcesSkipExistingFilesAndDirectories()
         {
             string folder = Path.Combine(Path.GetTempPath(), $"QuestWindow_{Guid.NewGuid():N}");
