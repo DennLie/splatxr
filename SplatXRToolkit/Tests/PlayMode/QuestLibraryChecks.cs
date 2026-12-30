@@ -2510,6 +2510,64 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
+        public IEnumerator OilKeepsBlackSurfacesDarkOnBothRenderPaths()
+        {
+            if (!ProjectionBackend || QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Assert.Ignore("A linear project with a projection backend is required.");
+            var compute = LoadProjectionShader();
+            var pass = Shader.Find("Hidden/SplatXR/QuestScanComposite");
+            library.initialFile = Create(red + "-black.sxrq", Vector3.zero);
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && renderer.QuestSubmittedCount == 2);
+            var gpu = library.Current;
+            camera.enabled = false;
+            camera.backgroundColor = Color.clear;
+            camera.renderingPath = RenderingPath.Forward;
+            camera.allowMSAA = camera.allowHDR = false;
+            Assert.IsTrue(library.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"),
+                compute, Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 2));
+            Assert.IsTrue(library.PreparePaintLayer(compute, 2));
+            const int w = 488;
+            var wide = new RenderTexture(w, w, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            var image = new Texture2D(w, w, TextureFormat.RGBA32, false, true);
+            var prior = RenderTexture.active;
+            try
+            {
+                camera.targetTexture = wide;
+                Assert.IsTrue(wide.Create());
+                var oil = QuestSplatField.Sample(QuestFieldPattern.Oil, Vector3.forward * 2f,
+                    1.36, Vector3.one, 1f);
+                int peak = 0;
+                foreach (var shared in new[] { false, true })
+                {
+                    library.UseScanProjection = shared;
+                    gpu.Render(camera, material, scene.transform, 0, 0, false, default, default, default, 0, 0,
+                        trimEdges: true, denseProxies: true, scanComposite: pass, isolatedScanSide: 400,
+                        gameColor: default(QuestSplatColor).WithField(oil));
+                    Assert.AreEqual(shared, gpu.LastSubmission.PreparedProjection);
+                    Assert.AreEqual(QuestFieldPattern.Oil, gpu.LastSubmission.GamePainting);
+                    camera.Render();
+                    RenderTexture.active = wide;
+                    image.ReadPixels(new Rect(0, 0, image.width, image.height), 0, 0, false);
+                    RenderTexture.active = prior;
+                    var pixels = image.GetPixels32();
+                    Assert.IsTrue(System.Array.Exists(pixels, p => p.a > 32), "missing surface");
+                    foreach (var p in pixels)
+                        peak = Mathf.Max(peak, Mathf.Max(p.r, Mathf.Max(p.g, p.b)));
+                }
+                Assert.LessOrEqual(peak, 1, "oil added light to black geometry");
+            }
+            finally
+            {
+                RenderTexture.active = prior;
+                camera.targetTexture = target;
+                wide.Release();
+                Object.Destroy(wide);
+                Object.Destroy(image);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator MixedPaintMatchesBothRenderPathsAndClearsWithoutAnOrderChange()
         {
             if (!ProjectionBackend || QualitySettings.activeColorSpace != ColorSpace.Linear)

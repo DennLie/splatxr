@@ -45,6 +45,13 @@ PaintSample Paint61(float3 q, float3 rgb, float y, float3 grain, float4 music)
     float warm = saturate(.43 + .60 * sun + .15 * paint.z);
     p.rgb = saturate(p.rgb * (1.0 + pressure * (.49 * sun - .16 * cut))
         + pressure * warm * tint * (.049 + .15 * lip + .055 * load));
+
+    // Keep dark edges in the ground. Recover the stroke before the glints.
+    // The strongest linear channel preserves saturated cool pigments.
+    float body = saturate(18.0 * max(rgb.r, max(rgb.g, rgb.b)) - .14);
+    p.rgb = lerp(rgb, p.rgb, body * body);
+    p.lengthGain *= body;
+    p.narrow *= body;
     return p;
 }
 
