@@ -329,6 +329,9 @@ namespace SplatXR
         private BoundsJob boundsJob;
         public bool Ready => !disposed && selection != null;
         internal QuestFieldFragments Fragments { get; set; }
+        // Only used while preparing an opt-in scene switch. The old room still
+        // owns the real transform until the first nonempty draw is submitted.
+        internal QuestSceneStart.Placement StartPlacement { get; set; }
         internal bool HasOrder { get; private set; }
         private QuestScenePackage preparing;
         private int uploaded;
@@ -1125,7 +1128,7 @@ namespace SplatXR
             }
             bool pair = portalLeft != null && portalRight != null;
             if (!pair || !queuePortal) portalCommands?.Detach();
-            Matrix4x4 model = transform.localToWorldMatrix;
+            Matrix4x4 model = StartPlacement == null ? transform.localToWorldMatrix : StartPlacement.Matrix;
             if (gameColor.Field.IsPassage)
             {
                 // A loading transition owns the scan and its light. Suppress
@@ -1662,7 +1665,8 @@ namespace SplatXR
                     // position from the current camera, including both offscreen draws.
                     directional = Packed && AllowDirectionalColors &&
                         ((baseShader && !pair) || ExtendDirectionalColors) && harmonicBuffer != null &&
-                        harmonicBuffer.SetBasis(properties, transform.worldToLocalMatrix, source.GetFloat(ScaleId));
+                        harmonicBuffer.SetBasis(properties, StartPlacement == null ? transform.worldToLocalMatrix :
+                            StartPlacement.Matrix.inverse, source.GetFloat(ScaleId));
                     if (directional) material.EnableKeyword(QuestHarmonicBuffer.Keyword);
                     else material.DisableKeyword(QuestHarmonicBuffer.Keyword);
                 }
@@ -2037,6 +2041,7 @@ namespace SplatXR
             displayedDetail = finished.Detail;
             PixelEstimateSkipped = !TemporaryCoverage && displayedDetail == null && finished.Lod.SkipPixelEstimate;
             var order = transition ?? coarse ?? saved.Ids ?? (displayedDetail == null ? selection.Order : detailOrder.Order);
+            StartPlacement?.CheckOrder(selection.Centers, order, count);
             if (saved.Ids != null)
             {
                 orderProxyCount = saved.Proxies;

@@ -6841,5 +6841,338 @@ namespace SplatXR.Tests
             yield return WaitFor(() => library.CurrentFile == red);
             Assert.AreEqual(SceneId(red), library.CurrentContentId);
         }
+
+        private string StartFile(float x, float opacity = 1f, float? tail = null, float? proxy = null)
+        {
+            string name = System.Guid.NewGuid().ToString("N") + ".sxrq";
+            string path = Path.Combine(library.FolderPath, name);
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            created.Add(path);
+            QuestSplatData Point(float offset, float? alpha = null) => new QuestSplatData(new Vector3(x + offset, 0, 2),
+                Vector3.up, alpha ?? opacity, new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+            var center = Point(0);
+            var coarse = Point(0, proxy);
+            var tree = new QuestLodTree(new[] { 1, 0 }, new[] { new QuestLodCell(0, 2, 0) },
+                new[] { coarse, coarse, coarse });
+            QuestScenePackage.Write(stream, new[] { center, Point(.6f, tail) }, tree, new[] { 1f, 1f, 1f });
+            return name;
+        }
+
+        private IEnumerator LoadAtStart(string name, bool accepted, bool requireRed = true)
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            yield return null;
+            var old = library.Current;
+            var origin = scene.transform.localToWorldMatrix;
+            int order = -1;
+            library.sceneChanged.AddListener(file =>
+            {
+                if (file == name) order = renderer.QuestSubmittedCount;
+            });
+            library.LoadFramedScene(name, SceneId(name));
+            double end = Time.realtimeSinceStartupAsDouble + 5;
+            while (library.IsLoading)
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, end);
+                Assert.AreEqual(origin, scene.transform.localToWorldMatrix);
+                Assert.AreSame(old, library.Current);
+                if (requireRed) Assert.Greater(Sample().r, .9f);
+                yield return null;
+            }
+            if (accepted)
+            {
+                Assert.AreEqual(name, library.CurrentFile, library.LastError);
+                Assert.Greater(order, 0, "A loaded file with an empty order is not a visible replacement.");
+                Assert.Greater(Sample().g, .9f);
+                Assert.AreEqual(2, changes.Count);
+                Assert.IsTrue(string.IsNullOrEmpty(library.LastError));
+            }
+            else
+            {
+                Assert.AreSame(old, library.Current, "The previous renderer must survive a failed start.");
+                Assert.AreEqual(red, library.CurrentFile);
+                Assert.AreEqual(-1, order);
+                Assert.AreEqual(1, changes.Count);
+                Assert.IsNotEmpty(library.LastError);
+                Assert.AreEqual(origin, scene.transform.localToWorldMatrix);
+                if (requireRed) Assert.Greater(Sample().r, .9f);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneDistantSubjectSwapsOnlyWithADraw()
+        {
+            library.streamPackedData = true;
+            yield return LoadAtStart(StartFile(50), true);
+            Assert.AreEqual(Vector3.zero, camera.transform.position);
+            Assert.AreEqual(Quaternion.identity, camera.transform.rotation);
+            Assert.AreEqual(Vector3.one, scene.transform.localScale);
+            Assert.Greater(Mathf.Abs(scene.transform.position.x), 49f);
+            Assert.Greater(Vector3.Dot(scene.transform.up, Vector3.up), .99999f);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneKeepsAnAlreadyGoodStart()
+        {
+            yield return LoadAtStart(green, true);
+            Assert.AreEqual(Matrix4x4.identity, scene.transform.localToWorldMatrix);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneDoesNotReplaceWithTransparentData()
+        {
+            library.streamPackedData = true;
+            yield return LoadAtStart(StartFile(0, 0), false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsAnEmptySelectionWithTheOldRoomIntact()
+        {
+            // This local crop includes both old centres and excludes the new ones.
+            renderer.SetCropBounds(new Vector3(-2, -2, 0), new Vector3(2, 2, 4));
+            renderer.SetCroppingEnabled(true);
+            yield return LoadAtStart(StartFile(50), false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRecenterKeepsThePlayersPoseAndDoesNotRunOnResume()
+        {
+            yield return LoadAtStart(StartFile(14), true);
+            var position = new Vector3(3, 1, -2);
+            var rotation = Quaternion.Euler(0, 85, 0);
+            camera.transform.SetPositionAndRotation(position, rotation);
+            Assert.IsTrue(library.TryFrameCurrent(camera));
+            Assert.AreEqual(position, camera.transform.position);
+            Assert.Less(Quaternion.Angle(rotation, camera.transform.rotation), .01f);
+            Assert.AreEqual(Vector3.one, scene.transform.localScale);
+            Assert.Greater(Vector3.Dot(scene.transform.forward, camera.transform.forward), .999f);
+            var placement = scene.transform.localToWorldMatrix;
+            yield return null;
+            yield return WaitFor(() => renderer.QuestSubmittedCount > 0 && Sample().g > .9f);
+            scene.SetActive(false);
+            camera.transform.position += camera.transform.right * .05f;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.Current != null && !library.IsLoading);
+            Assert.AreEqual(placement, scene.transform.localToWorldMatrix);
+            Assert.IsTrue(library.TryFrameCurrent(camera));
+            Assert.AreNotEqual(placement, scene.transform.localToWorldMatrix);
+            yield return null;
+            yield return WaitFor(() => renderer.QuestSubmittedCount > 0 && Sample().g > .9f);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneFailureDoesNotMoveTheOldModelOrClaimItsStartView()
+        {
+            scene.transform.position = camera.transform.position = new Vector3(10, -3, 5);
+            scene.transform.rotation = camera.transform.rotation = Quaternion.Euler(0, -55, 0);
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            var before = scene.transform.localToWorldMatrix;
+            var targetName = StartFile(30);
+            library.LoadFramedScene(targetName, SceneId(green));
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.IsFalse(library.TryFrameCurrent(camera));
+            Assert.AreEqual(before, scene.transform.localToWorldMatrix);
+            Assert.AreEqual(red, library.CurrentFile);
+            yield return null;
+            Assert.Greater(Sample().r, .9f);
+            library.LoadFramedScene(targetName, SceneId(targetName));
+            library.CancelLoad();
+            Assert.IsFalse(library.TryFrameCurrent(camera));
+            Assert.AreEqual(before, scene.transform.localToWorldMatrix);
+            yield return null;
+            Assert.Greater(Sample().r, .9f);
+            library.LoadVerifiedScene(green, SceneId(green));
+            yield return WaitFor(() => library.CurrentFile == green && Sample().g > .9f);
+            Assert.AreEqual(before, scene.transform.localToWorldMatrix);
+            Assert.IsFalse(library.TryFrameCurrent(camera));
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsTheOwnerOfTheCamera()
+        {
+            camera.transform.SetParent(scene.transform, true);
+            try
+            {
+                yield return LoadAtStart(StartFile(18), false);
+                Assert.IsFalse(library.TryFrameCurrent(camera));
+            }
+            finally
+            {
+                if (camera) camera.transform.SetParent(null, true);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsAnUnreachableFarPlane()
+        {
+            // The old room lies at two metres. The new origin would be
+            // rejected if the candidate is not inside the same camera range.
+            camera.farClipPlane = 2.2f;
+            string name = System.Guid.NewGuid().ToString("N") + ".sxrq";
+            string path = Path.Combine(library.FolderPath, name);
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            {
+                created.Add(path);
+                QuestSplatData Point(float z) => new QuestSplatData(new Vector3(0, 0, z), Vector3.up,
+                    1f, new Vector3(.01f, 0, 0), new Vector3(.01f, 0, .01f));
+                var center = Point(20);
+                var tree = new QuestLodTree(new[] { 1, 0 }, new[] { new QuestLodCell(0, 2, 0) },
+                    new[] { center, center, center });
+                QuestScenePackage.Write(stream, new[] { center, Point(20.1f) }, tree, new[] { 1f, 1f, 1f });
+            }
+            yield return LoadAtStart(name, false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneArchiveFailureDoesNotReleaseTheLocalScan()
+        {
+            var name = red + ".inside.sxrq";
+            var views = FixtureId(AddViews(red, red));
+            var colors = FixtureId(AddHarmonics(red, red));
+            var id = SceneId(red);
+            var zip = PackedArchive(name);
+            scene.SetActive(true);
+            library.streamPackedData = library.preloadDirectionalColors = true;
+            var subject = StartFile(72);
+            library.LoadFramedScene(subject, SceneId(subject));
+            yield return WaitFor(() => library.CurrentFile == subject && Sample().g > .9f);
+            var previousRoom = library.Current;
+            var previousPose = scene.transform.localToWorldMatrix;
+            library.LoadFramedArchive(zip, name, id, SceneId(green), colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreSame(previousRoom, library.Current);
+            Assert.AreEqual(previousPose, scene.transform.localToWorldMatrix);
+            Assert.IsNotEmpty(library.LastError);
+            yield return null;
+            Assert.Greater(Sample().g, .9f);
+            library.LoadFramedArchive(zip, name, id, views, colors);
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.AreEqual(name, library.CurrentFile, library.LastError);
+            Assert.AreEqual(id, library.CurrentContentId);
+            Assert.AreEqual(1, library.PreparedDetailViewCount);
+            Assert.IsTrue(library.HasDirectionalColors);
+            Assert.AreEqual(Matrix4x4.identity, scene.transform.localToWorldMatrix);
+            Assert.Greater(Sample().r, .9f);
+            Assert.IsTrue(library.TryFrameCurrent(camera));
+            CollectionAssert.AreEqual(new[] { subject, name }, changes);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsCroppedPositiveSampleWithTransparentOrder()
+        {
+            renderer.SetCropBounds(new Vector3(-.1f, -2, 0), new Vector3(.1f, 2, 4));
+            renderer.SetCroppingEnabled(true);
+            yield return LoadAtStart(StartFile(0, 0, tail: 1), false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneAcceptsRotatedCropContainingTheSample()
+        {
+            renderer.SetCropBounds(new Vector3(-.1f, -2, 0), new Vector3(.1f, 2, 4),
+                new Vector3(0, 30, 0));
+            renderer.SetCroppingEnabled(true);
+            yield return LoadAtStart(green, true);
+            Assert.IsTrue(library.TryFrameCurrent(camera));
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsAZeroAlphaProxyEvenWithAGoodOriginal()
+        {
+            renderer.questSplatBudget = 1;
+            library.streamPackedData = true;
+            yield return LoadAtStart(StartFile(0, proxy: 0), false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRejectsAStartBelowMaterialOpacityCutoff()
+        {
+            material.SetFloat("_Transparency", .95f);
+            yield return LoadAtStart(StartFile(0, .004f), false);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneRecenterWillNotTargetAHiddenOrCroppedSample()
+        {
+            yield return LoadAtStart(green, true);
+            var prior = scene.transform.localToWorldMatrix;
+            camera.transform.position = new Vector3(1, 0, 2);
+            material.SetFloat("_Transparency", 0);
+            Assert.IsFalse(library.TryFrameCurrent(camera));
+            material.SetFloat("_Transparency", 1);
+            renderer.SetCropBounds(new Vector3(-1, -2, 2.2f), new Vector3(1, 2, 3));
+            renderer.SetCroppingEnabled(true);
+            Assert.IsFalse(library.TryFrameCurrent(camera));
+            Assert.AreEqual(prior, scene.transform.localToWorldMatrix);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneCannotTakeAnInspectorFallbackAwayFromItsPose()
+        {
+            fallback = new TextAsset("x,y,z,opacity,r,g,b,xx,xy,xz,yy,yz,zz\n0,0,2,1,0,0,1,.01,0,0,.01,0,.01\n");
+            renderer.splatFilePath = fallback;
+            renderer.useQuestRenderer = true;
+            scene.SetActive(true);
+            yield return WaitFor(() => renderer.QuestSubmittedCount == 1 && Sample().b > .9f);
+            var original = scene.transform.localToWorldMatrix;
+            var targetName = StartFile(50);
+            library.LoadFramedScene(targetName, SceneId(targetName));
+            yield return WaitFor(() => !library.IsLoading);
+            Assert.IsNull(library.Current);
+            Assert.IsNotEmpty(library.LastError);
+            Assert.AreEqual(original, scene.transform.localToWorldMatrix);
+            library.enabled = false;
+            yield return WaitFor(() => renderer.QuestSubmittedCount == 1 && Sample().b > .9f);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneClearedWhileSuspendedDoesNotComeBack()
+        {
+            yield return LoadAtStart(green, true);
+            renderer.enabled = false;
+            library.ClearScene();
+            renderer.enabled = true;
+            yield return null;
+            yield return null;
+            Assert.IsFalse(library.IsLoading);
+            Assert.IsNull(library.Current);
+            Assert.IsNull(library.CurrentFile);
+            CollectionAssert.AreEqual(new[] { red, green }, changes);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneCancelWhileSuspendedRetainsThePreviousHome()
+        {
+            yield return LoadAtStart(green, true);
+            var subject = StartFile(35);
+            library.LoadFramedScene(subject, SceneId(subject));
+            renderer.enabled = false;
+            library.CancelLoad();
+            renderer.enabled = true;
+            yield return WaitFor(() => library.CurrentFile == green && Sample().g > .9f);
+            Assert.IsTrue(library.TryFrameCurrent(camera));
+            CollectionAssert.AreEqual(new[] { red, green, green }, changes);
+        }
+
+        [UnityTest]
+        public IEnumerator FramedSceneCannotWaitForeverForAnExcludedLayer()
+        {
+            library.initialFile = red;
+            scene.SetActive(true);
+            yield return WaitFor(() => library.CurrentFile == red && Sample().r > .9f);
+            camera.cullingMask &= ~(1 << scene.layer);
+            library.LoadFramedScene(green, SceneId(green));
+            for (int i = 0; i < 80 && library.IsLoading; ++i) yield return null;
+            Assert.IsFalse(library.IsLoading);
+            Assert.AreEqual(red, library.CurrentFile);
+            Assert.IsNotEmpty(library.LastError);
+            camera.cullingMask |= 1 << scene.layer;
+            yield return null;
+            yield return WaitFor(() => Sample().r > .9f);
+        }
     }
 }

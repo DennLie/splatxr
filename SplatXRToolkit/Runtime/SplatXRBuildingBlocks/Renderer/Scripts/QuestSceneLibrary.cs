@@ -73,13 +73,18 @@ namespace SplatXR
         private sealed class PayloadIds
         {
             public readonly string Scene, Views, Colors, Archive;
+            public readonly bool Frame;
+            public readonly QuestSceneStart? Home;
 
-            public PayloadIds(string scene, string views, string colors, string archive = null)
+            public PayloadIds(string scene, string views, string colors, string archive = null,
+                bool frame = false, QuestSceneStart? home = null)
             {
                 Scene = scene;
                 Views = views;
                 Colors = colors;
                 Archive = archive;
+                Frame = frame;
+                Home = home;
             }
 
             public bool Valid => QuestScenePackage.ValidId(Scene) &&
@@ -91,6 +96,7 @@ namespace SplatXR
         private sealed class Loaded
         {
             public QuestScenePackage Scene;
+            public QuestSceneStart? Start;
             public QuestDetailViews Views;
             public QuestSplatHarmonics Colors;
             public string ColorWarning;
@@ -103,6 +109,8 @@ namespace SplatXR
         private Task retiring;
         private Loaded data;
         private QuestSplatRenderer candidate;
+        private QuestSceneStart? nextStart;
+        private QuestSceneStart.Samples startSamples;
         private Vector3[] nextCenters;
         private int[] nextIds, sourceIds;
         private string nextContentId, nextWarning, nextColorWarning;
@@ -375,6 +383,43 @@ namespace SplatXR
             RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId));
 
         /// <summary>
+        /// Load a verified standalone scan with an upright starting view. Use a
+        /// root renderer at unit scale without an inspector asset, the packed
+        /// base shader and a perspective main camera. Keep the material steady
+        /// during loading. The model moves only after a sampled, nonempty
+        /// submission. This cannot verify final pixels or occlusion.
+        /// </summary>
+        public void LoadFramedScene(string fileName, string sceneId, string detailId = null, string directionalId = null) =>
+            RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId, frame: true));
+
+        private bool CanFrame(Camera camera) =>
+            owner && !owner.splatFilePath && !owner.questUsePortalPair &&
+            camera && camera.isActiveAndEnabled && !camera.orthographic && (camera.cullingMask & (1 << gameObject.layer)) != 0 &&
+            transform.parent == null && !camera.transform.IsChildOf(transform) &&
+            transform.localScale.Equals(Vector3.one);
+
+        /// <summary>
+        /// Place the last framed scan in front of this camera again, keeping
+        /// the horizon level. The camera, its parent and all scan units stay intact.
+        /// </summary>
+        public bool TryFrameCurrent(Camera camera)
+        {
+            if (IsLoading || Current == null || currentIds?.Home == null || !CanFrame(camera)) return false;
+            var mesh = GetComponent<MeshRenderer>();
+            if (!mesh || !mesh.enabled || mesh.forceRenderingOff) return false;
+            var material = mesh.sharedMaterial;
+            if (!material || material.shader != Shader.Find("SplatXR/SplatShader")) return false;
+            float scale = material.GetFloat("_ScaleFactor");
+            if (!(scale > 0 && float.IsFinite(scale)) ||
+                !(Vector3.ProjectOnPlane(camera.transform.forward, Vector3.up).sqrMagnitude >= .01f)) return false;
+            if (!currentIds.Home.Value.CanTarget(owner, material.GetFloat("_Transparency"))) return false;
+            var pose = new QuestSceneStart.Placement(currentIds.Home.Value, camera, scale);
+            if (!pose.InView(camera, scale)) return false;
+            transform.SetPositionAndRotation(pose.Position, pose.Rotation);
+            return true;
+        }
+
+        /// <summary>
         /// Load an app-owned ZIP or Android APK directly from its assets folder.
         /// Supply an absolute local path, a plain .sxrq name and the original
         /// verified payload IDs. No entries are extracted to persistent storage.
@@ -382,6 +427,15 @@ namespace SplatXR
         public void LoadVerifiedArchive(string archivePath, string fileName, string sceneId,
             string detailId = null, string directionalId = null) =>
             RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId, archivePath ?? string.Empty));
+
+        /// <summary>
+        /// Use the same entry rules as LoadFramedScene while reading verified
+        /// payloads inside an app-owned ZIP or APK. Never open external names.
+        /// </summary>
+        public void LoadFramedArchive(string archivePath, string fileName, string sceneId,
+            string detailId = null, string directionalId = null) =>
+            RequestScene(fileName, new PayloadIds(sceneId, detailId, directionalId,
+                archivePath ?? string.Empty, frame: true));
 
         private void RequestScene(string fileName, PayloadIds ids)
         {
@@ -437,10 +491,20 @@ namespace SplatXR
             nextIds = null;
             nextCenters = null;
             nextContentId = nextWarning = nextColorWarning = null;
+            nextStart = null;
+            startSamples = null;
         }
 
         public void ClearScene()
         {
+            // Suspend saves the room explicitly after releasing its buffers.
+            // A later explicit clear must also drop that saved room.
+            if (suspended && resumeFile != null)
+            {
+                resumePending = true;
+                resumeFile = null;
+                resumeIds = null;
+            }
             CancelLoad();
             ReleaseCurrent();
         }
@@ -459,13 +523,14 @@ namespace SplatXR
         }
 
         private static Loaded Read(string folder, string name, int limit, bool loadViews,
-            int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token, QuestPackedFeed feed)
+            int transitionBudget, bool loadColors, PayloadIds ids, CancellationToken token, QuestPackedFeed feed,
+            QuestSceneStart.Samples samples)
         {
             token.ThrowIfCancellationRequested();
             using var files = new QuestSceneFiles(folder, ids?.Archive, token);
             var loaded = new Loaded();
             using (var stream = files.Open(name))
-                loaded.Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene, feed);
+                loaded.Scene = QuestScenePackage.Read(stream, token, limit, ids?.Scene, feed, samples);
             if (loadColors && (ids == null || ids.Colors != null))
             {
                 try
@@ -482,7 +547,11 @@ namespace SplatXR
                 }
                 token.ThrowIfCancellationRequested();
             }
-            if (ids == null ? !loadViews : ids.Views == null) return loaded;
+            if (ids == null ? !loadViews : ids.Views == null)
+            {
+                if (samples != null) loaded.Start = samples.Choose(loaded.Scene.Centers, null);
+                return loaded;
+            }
 
             try
             {
@@ -499,6 +568,7 @@ namespace SplatXR
                 loaded.Warning = error.Message;
             }
             token.ThrowIfCancellationRequested();
+            if (samples != null) loaded.Start = samples.Choose(loaded.Scene.Centers, loaded.Views);
             return loaded;
         }
 
@@ -506,6 +576,13 @@ namespace SplatXR
         {
             if (owner == null || !owner.isActiveAndEnabled) return;
             if (suspended) Resume();
+            // The base renderer skips Draw entirely when no camera can
+            // render this layer. Do not leave a framed request pending.
+            if (pendingIds?.Frame == true && !CanFrame(Camera.main))
+            {
+                Fail("A standalone scan requires a visible root renderer without an inspector asset.");
+                return;
+            }
 
             // Coalesce rapid presses. Never decode two large scenes in parallel.
             if (retiring != null)
@@ -544,6 +621,17 @@ namespace SplatXR
             long page = Math.Min(4194304L, SystemInfo.maxGraphicsBufferSize / QuestPackedSplatData.Stride);
             int limit = (int)page * (SystemInfo.maxComputeBufferInputsVertex >= 4 ? 3 : 1);
             string name = PendingFile, folder = FolderPath;
+            if (pendingIds?.Frame == true)
+            {
+                var mesh = GetComponent<MeshRenderer>();
+                var material = mesh ? mesh.sharedMaterial : null;
+                if (!material || material.shader != Shader.Find("SplatXR/SplatShader"))
+                {
+                    Fail("Choose the packed base shader to place a scan.");
+                    return;
+                }
+                startSamples = new QuestSceneStart.Samples(QuestSceneStart.AlphaFloor(material.GetFloat("_Transparency")));
+            }
             cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
             bool loadViews = usePreparedDetailViews || preloadDetailViews;
@@ -552,7 +640,9 @@ namespace SplatXR
             var ids = pendingIds;
             packedStage = streamPackedData ? new QuestSplatRenderer.PackedStage() : null;
             var feed = packedStage?.Feed;
-            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, ids, token, feed), token);
+            var samples = startSamples;
+            reader = Task.Run(() => Read(folder, name, limit, loadViews, transitionBudget, loadColors, ids, token, feed,
+                samples), token);
         }
 
         private void Fail(string message)
@@ -579,6 +669,7 @@ namespace SplatXR
                             maxPageBytes: 128L * 1024 * 1024, prepared: data.Scene, detailViews: data.Views,
                             harmonics: data.Colors, staged: packedStage);
                         packedStage = null;
+                        nextStart = data.Start;
                         nextCenters = data.Scene.Centers;
                         nextIds = data.Scene.SourceIds;
                         nextContentId = data.Scene.ContentId;
@@ -589,17 +680,44 @@ namespace SplatXR
                     if (candidate.PreparePackage(Mathf.Max(.05f, uploadBudgetMs)))
                     {
                         if (candidate.SplatShader != shader) candidate.SplatShader = shader;
-                        candidate.AllowDetailViews = usePreparedDetailViews;
+                        if (nextStart.HasValue)
+                        {
+                            if (!CanFrame(camera) || left || right || shader != Shader.Find("SplatXR/SplatShader"))
+                                throw new InvalidOperationException("The current renderer cannot place a standalone scan.");
+                            float scale = source.GetFloat("_ScaleFactor");
+                            float opacity = source.GetFloat("_Transparency");
+                            if (QuestSceneStart.AlphaFloor(opacity) > startSamples.Cutoff || !nextStart.Value.CanTarget(owner, opacity))
+                                throw new InvalidOperationException("The selected start is cropped or transparent.");
+                            var pose = candidate.StartPlacement ??= new QuestSceneStart.Placement(nextStart.Value, camera, scale, startSamples);
+                            if (!pose.InView(camera, scale))
+                                throw new InvalidOperationException("The proposed scan start is outside this view.");
+                        }
+                        candidate.AllowDetailViews = !nextStart.HasValue && usePreparedDetailViews;
                         candidate.AllowDirectionalColors = useDirectionalColors;
                         candidate.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
                         candidate.SetSphereShadow(shadowCaster, shadowDirection, shadowDistance, shadowStrength);
                         candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
+                        if (nextStart.HasValue && candidate.HasOrder &&
+                            (candidate.SubmittedCount <= 0 || !candidate.LastSubmission.InFrame(Time.frameCount)))
+                            throw new InvalidOperationException("The scan has no drawable start in this view.");
                     }
                 }
                 catch (Exception error) { Fail(error.Message); }
                 if (candidate != null && candidate.HasOrder)
                 {
+                    if (nextStart.HasValue)
+                    {
+                        var pose = candidate.StartPlacement;
+                        transform.SetPositionAndRotation(pose.Position, pose.Rotation);
+                        candidate.StartPlacement = null;
+                        startSamples = null;
+                        // Resume the same verified files at the current position.
+                        // A recenter is a separate, explicit user action.
+                        pendingIds = new PayloadIds(pendingIds.Scene, pendingIds.Views, pendingIds.Colors,
+                            pendingIds.Archive, home: nextStart);
+                        nextStart = null;
+                    }
                     owner.PackageReady();
                     Current?.Dispose();
                     Current = candidate;

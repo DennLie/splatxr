@@ -257,7 +257,8 @@ namespace SplatXR
 
         // This method may run on a worker. It never uses a material, camera or GPU handle.
         internal static QuestScenePackage Read(Stream input, CancellationToken token = default,
-            int recordLimit = MaxRecords, string expectedId = null, QuestPackedFeed feed = null)
+            int recordLimit = MaxRecords, string expectedId = null, QuestPackedFeed feed = null,
+            QuestSceneStart.Samples startSamples = null)
         {
             if (!QuestSceneCompression.AtStart(input))
                 throw new ArgumentException("Expected an input stream with known length at byte zero.", nameof(input));
@@ -277,7 +278,9 @@ namespace SplatXR
             var cells = Cells(n);
             var ids = new int[n];
             io.Move(MemoryMarshal.AsBytes(ids.AsSpan()));
-            var seen = new uint[Groups(n, 32)];
+            // A framed start reuses this single bit per record after validating
+            // the permutation, including the three levels of replacement splats.
+            var seen = new uint[Groups(startSamples == null ? n : total, 32)];
             for (int i = 0; i < n; ++i)
             {
                 int id = ids[i];
@@ -293,6 +296,7 @@ namespace SplatXR
             var records = feed == null ? new QuestPackedSplatData[total] : null;
             var centers = new Vector3[total];
             var proxyOpacity = new byte[(total - n + 3) / 4];
+            startSamples?.Begin(n, seen);
             feed?.Start(total);
             for (int start = 0; start < total; start += QuestPackedFeed.Block)
             {
@@ -308,6 +312,7 @@ namespace SplatXR
                     centers[i] = part[j].Center;
                     if (i >= n)
                         QuestLodBlend.SetClass(proxyOpacity, i - n, QuestLodBlend.AlphaClass(part[j].BlueOpacity));
+                    startSamples?.Observe(i, part[j].BlueOpacity);
                 }
                 feed?.Publish();
             }

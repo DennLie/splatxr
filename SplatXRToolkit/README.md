@@ -80,6 +80,18 @@ A larger reference can preserve contrast in dense layers. It also narrows the mi
 
 If **Pixel Budget (MP)** is zero, enable **Skip Pixel Estimate** on the renderer to reduce CPU work during movement. The planner still chooses and sorts the same splats for both eyes. This switch starts off. It only skips the quad area calculation for live LoD. A positive pixel budget always enables that calculation. The inspector shows **Skipped** for orders without an estimate. Scripts can check `QuestPixelEstimateSkipped` before using `QuestEstimatedPixels`, which returns zero for those orders. Prepared views retain their baked reference cost and temporary coverage still has no estimate.
 
+## Opening a standalone scan at a useful starting view
+
+For scans with unrelated origins, call `QuestSceneLibrary.LoadFramedScene(name, sceneId, detailId, directionalId)` or `LoadFramedArchive(archivePath, name, sceneId, detailId, directionalId)`. Provide trusted payload IDs as for the verified loaders. The two companion IDs are optional. Keep the existing verified loaders for aligned content such as props or a second room already positioned at a portal.
+
+Use a separate, unparented renderer at unit scale with no inspector CSV or binary source. Use the packed base shader, a positive material scale and an active perspective main camera that can see the renderer's layer. Keep the material, crop and effects steady while loading. Disable portal-pair mode on this renderer. The scan can move and turn around the vertical axis. The rig, horizon and scale stay under the application's control.
+
+The loader samples up to 4,096 originals spread across the file. It tries a usable primary view from the loaded detail file, then the origin facing +Z. Otherwise it frames a sample near the coordinate medians using the 95th percentile of the distances from that sample. This heuristic cannot determine walkable space or the artistic intent of the capture. Author the preferred start when it matters.
+
+A switch uses a live order at the proposed pose. The loader checks a source sample against the crop, opacity and camera, then checks up to 256 slices of the actual first order for a qualifying center visible to the camera in both eyes when stereo is active. The opacity check reuses the ID permutation scratch, one bit per packed record. A valid submission is required before the new pose and file replace the old ones. An occluder, a later effect or a failed presentation can still hide that draw. An unusually sparse scan may need an authored pose or the regular verified loader.
+
+Wait for `sceneChanged` to acknowledge the new file. On failure check `LastError` when `IsLoading` clears. `CancelLoad()` abandons the request and keeps the previous room. `ClearScene()` also forgets the room saved while disabled. Budget for both rooms during a switch. Once framed, `TryFrameCurrent(camera)` explicitly reapplies the start relative to that camera and returns false if the placement check fails. Resuming the same file preserves the current pose.
+
 ## Quest detail views (experimental)
 
 An optional `.sxrv` file stores compact lists of 3D splats for selected viewpoints. Unity prepares the lists from the matching `.sxrq` scene. Both eyes use the same membership. The renderer projects the splats from the current eye positions and reorders them as the viewer moves. Each list favors visible detail near the prepared forward direction. No eye tracking or background texture is required.
