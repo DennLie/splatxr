@@ -16,7 +16,8 @@ namespace SplatXR
                 string ext = Path.GetExtension(entry);
                 if (string.Equals(ext, ".sxrq", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(ext, ".sxrh", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(ext, ".sxrv", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(ext, ".sxrv", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".sxrb", StringComparison.OrdinalIgnoreCase))
                     yield return Path.GetFileNameWithoutExtension(entry);
             }
         }
@@ -63,11 +64,11 @@ namespace SplatXR
                 }
                 progress?.Invoke("Finishing scene", 1f);
                 // A long bake may outlive the window's initial name check. Never
-                // attach this package to an unrelated view or color file found now.
+                // attach this package to an unrelated companion found now.
                 string target = Path.GetFileNameWithoutExtension(destination);
                 foreach (string stem in PackageStems(Path.GetDirectoryName(destination)))
                     if (string.Equals(stem, target, StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("A scene, color or view with this name exists. Select a new file name.");
+                        throw new IOException("A scene, color, view or brush file with this name exists. Select a new file name.");
                 // Reveal the parent last. A watcher can open the pair immediately.
                 if (writeColor)
                 {

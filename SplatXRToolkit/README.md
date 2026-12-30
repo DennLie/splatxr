@@ -221,6 +221,16 @@ The companion has 160 bytes of header and checksum, 16 bytes per pair of origina
 
 Validation uses Unity Edit Mode, Play Mode on desktop Vulkan and D3D11, Android Vulkan compilation and fixed-view captures. No additional runtime package is required. Measure GPU time, frame delivery and memory in your application on the headset before enabling this in production.
 
+## Quest surface anchors (experimental)
+
+Use **SplatXR > Prepare Quest Brushes** after finalizing the scale, orientation and calibration of a scene. Select the finished `.sxrq` outside Assets and Packages. Both raw and portable scenes are supported. Choose **Room** for an environment or **Single object** for an isolated subject. The editor writes `.sxrb` next to the scene and checks the result with the runtime reader before publishing it. Existing files are never replaced. Rebuild the companion for a different scene ID.
+
+Each anchor refers to an original splat and describes a position, stroke direction, size, pigment and detail level. The same file can drive brush marks and moving surfaces. The subject choice changes how anchors are prepared. Version 1 of the file does not record an object pivot or a scene type. Keep those settings in the application if needed.
+
+In editor tools, call `QuestBrushBaker.Export(scenePath, maxAnchors: 32768, isolatedObject: false)`. The result includes the file path, count, byte length, scene ID and the SHA-256 digests of the payload and archive. Preserve these values from a trusted export for the application. The editor writes 32 bytes per anchor plus an 80-byte header and four bytes per block of up to 8,192 anchors. At 32,768 anchors the companion is 1,048,672 bytes. **Compress Prepared Quest Scenes** checks the association and copies these bytes unchanged. The optional file keeps its own block format.
+
+The scene catalog covers geometry, directional colors and prepared views. Loading a scene alone leaves brushes disabled. For a selected scene, read the matching file with `QuestBrushSet.Read` using the expected count and hashes. On the main thread, check the scene identity again and call `QuestSceneLibrary.PrepareBrushLayer` before enabling the marks for a painting program. For additional moving surfaces, pass `stageWings: true` and initialize `BrushLayer.PrepareWings` with the correct scan-local pivot and span. Limit active marks and measure both eyes on the target device.
+
 ## Quest game signals and audio response (experimental)
 
 Add `SplatAudioResponse` to an object with a packed `BaseRendererSplatXR`.
