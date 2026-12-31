@@ -195,6 +195,18 @@ namespace SplatXR
             QuestFieldPattern painting = QuestFieldPattern.Off) =>
             !IsLoading && Current?.RequestScanWarmup(pattern, sharedProjection, painting) == true;
 
+        /// <summary>
+        /// During loading, prepare a pure paint brush or an attached VoxelWave,
+        /// Fireworks or Strings surface as well as its scan program. Requires a
+        /// prepared brush layer, compatible isolated camera and no active effect.
+        /// Request only once per frame. Use fullResolution for a camera-sized
+        /// surface, never for a brush. Check LastScanWarmup.Layer and
+        /// HasAttachedWarmup on this camera after rendering. Neither proves presentation.
+        /// </summary>
+        public bool RequestLayerWarmup(QuestFieldPattern pattern, bool sharedProjection = false,
+            bool fullResolution = false) => !IsLoading &&
+            Current?.RequestLayerWarmup(pattern, sharedProjection, fullResolution) == true;
+
         /// <summary>Separate from the visible QuestSubmission and the optional flight.</summary>
         public QuestScanWarmup LastScanWarmup => Current?.LastScanWarmup ?? default;
 

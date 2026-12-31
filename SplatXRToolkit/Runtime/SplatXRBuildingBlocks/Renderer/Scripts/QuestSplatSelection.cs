@@ -74,6 +74,13 @@ namespace SplatXR
             ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye) =>
             refined || buckets.Length == 0 ? QuestScanOrder.Result.Stale : list.CaptureScatter(target, gpuIds, candidates, keys, buckets, version, matrix, eye);
 
+        internal QuestScanOrder.Result CaptureBlendGroup(QuestScanOrder list, QuestScanOrder.Source target,
+            ReadOnlySpan<int> gpuIds, int version, in Matrix4x4 matrix, in Vector3 eye,
+            QuestLodBlend.Worker worker, in QuestLodBlend.Packet packet) =>
+            refined || buckets.Length == 0 ? QuestScanOrder.Result.Stale :
+                list.CaptureBlendScatter(target, gpuIds, candidates, keys, buckets, version,
+                    matrix, eye, worker, packet);
+
         public int[] Order { get; private set; }
         public int ProxyCount { get; private set; }
         internal void SavePulseHistory() => planner?.SavePulseHistory();

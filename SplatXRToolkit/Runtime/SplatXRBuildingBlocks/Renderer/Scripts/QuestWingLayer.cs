@@ -56,8 +56,11 @@ namespace SplatXR
         /// Single subjects, folded cells and older shaders retain their depth test.
         /// </summary>
         public bool SoftOcclusion { get; set; } = true;
-        internal bool WantsSoftOcclusion =>
-            SoftOcclusion && supportsEnvelope && pivot.w < 0f && layer > 0 && Prepared;
+        internal bool WantsSoftOcclusion => SoftFor(layer) && Prepared;
+        internal bool SoftFor(int program) =>
+            SoftOcclusion && supportsEnvelope && pivot.w < 0f && program > 0;
+        internal bool CanProbe(int program, bool full) => Available && program >= 0 && program < 3 &&
+            (!full || supportsLinear) && (program != 0 || CellCount > 0);
 
         /// <summary>Use camera-resolution attachments with a separate depth target.</summary>
         public bool FullResolution { get; set; }
@@ -241,10 +244,11 @@ namespace SplatXR
 
         internal int Record(CommandBuffer commands, Mesh quads, Material material,
             MaterialPropertyBlock scan, Vector4 raster, in QuestSplatField field,
-            CoverPass pass = CoverPass.Solid)
+            CoverPass pass = CoverPass.Solid, QuestWingHistory probe = null)
         {
-            int n = VisibleLimit;
-            if (n <= 0 || (pass != CoverPass.Solid && !WantsSoftOcclusion) ||
+            int layer = probe == null ? this.layer : Program(field.Pattern);
+            int n = probe == null ? VisibleLimit : CanProbe(layer, false) ? 1 : 0;
+            if (n <= 0 || (pass != CoverPass.Solid && !SoftFor(layer)) ||
                 layer != Program(field.Pattern) || field.QuietRadius < 2f ||
                 !anchors.IsValid() || (layer == 0 && !blocks.IsValid())) return 0;
             var draw = materials[layer];
@@ -253,7 +257,8 @@ namespace SplatXR
             {
                 int batch = scan.GetInteger(BatchSize);
                 float scale = material.GetFloat(ModelScale);
-                float alpha = Opacity * field.SurfaceOpacity * Mathf.Clamp01(material.GetFloat(Transparency));
+                float alpha = (probe == null ? Opacity : 1f) * field.SurfaceOpacity *
+                    Mathf.Clamp01(material.GetFloat(Transparency));
                 var eye = scan.GetVector(Eye);
                 var quiet = scan.GetVector(Quiet);
                 if (batch < 1 || !(alpha > 0f) || !(eye.w > 0f) || quiet.w < 2f ||
@@ -269,13 +274,14 @@ namespace SplatXR
                 block.SetVector(Shift, scan.GetVector(Shift));
                 block.SetVector(Quiet, quiet);
                 block.SetVector(Knobs, new Vector4(scale, field.Clock.z, alpha, field.HasEmitter ? 1f : 0f));
-                block.SetVectorArray(Samples, history.Signals);
-                block.SetVectorArray(Phases, history.Ticks);
+                var inputs = probe ?? history;
+                block.SetVectorArray(Samples, inputs.Signals);
+                block.SetVectorArray(Phases, inputs.Ticks);
                 block.SetVectorArray(Nodes, nodes);
                 if (pass != CoverPass.Translucent)
                 {
                     bool envelope = pass == CoverPass.Envelope;
-                    int cover = Math.Min(envelope ? EnvelopeCount : 16384, count);
+                    int cover = probe == null ? Math.Min(envelope ? EnvelopeCount : 16384, count) : 1;
                     block.SetVector(Range, new Vector4(count, cover, batch, 0));
                     block.SetBuffer(Points, anchors);
                     commands.DrawMeshInstancedProcedural(quads, 0, draw, envelope ? 2 : 0,
@@ -296,6 +302,7 @@ namespace SplatXR
             }
             catch (Exception e) when (Recoverable(e))
             {
+                if (probe != null) return 0;
                 failed = true;
                 Debug.LogWarning("SplatXR disabled attached motion on this scan. " + e.Message);
                 return 0;

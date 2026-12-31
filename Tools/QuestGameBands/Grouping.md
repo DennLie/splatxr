@@ -108,3 +108,20 @@ Missing offers, a changed view or material, over-capacity and incompatible
 modes reject the request. A later change of camera can remove the queued
 command before rendering. Restore standalone room mode on a persistent
 failure. Disable any [extra brush marks](BrushMarks.md) while in the group.
+
+## Moving through a detail transition
+
+A freshly published precise selection can reuse its spatial traversal
+and depth keys. During a compatible detail fade, the group restores
+each outgoing parent before its four incoming children, then checks
+the entire order against the published indices and bucket ends. A
+stale worker, incompatible layout or failed check falls back to the
+ordinary capture path. The fade still counts towards the shared limit.
+Group order is recomputed for the current transforms.
+
+For a performance comparison keep both prop budgets, their transforms,
+the music sample and the view sequence fixed. Separate still frames,
+head translation, prop motion and active detail fades. Check the
+submitted counts, the per-source target map and frames with a missing
+room before comparing CPU time. A faster group sort cannot establish
+the headset frame rate.

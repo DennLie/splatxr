@@ -19,7 +19,8 @@ namespace SplatXR
         {
             internal readonly Vector3[] Centers;
             internal readonly int Originals;
-            internal readonly int[] Ids, Local, Ends;
+            internal readonly int[] Ids, Ends;
+            internal int[] Local;
             internal int Count, OrderVersion;
             internal long Generation;
             internal QuestLodBlend.Packet Blend;
@@ -78,7 +79,8 @@ namespace SplatXR
         private const int Slots = 256, Classes = 1 << 16, Radix = 1 << 13;
         private readonly int[] buckets = new int[Classes], roomCounts = new int[Classes];
         private readonly int[] bySlot = new int[Slots], offsets = new int[Slots];
-        private readonly int[] ranks, low, sorted;
+        private readonly int[] ranks, low;
+        private int[] sorted;
         private readonly ushort[] keys;
         private Member room;
         private Vector3 roomEye;
@@ -145,7 +147,7 @@ namespace SplatXR
 
         // Only the just-joined, precise SDK scatter can supply this immutable
         // traversal. A trusted selection has already removed overlapping LoDs.
-        // Replay scatter backwards, checking each local ID and every bucket.
+        // Replay scatter, checking each local ID and every bucket.
         // A compacted/parked/transition list must use Capture instead.
         internal Result CaptureScatter(Source dst, ReadOnlySpan<int> gpuIds, ReadOnlySpan<int> spatial,
             ReadOnlySpan<ushort> depth, ReadOnlySpan<int> ends, int version,
@@ -157,24 +159,28 @@ namespace SplatXR
             if (n > dst.Ids.Length || n > keys.Length) return Result.Capacity;
             if (n > dst.Originals || ends.Length != Classes || ends[0] != n ||
                 spatial.Length < n || depth.Length < n) return Result.InvalidSelection;
-            ends.CopyTo(buckets);
-            for (int i = n - 1; i >= 0; --i)
+            // The start of key k is the end of k+1. Replay the original
+            // forward scatter and require every bucket to end at its input.
+            ends.Slice(1).CopyTo(buckets);
+            buckets[Classes - 1] = 0;
+            for (int i = 0; i < n; ++i)
             {
-                int j = --buckets[depth[i]];
+                int j = buckets[depth[i]]++;
                 if ((uint)j >= n || spatial[i] != gpuIds[j] || (uint)spatial[i] >= dst.Centers.Length)
                     return Result.InvalidSelection;
                 sorted[i] = j;
             }
-            int higher = 0;
-            for (int k = Classes - 1; k >= 0; --k)
-            {
-                if (buckets[k] != higher || ends[k] < higher) return Result.InvalidSelection;
-                higher = ends[k];
-            }
+            if (!buckets.AsSpan().SequenceEqual(ends)) return Result.InvalidSelection;
             // The common case is a moving view. Keep the validated spatial
             // IDs so that promotion requires no pass over the GPU order.
             spatial.Slice(0, n).CopyTo(dst.Ids);
-            Array.Copy(sorted, dst.Local, n);
+            if (dst.Local.Length == sorted.Length)
+            {
+                var old = dst.Local;
+                dst.Local = sorted;
+                sorted = old;
+            }
+            else Array.Copy(sorted, dst.Local, n);
             ends.CopyTo(dst.Ends);
             dst.Blend = default;
             dst.Count = n;
@@ -184,6 +190,66 @@ namespace SplatXR
             dst.RankedMatrix = matrix;
             ++dst.Generation;
             return Result.Ok;
+        }
+
+        // Replay only the just-joined, single-pass SDK scatter. Its base traversal
+        // is the same trusted input as CaptureScatter. A blended cell inserts one
+        // old ID before each four children. Never modify the live room key cache.
+        internal Result CaptureBlendScatter(Source dst, ReadOnlySpan<int> gpuIds, ReadOnlySpan<int> spatial,
+            ReadOnlySpan<ushort> depth, ReadOnlySpan<int> ends, int version,
+            in Matrix4x4 matrix, in Vector3 eye, QuestLodBlend.Worker worker, in QuestLodBlend.Packet packet)
+        {
+            if (dst == null || worker == null || !worker.Finished || packet.Token == 0 ||
+                packet.Token != worker.Output.Token || packet.Parent != worker.Output.Parent ||
+                packet.Count < 1 || packet.Count > QuestLodBlend.MaxGroups ||
+                packet.Count != worker.Output.Count) return Result.Stale;
+            int n = gpuIds.Length, extra = worker.Extras;
+            if (n > low.Length) return Result.Capacity;
+            int live = n - extra;
+            if (extra <= 0 || extra > QuestLodBlend.MaxExtra || live < 0 ||
+                spatial.Length < live || depth.Length < live) return Result.InvalidSelection;
+
+            var merged = low.AsSpan(0, n);
+            var mergedKeys = MemoryMarshal.Cast<int, ushort>(ranks.AsSpan()).Slice(0, n);
+            int at = 0, old = 0;
+            for (int k = 0; k < packet.Count; k++)
+            {
+                var g = packet[k];
+                var issued = worker.Output[k];
+                int split = worker.GroupSplit(k);
+                if (split < at || split > live || g.OldBase != issued.OldBase || g.NewBase != issued.NewBase ||
+                    g.NewCount != issued.NewCount || g.Compensate != issued.Compensate ||
+                    (k > 0 && g.OldBase <= packet[k - 1].OldBase) || g.OldBase < dst.Originals ||
+                    g.OldBase >= dst.Centers.Length ||
+                    !ValidGroup(dst.Originals, ((g.OldBase - dst.Originals) / 84) << 8, g) ||
+                    live - split < g.NewCount || extra - old < g.NewCount / 4) return Result.InvalidBlend;
+                spatial.Slice(at, split - at).CopyTo(merged.Slice(at + old));
+                depth.Slice(at, split - at).CopyTo(mergedKeys.Slice(at + old));
+                at = split;
+                for (int p = 0; p < g.NewCount / 4; p++)
+                {
+                    merged[at + old] = g.OldBase + p;
+                    mergedKeys[at + old] = worker.GroupDepth(old);
+                    ++old;
+                    for (int child = 0; child < 4; child++, at++)
+                    {
+                        if (spatial[at] != g.NewBase + 4 * p + child) return Result.InvalidBlend;
+                        merged[at + old] = spatial[at];
+                        mergedKeys[at + old] = depth[at];
+                    }
+                }
+            }
+            if (old != extra) return Result.InvalidBlend;
+            spatial.Slice(at, live - at).CopyTo(merged.Slice(at + old));
+            depth.Slice(at, live - at).CopyTo(mergedKeys.Slice(at + old));
+            Result status = CaptureScatter(dst, gpuIds, merged, mergedKeys, ends, version, matrix, eye);
+            if (status == Result.Ok)
+            {
+                // Preserve Capture's generation and motion semantics for an active blend.
+                dst.Blend = packet;
+                dst.Ranked = dst.HasTraversal = false;
+            }
+            return status;
         }
 
         // Once per publication, recover the original cell traversal from a
@@ -437,7 +503,19 @@ namespace SplatXR
                 float sx = m.m00, sy = m.m11, sz = m.m22;
                 if (sx == 1f && sy == 1f && sz == 1f)
                 {
-                    for (int i = 0; i < count; i++)
+                    int j = 0;
+                    for (; j <= count - 4; j += 4)
+                    {
+                        Vector3 p0 = centers[ids[j + 0]];
+                        Vector3 p1 = centers[ids[j + 1]];
+                        Vector3 p2 = centers[ids[j + 2]];
+                        Vector3 p3 = centers[ids[j + 3]];
+                        if (!Add(start + j + 0, p0.x + tx, p0.y + ty, p0.z + tz, distances, histogram)) return false;
+                        if (!Add(start + j + 1, p1.x + tx, p1.y + ty, p1.z + tz, distances, histogram)) return false;
+                        if (!Add(start + j + 2, p2.x + tx, p2.y + ty, p2.z + tz, distances, histogram)) return false;
+                        if (!Add(start + j + 3, p3.x + tx, p3.y + ty, p3.z + tz, distances, histogram)) return false;
+                    }
+                    for (int i = j; i < count; i++)
                     {
                         ref readonly Vector3 p = ref centers[ids[i]];
                         if (!Add(start + i, p.x + tx, p.y + ty, p.z + tz, distances, histogram)) return false;

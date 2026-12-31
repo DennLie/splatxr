@@ -48,7 +48,7 @@ namespace SplatXR
         internal bool PreparedFlight { get; private set; }
         internal bool PreparedProjection { get; private set; }
         private static readonly int WingDepthId = Shader.PropertyToID("_SxrWingOwnDepth");
-        private static readonly int EnvelopeId = Shader.PropertyToID("_SxrWingEnvelope");
+        internal static readonly int EnvelopeId = Shader.PropertyToID("_SxrWingEnvelope");
         internal static bool SupportsEnvelope =>
             SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Render) &&
             SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.Blend) &&
@@ -284,7 +284,9 @@ namespace SplatXR
             Warmup = hidden;
             wingCount = shapes;
             brushCount = marks;
-            fallback = group == null && (projected || hidden.SharedProjection || marks > 0 || shapes > 0) ? (layer, mesh, material, properties, instances, isolatedScanSide,
+            fallback = group == null && (projected || hidden.SharedProjection ||
+                hidden.Layer != QuestWarmupLayer.None || marks > 0 || shapes > 0) ?
+                (layer, mesh, material, properties, instances, isolatedScanSide,
                 flight, warmup) : default;
             taggedDraw = tagged ? material : null;
             taggedWriter = tagged && projected ? projection : null;
@@ -312,7 +314,8 @@ namespace SplatXR
                     !ReferenceEquals(destination, camera.targetTexture) ||
                     !Target(camera, out var desc) || desc.width != width || desc.height != height)))
                 Detach();
-            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection || brushCount > 0 || wingCount > 0) &&
+            else if (camera == attached && (PreparedProjection || Warmup.SharedProjection ||
+                Warmup.Layer != QuestWarmupLayer.None || brushCount > 0 || wingCount > 0) &&
                 !QuestScanProjection.Compatible(camera))
             {
                 var draw = fallback;

@@ -154,6 +154,10 @@ namespace SplatXR
         private int oldCount;
         internal int Extras => oldCount;
 
+        // Only between Publish and the next Capture on the main thread.
+        internal Worker JoinedGroupWorker => !outstanding && worker.Finished &&
+            worker.Output.Token == uploaded.Token ? worker : null;
+
         // A draw with a different material needs a clean order. Remove
         // outgoing entries in place. Never just truncate a sorted order.
         internal int Compact(int[] mixed, int count) =>
@@ -339,6 +343,8 @@ namespace SplatXR
             internal readonly int[] Positions = new int[MaxExtra];
             internal int Extras => extras;
             private readonly ushort[] extraKeys = new ushort[MaxExtra];
+            internal int GroupSplit(int index) => chosen[index].At;
+            internal ushort GroupDepth(int index) => extraKeys[index];
             private int nSmall, nLarge, cap, extras;
             private byte[] prior;
             private Packet source;

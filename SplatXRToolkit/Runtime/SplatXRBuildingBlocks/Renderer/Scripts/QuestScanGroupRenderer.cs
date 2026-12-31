@@ -102,6 +102,13 @@ namespace SplatXR
                     else if (view.Detail != null && ids == owner.detailOrder?.Order)
                         publication = owner.detailOrder.CaptureGroup(list, Source, local, version, view.Matrix, view.Eye);
                 }
+                else if (joined && count > 0 && view.PreciseDistance && view.Detail == null &&
+                    packet.Count > 0 && ids == owner.mixedIds)
+                {
+                    // SetOrder detached this accepted union before publishing it.
+                    publication = owner.selection.CaptureBlendGroup(list, Source, local, version,
+                        view.Matrix, view.Eye, owner.blend.JoinedGroupWorker, packet);
+                }
                 // Also covers a compacted end of a fade, a retained fallback,
                 // a coarse list or a transition sorted at the capture point.
                 if (publication != QuestScanOrder.Result.Ok)

@@ -161,7 +161,15 @@ namespace SplatXR.Tests
         public IEnumerator MovingRoomUsesSoftOcclusionAfterFocusResolve() =>
             CaptureWings(true, true);
 
-        private static IEnumerator CaptureWings(bool fullResolution, bool room = false)
+        [UnityTest]
+        public IEnumerator HiddenLayersDoNotTouchTheScanOrTheLiveHistory() =>
+            CaptureWings(false, false, true);
+
+        [UnityTest]
+        public IEnumerator HiddenRoomLayersCanUseTheEnvelopeAtCameraResolution() =>
+            CaptureWings(true, true, true);
+
+        private static IEnumerator CaptureWings(bool fullResolution, bool room = false, bool warming = false)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
                 QualitySettings.activeColorSpace != ColorSpace.Linear ||
@@ -248,6 +256,90 @@ namespace SplatXR.Tests
                 var project = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
                 Assert.IsTrue(gpu.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"), project,
                     Shader.Find("Hidden/SplatXR/QuestScanPrepared"), 3));
+                if (warming)
+                {
+                    Assert.IsFalse(layer.Enabled);
+                    Assert.IsFalse(gpu.RequestLayerWarmup(QuestFieldPattern.Plasma, false, false));
+                    Assert.IsFalse(gpu.RequestLayerWarmup(QuestFieldPattern.Oil, false, true));
+                    if (room) Assert.Greater(wing.CellCount, 0);
+                    Submit(default);
+                    var idle = Capture();
+                    // A muted host can prepare before it starts playback.
+                    layer.Opacity = 0f;
+                    wing.Opacity = 0f;
+                    Assert.IsTrue(System.Array.Exists(idle, c => c.a > 32));
+                    foreach (int id in new[] { 7, 22, 121, 61, 66, 71, 76 })
+                    {
+                        var mode = (QuestFieldPattern)id;
+                        bool brush = id >= 61 && id <= 80;
+                        bool full = fullResolution && !brush;
+                        var expected = brush ? QuestWarmupLayer.Brush :
+                            room && id != 7 ? QuestWarmupLayer.Soft : QuestWarmupLayer.Solid;
+                        yield return null;
+                        Assert.IsTrue(gpu.RequestLayerWarmup(mode, room, full), mode.ToString());
+                        Assert.IsFalse(gpu.RequestScanWarmup(mode, room));
+                        Submit(default);
+                        Assert.Zero(Differences(idle, Capture()));
+                        var warm = gpu.LastScanWarmup;
+                        Assert.IsTrue(warm.InFrame(Time.frameCount));
+                        Assert.AreEqual(mode, warm.Pattern);
+                        Assert.AreEqual(room, warm.SharedProjection);
+                        Assert.AreEqual(expected, warm.Layer);
+                        Assert.AreEqual(full, warm.FullLayer);
+                        Assert.IsTrue(gpu.HasAttachedWarmup(camera));
+                        Assert.AreEqual(0, gpu.SubmittedBrushCount);
+                        Assert.AreEqual(0, gpu.SubmittedWingCount);
+                        Assert.AreEqual(QuestFieldPattern.Off, gpu.LastSubmission.GameField);
+                        Assert.IsFalse(layer.Enabled);
+                        Assert.IsTrue(layer.Available && wing.Available);
+                        Assert.Zero(layer.Opacity);
+                        Assert.Zero(wing.Opacity);
+                        Assert.IsFalse(wing.Prepared);
+                        Assert.AreEqual(Vector4.zero, wing.Filtered);
+                        Assert.AreEqual(fullResolution, wing.FullResolution);
+                        Submit(default);
+                        Assert.IsFalse(gpu.HasAttachedWarmup(camera));
+                        Assert.Zero(Differences(idle, Capture()));
+                    }
+                    yield return null;
+                    Assert.IsTrue(gpu.RequestScanWarmup(QuestFieldPattern.Oil, false));
+                    Submit(default);
+                    Assert.Zero(Differences(idle, Capture()));
+                    Assert.AreEqual(QuestWarmupLayer.None, gpu.LastScanWarmup.Layer);
+                    layer.Opacity = 1f;
+                    wing.Opacity = 1f;
+                    yield return null;
+                    gpu.Projection.Enabled = false;
+                    Assert.IsTrue(gpu.RequestLayerWarmup(QuestFieldPattern.VoxelWave, false, false));
+                    Submit(default);
+                    Assert.IsTrue(gpu.HasAttachedWarmup(camera));
+                    var changed = camera.projectionMatrix;
+                    changed.m20 = .01f;
+                    camera.projectionMatrix = changed;
+                    Capture();
+                    Assert.IsFalse(gpu.HasAttachedWarmup(camera), "Discard a stale attachment even on the vertex route.");
+                    Assert.AreEqual(3, gpu.SubmittedCount);
+                    camera.ResetProjectionMatrix();
+                    gpu.Projection.Enabled = true;
+                    yield return null;
+                    Assert.IsTrue(gpu.RequestLayerWarmup(QuestFieldPattern.Oil, false, false));
+                    Submit(default, 0);
+                    Assert.IsFalse(gpu.HasAttachedWarmup(camera));
+                    Capture();
+                    yield return null;
+                    Assert.IsTrue(gpu.RequestLayerWarmup(QuestFieldPattern.Oil, false, false));
+                    Submit(Motion(22, 6.1));
+                    Capture();
+                    Assert.IsFalse(gpu.HasAttachedWarmup(camera));
+                    Assert.Greater(gpu.SubmittedWingCount, 0);
+                    yield return null;
+                    layer.Enabled = true;
+                    Submit(Motion(61, 6.2));
+                    Capture();
+                    Assert.Greater(gpu.SubmittedBrushCount, 0);
+                    Assert.Zero(gpu.SubmittedWingCount);
+                    yield break;
+                }
                 foreach (int id in room ? new[] { 22, 121 } : new[] { 7, 22, 121 })
                 {
                     wing.Enabled = true;

@@ -2,6 +2,8 @@ using System;
 using NUnit.Framework;
 using UnityEngine;
 using Blend = SplatXR.QuestLodBlend;
+using Order = SplatXR.QuestScanOrder;
+using Result = SplatXR.QuestScanOrder.Result;
 
 namespace SplatXR.Tests
 {
@@ -108,6 +110,212 @@ namespace SplatXR.Tests
                 Live.Publish();
                 return Draw(frame);
             }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void JoinedGroupReplaysMixedCellsWithExactTiesAndRejectsChangedInputs(bool varied)
+        {
+            var f = new Fixture(9);
+            int[] coarse = { 4, 16, 4, 0, 16, 4, 16, 4, 4 };
+            int[] next = { 4, 64, 16, 0, 64, 16, 16, 16, 4 };
+            if (varied)
+                for (int id = f.N; id < f.Centers.Length; ++id)
+                    f.Centers[id] = new Vector3(.01f * (id % 9 - 4), 0, 1 + .003f * (id % 23));
+            coarse.CopyTo(f.Width, 0);
+            f.Step(1);
+            next.CopyTo(f.Width, 0);
+            var packet = f.Step(2);
+            int n = f.Base + f.Extra;
+            Check(packet.Count == 5 && f.Extra == 44, "two 16-to-64 and three 4-to-16 changes");
+            var a = new QuestScanOrder(n);
+            var b = new QuestScanOrder(n);
+            var left = new QuestScanOrder.Source(f.Centers, f.N, n, true);
+            var right = new QuestScanOrder.Source(f.Centers, f.N, n, true);
+            QuestScanOrder.Result Replay() => b.CaptureBlendScatter(right, f.Output.AsSpan(0, n),
+                f.Ids, f.Keys, f.Hist, 2, Identity, default, f.Live.JoinedGroupWorker, packet);
+            Check(a.Capture(left, f.Output.AsSpan(0, n), 2, packet) == QuestScanOrder.Result.Ok, "reference");
+            Check(Replay() == QuestScanOrder.Result.Ok, "joined");
+            Check(left.Ids.AsSpan().SequenceEqual(right.Ids) && left.Local.AsSpan().SequenceEqual(right.Local),
+                "canonical order and inverse");
+            long generation = right.Generation;
+            int first = f.Output[0];
+            f.Output[0] = -1;
+            Check(Replay() == QuestScanOrder.Result.InvalidSelection && generation == right.Generation, "bad GPU ID");
+            f.Output[0] = first;
+            packet.Token++;
+            Check(Replay() == QuestScanOrder.Result.Stale && generation == right.Generation, "stale packet");
+            packet.Token--;
+            for (int i = 0; i < 8; ++i)
+            {
+                var eye = new Vector3(i * .013f, -.012f * i, .001f);
+                var m = Identity;
+                m.m03 = -.03f * i;
+                Check(a.Build(new[] { new QuestScanOrder.Member(0, left, m) }, eye, n) == QuestScanOrder.Result.Ok &&
+                    b.Build(new[] { new QuestScanOrder.Member(0, right, m) }, eye, n) == QuestScanOrder.Result.Ok &&
+                    a.Targets.SequenceEqual(b.Targets) && a.Packed.AsSpan().SequenceEqual(b.Packed), "moving eye");
+            }
+            f.Build(frame: 3);
+            Check(Replay() == QuestScanOrder.Result.Stale && generation == right.Generation, "worker in flight");
+            f.Live.Discard();
+        }
+
+        [Test]
+        public void JoinedBlendPreservesParentTiesWhenTheRoomAndPropChangeSlots()
+        {
+            var f = new Fixture(2);
+            for (int i = 0; i < f.Centers.Length; i++) f.Centers[i].z = 1 + (i & 1);
+            f.Width[0] = 4;
+            f.Width[1] = 3; // Three clipped originals exercise the scalar tail.
+            f.Step(1);
+            f.Width[0] = 16;
+            var packet = f.Step(2);
+            const int n = 23;
+            Assert.AreEqual(n, f.Base + f.Extra);
+            var order = new Order(n + 1);
+            var a = new Order.Source(f.Centers, f.N, n + 1, true);
+            var b = new Order.Source(f.Centers, f.N, n + 1, true);
+            Result Publish(int version) => order.CaptureBlendScatter(a, f.Output.AsSpan(0, n), f.Ids, f.Keys,
+                f.Hist, version, Identity, default, f.Live.JoinedGroupWorker, packet);
+            Assert.AreEqual(Result.Ok, Publish(2));
+            Assert.AreEqual(Result.Ok, order.Build(new[] { new Order.Member(0, a, Identity) }, default, n));
+            for (int i = 0; i < n; ++i) Assert.AreEqual((uint)f.Output[i], order.Packed[i]);
+            var eye = new Vector3(0, 0, 1.5f); // All distances now tie, unlike the selector's GPU order.
+            var one = new[] { 0 };
+            var key = new[] { QuestSplatSelection.PreciseDistanceKey(.25f) };
+            var ends = new int[65536];
+            for (int k = 0; k <= key[0]; ++k) ends[k] = 1;
+            Order.Member[] last = null;
+            for (int frame = 0; frame < 5; ++frame)
+            {
+                // Both capacities permit swapping Local with the same writer's scratch.
+                if (frame < 3)
+                    Assert.AreEqual(Result.Ok, order.CaptureScatter(b, one, one, key, ends, frame, Identity, eye));
+                else if (frame == 3) Assert.AreEqual(Result.Ok, order.PrepareMotion(b));
+                else Assert.AreEqual(Result.Ok, Publish(3)); // Must not overwrite the cached room's first key.
+                if (last != null) Assert.AreEqual(Result.Stale, order.Build(last, eye, n + 1));
+                int slot = frame >= 2 ? 2 : 0;
+                last = new[] { new Order.Member(2 - slot, b, Identity), new Order.Member(slot, a, Identity) };
+                Assert.AreEqual(Result.Ok, order.Build(last, eye, n + 1));
+                Assert.AreEqual(frame == 1 || frame == 4, order.ReusedRoomKeys);
+                int start = slot == 0 ? 0 : 1;
+                uint owner = (uint)slot << 24;
+                Assert.AreEqual((uint)(2 - slot) << 24, order.Packed[slot == 0 ? n : 0]);
+                for (int i = 0; i < n; i++)
+                {
+                    int id = i >= 20 ? 256 + i - 20 : i % 5 == 0 ? f.N + 80 + i / 5 : f.N + 64 + i - i / 5 - 1;
+                    Assert.AreEqual(owner | (uint)id, order.Packed[start + i]);
+                }
+                var packed = (uint[])order.Packed.Clone();
+                Assert.AreEqual(Result.Ok, order.Build(last, eye, n + 1, Order.Mode.Duo));
+                Assert.AreEqual(start, order.Offset(slot));
+                Assert.AreEqual(-1, order.Offset(1));
+                for (int i = 0; i < n; ++i)
+                    Assert.AreEqual(owner | (uint)f.Output[i], packed[order.Targets[start + i]]);
+                Assert.AreEqual(slot == 0 ? n : 0, order.Targets[order.Offset(2 - slot)]);
+            }
+        }
+
+        [Test]
+        public void RejectedSecondGroupAndDamagedBucketsPreserveThePublishedUnion()
+        {
+            var f = new Fixture(2);
+            f.Width[0] = 4; f.Width[1] = 16;
+            f.Step(1);
+            f.Width[0] = 16; f.Width[1] = 64;
+            var p = f.Step(2);
+            Assert.AreEqual(2, p.Count);
+            int n = f.Base + f.Extra;
+            var order = new Order(n);
+            var src = new Order.Source(f.Centers, f.N, n, true);
+            Result Replay(Blend.Packet q, int version = 3) => order.CaptureBlendScatter(src, f.Output.AsSpan(0, n),
+                f.Ids, f.Keys, f.Hist, version, Identity, default, f.Live.JoinedGroupWorker, q);
+            Assert.AreEqual(Result.Ok, Replay(p, 2));
+            var member = new Order.Member(0, src, Identity);
+            var ids = (int[])src.Ids.Clone();
+            var local = (int[])src.Local.Clone();
+            var q = p;
+            ++q.Parent;
+            Assert.AreEqual(Result.Stale, Replay(q));
+            q = p; q.Count = Blend.MaxGroups + 1;
+            Assert.AreEqual(Result.Stale, Replay(q));
+            void Reject(Blend.Group g)
+            {
+                var bad = p; bad[1] = g;
+                Assert.AreEqual(Result.InvalidBlend, Replay(bad));
+            }
+            var g = p[1]; g.Quarter = 0; Reject(g);
+            g.Quarter = 5; Reject(g);
+            g = p[1]; g.Compensate = !g.Compensate; Reject(g);
+            Reject(p[0]);
+            int index = f.Base - 1;
+            f.Ids[index]++;
+            Assert.AreEqual(Result.InvalidBlend, Replay(p));
+            f.Ids[index]--;
+            f.Hist[1]++;
+            Assert.AreEqual(Result.InvalidSelection, Replay(p));
+            Check(member.Current && src.Matches(2, p.Endpoint()), "the previous member still owns the endpoint");
+            Check(src.Ids.AsSpan().SequenceEqual(ids) && src.Local.AsSpan().SequenceEqual(local), "atomic capture");
+            Assert.AreEqual(Result.Ok, order.Build(new[] { member }, default, n));
+            for (int i = 0; i < n; ++i) Assert.AreEqual((uint)f.Output[i], order.Packed[order.Targets[i]]);
+        }
+
+        [Test]
+        public void PublishedSelectorAlternatesBlendReplayAndRefinedFallbackAcrossGenerations()
+        {
+            var f = new Fixture(1);
+            var selector = new QuestSplatSelection(f.Centers, new float[f.Centers.Length], f.N, f.Cells,
+                null, null, false, f.Alpha);
+            var order = new Order(81);
+            var src = new Order.Source(f.Centers, f.N, 80, true);
+            int[] spare = null;
+            var prior = default(Blend.Packet);
+            for (int frame = 1; frame <= 7; ++frame)
+            {
+                int cap = frame == 1 ? 4 : frame < 6 ? 20 : 80;
+                bool refined = frame == 3;
+                var worker = f.Live.Capture(f.Current, cap);
+                var view = new QuestLodView { SplatBudget = cap, SkipPixelEstimate = true };
+                int n = selector.Select(Identity, default, null, null, 0, false, default, default,
+                    Quaternion.identity, view, true, blend: worker, refineDistance: refined);
+                Check(worker.Finished && f.Live.JoinedGroupWorker == null, "finished but unpublished");
+                f.Live.Publish();
+                var packet = f.Live.Weights(frame);
+                Assert.AreEqual(frame == 5 ? 16 : cap, n);
+                Assert.AreEqual(frame == 1 || frame == 5 ? 0 : 1, packet.Count);
+                var old = new Order.Member(0, src, Identity);
+                if (packet.Count == 0)
+                    Assert.AreEqual(Result.Ok, selector.CaptureGroup(order, src, selector.Order.AsSpan(0, n),
+                        frame, Identity, default));
+                else
+                {
+                    Assert.AreEqual(frame < 5 ? frame - 1 : frame - 5, packet[0].Quarter);
+                    spare = selector.ExchangeOrder(spare);
+                    Result Replay(Blend.Packet p) => selector.CaptureBlendGroup(order, src, spare.AsSpan(0, n),
+                        frame, Identity, default, f.Live.JoinedGroupWorker, p);
+                    Assert.AreEqual(Result.Stale, Replay(prior));
+                    Assert.AreEqual(refined ? Result.Stale : Result.Ok, Replay(packet));
+                    if (refined)
+                        Assert.AreEqual(Result.Ok, order.Capture(src, spare.AsSpan(0, n), frame, packet));
+                    Check(!src.Ranked && !src.HasTraversal, "mixed order must support immediate movement");
+                    prior = packet;
+                }
+                Check(!old.Current && src.Matches(frame, packet.Count == 0 ? default : packet), "wrong generation");
+                Assert.AreEqual((long)frame, src.Generation);
+                var active = new[] { new Order.Member(0, src, Identity) };
+                Assert.AreEqual(Result.Ok, order.Build(active, default, n, Order.Mode.Duo));
+                for (int i = 0; i < n; ++i) Assert.AreEqual(i, order.Targets[i]);
+                f.Live.Record(frame, packet, f.Current);
+            }
+            f.Build(); // A newer job was joined but discarded before replacing the visible union.
+            f.Live.Discard();
+            Assert.IsNull(f.Live.JoinedGroupWorker);
+            int clean = f.Live.Compact(spare, src.Count);
+            f.Live.Replace();
+            Assert.AreEqual(64, clean);
+            Assert.IsNull(f.Live.JoinedGroupWorker);
+            Assert.AreEqual(Result.Ok, order.Capture(src, spare.AsSpan(0, clean), 8));
+            for (int i = 0; i < clean; ++i) Assert.AreEqual(f.N + i, src.Ids[i]);
         }
 
         private static void Place(Fixture f, int cell, float x)

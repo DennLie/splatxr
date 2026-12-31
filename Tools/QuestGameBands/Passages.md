@@ -132,3 +132,42 @@ list, so limit it to the loading callbacks. It also covers the separate
 [flight warmup](Fields.md#optional-first-use-during-loading). This is
 evidence of a queued probe only. Measure actual first-use time, dropped
 frames and steady cadence on the target device.
+
+### Prepare the optional surface and brush passes
+
+The field probe above covers the scan. [Brush marks](BrushMarks.md)
+and [attached motion](SurfaceMotion.md) have their own graphics passes.
+Wait until the brush archive and any wings are installed. Use a single
+isolated packed scan before binding a group. Keep the same camera and
+colour format as playback. Schedule these probes on separate frames
+from flight and ordinary scan requests.
+
+```csharp
+// A room with soft occlusion, the four-pass surface shader and the
+// camera-resolution surface option. Request once before rendering.
+bool accepted = library.RequestLayerWarmup(QuestFieldPattern.Fireworks,
+    sharedProjection: true, fullResolution: true);
+
+// In Camera.onPostRender for the intended view, on the same frame.
+QuestScanWarmup result = library.LastScanWarmup;
+bool prepared = accepted && result.InFrame(Time.frameCount) &&
+    result.Pattern == QuestFieldPattern.Fireworks && result.SharedProjection &&
+    result.Layer == QuestWarmupLayer.Soft && result.FullLayer &&
+    library.HasAttachedWarmup(camera);
+```
+
+| Request | Expected layer |
+| --- | --- |
+| `Oil`, `Woodcut`, `LeadGlass`, `Cubist` | `Brush` for one representative per brush program. Always use `fullResolution: false`. |
+| `VoxelWave` | `Solid` when the archive supplied cells. |
+| `Fireworks`, `Strings` | `Soft` for a room with supported and enabled soft occlusion. Otherwise `Solid`. |
+
+For surfaces, request the resolution setting you plan to use. The probe
+selects the corresponding attachment format on a private 16 × 16 tile.
+The soft route also draws the occlusion envelope. A probe uses a single
+index and private motion history. It can run with the live layer muted.
+It leaves the live limits and opacity intact. A `None` result can mean
+that only the scan probe was recorded. Count each pass independently,
+use a separate time limit for the extras, and keep loading if an
+optional pass is unavailable. The receipt cannot certify GPU completion
+or hitch-free switches.

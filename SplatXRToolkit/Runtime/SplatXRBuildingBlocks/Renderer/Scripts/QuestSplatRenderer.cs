@@ -319,6 +319,12 @@ namespace SplatXR
             (scanProbe ??= new QuestScanProbe(pages.Length, FieldKeywords)).Request(Time.frameCount,
                 pattern, shared, painting, paintLayer);
 
+        internal bool RequestLayerWarmup(QuestFieldPattern pattern, bool shared, bool fullResolution) =>
+            Ready && Packed && supportsField && groupSlot == null && BrushLayer?.Available == true &&
+            (!shared || Projection != null) &&
+            (scanProbe ??= new QuestScanProbe(pages.Length, FieldKeywords)).Request(Time.frameCount,
+                pattern, shared, layer: BrushLayer, fullResolution: fullResolution);
+
         private QuestPortalCommands portalCommands;
 
         internal bool PortalQueued(Camera left, Camera right) => portalCommands?.Queued(left, right) == true;
@@ -2006,8 +2012,8 @@ namespace SplatXR
                         groupSlot.Group.Reject(QuestScanGroupStatus.Unsupported);
                         return;
                     }
-                    if (warmup != null || !supportsField || gameColor.Active || gamePulse.Armed || secondPulse.Armed)
-                        probe = null;
+                    if (warmup != null || !supportsField || gameColor.Active || gamePulse.Armed ||
+                        secondPulse.Armed || probe?.HasLayer == true) probe = null;
                     groupSlot.Offer(camera, renderParams.layer, view.Matrix, view.Eye,
                         scanComposite, isolatedScanSide, drawOrder, field ? gameColor.Field.Family : -1,
                         field ? gameColor.Field.Pattern : QuestFieldPattern.Off, painting,

@@ -148,12 +148,14 @@ namespace SplatXR
         }
 
         internal int Record(CommandBuffer commands, Camera camera, Mesh mesh, Material material,
-            MaterialPropertyBlock scan, Vector4 raster, in QuestSplatField field)
+            MaterialPropertyBlock scan, Vector4 raster, in QuestSplatField field, GraphicsBuffer probeIndex = null)
         {
-            int n = Math.Min(Limit, Capacity);
-            if (!Enabled || !Available || n < 1 || !QuestSplatField.IsPainting(field.Pattern) ||
+            // A probe draws exactly one existing anchor. Never replace the live sort.
+            bool probe = probeIndex != null;
+            int n = probe ? 1 : Math.Min(Limit, Capacity);
+            if ((!probe && !Enabled) || !Available || n < 1 || !QuestSplatField.IsPainting(field.Pattern) ||
                 field.Painting != QuestFieldPattern.Off || field.QuietRadius < 2f ||
-                !(Width > 0f && Width <= 2f) || !(Opacity > 0f && Opacity <= 1f) ||
+                !(Width > 0f && Width <= 2f) || (!probe && !(Opacity > 0f && Opacity <= 1f)) ||
                 !(Light >= 0f && Light <= 1f) || !(MaxHalfWidth >= 1f && MaxHalfWidth <= 4096f) ||
                 !QuestScanProjection.Compatible(camera)) return 0;
             int style = (int)field.Pattern;
@@ -165,7 +167,7 @@ namespace SplatXR
             {
                 int batch = scan.GetInteger(BatchId);
                 float scale = material.GetFloat(ScaleId);
-                float amount = Opacity * field.Clock.z * Mathf.Clamp01(material.GetFloat(AlphaId));
+                float amount = (probe ? 1f : Opacity) * field.Clock.z * Mathf.Clamp01(material.GetFloat(AlphaId));
                 if (batch < 1 || !(amount > 0f) || !float.IsFinite(scale) || Mathf.Abs(scale) < 1e-6f)
                     return 0;
                 var world = scan.GetMatrix(ModelId) * Matrix4x4.Scale(Vector3.one * scale);
@@ -176,7 +178,7 @@ namespace SplatXR
                 Vector3 local = world.transpose.MultiplyVector(forward) / metres;
                 if (!(metres > 0f) || !float.IsFinite(local.sqrMagnitude) ||
                     !float.IsFinite(metres) || local.sqrMagnitude < 1e-8f) return 0;
-                if (order.Update(n, local.x, local.y, local.z))
+                if (!probe && order.Update(n, local.x, local.y, local.z))
                     indices.SetData(order.Sorted, 0, 0, n);
                 var tip = Tips[style - 61];
                 block.SetInteger(Count, n);
@@ -191,12 +193,15 @@ namespace SplatXR
                 block.SetVector(Influence, field.Influence);
                 float sweep = Mathf.Sin((field.Clock.x % 8f) * (.25f * Mathf.PI));
                 block.SetVector(Phase, new Vector4(scale, Light, 3f * sweep, field.Clock.z));
-                commands.DrawMeshInstancedProcedural(mesh, 0, draw, 0, 1 + (n - 1) / batch, block);
+                if (probe) block.SetBuffer(Indices, probeIndex);
+                try { commands.DrawMeshInstancedProcedural(mesh, 0, draw, 0, 1 + (n - 1) / batch, block); }
+                finally { if (probe) block.SetBuffer(Indices, indices); }
                 return n;
             }
             catch (Exception e) when (e is UnityException || e is ArgumentException ||
                 e is InvalidOperationException || e is NotSupportedException)
             {
+                if (probe) return 0;
                 // A failed SetData must never leave the old GPU order marked current.
                 // Keep all resources until the owning queue has been detached.
                 failed = true;
