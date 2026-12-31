@@ -42,6 +42,8 @@ retain the group for the duration of the shared view. Use a transform
 whose pivot is on the object's base for placement on a support plane.
 A scan group supplies drawing only. The host still owns interaction,
 colliders, tracking, anchors and placement constraints.
+The [placement example](Placement.md) adds two-controller picking,
+movement, height alignment and rollback for multiple upright models.
 
 ## Visibility and cost
 
