@@ -8,6 +8,30 @@ namespace SplatXR
     internal sealed partial class QuestSplatRenderer
     {
         private GroupSlot groupSlot;
+        internal int JoinBudget;
+        private int[] joinedIds;
+        private int joinedVersion;
+
+        // Only a detached copy made at the first successful upload is safe.
+        // Selection.Order can belong to a worker by the next frame.
+        private void RememberJoin(int[] order, int count)
+        {
+            joinedIds = null;
+            int budget = JoinBudget;
+            JoinBudget = 0;
+            if (count < 1 || count > budget || budget > 64 * 65535 ||
+                groupSlot != null || TemporaryCoverage || taggedOrder || cascading ||
+                publishedView.UsesLiveQuality || publishedView.Detail != null || AdditionalProxies != 0)
+                return;
+            joinedIds = new int[count];
+            Array.Copy(order, joinedIds, count);
+            joinedVersion = orderVersion;
+        }
+
+        internal bool CanJoin(int available) => groupSlot == null && HasOrder && Ready &&
+            !TemporaryCoverage && !taggedOrder && !cascading && !publishedView.UsesLiveQuality &&
+            AdditionalProxies == 0 && joinedIds != null && joinedVersion == orderVersion &&
+            SubmittedCount == joinedIds.Length && joinedIds.Length <= available;
 
         internal GroupSlot CreateSlot(QuestScanProjection writer, int capacity, int slot)
         {
@@ -19,7 +43,12 @@ namespace SplatXR
 
         internal sealed partial class GroupSlot
         {
-            internal readonly int Index;
+            internal int Index { get; private set; }
+            internal void MoveTo(int index) => Index = index;
+            internal bool Owns(QuestSceneLibrary library) => owner == library.Current;
+            internal bool CanCarry(QuestScanGroup group, int frame) =>
+                Group == group && Current && owner.LastSubmission.InFrame(frame) &&
+                owner.LastSubmission.PreparedProjection;
             internal readonly QuestScanOrder.Source Source;
             internal Vector3 Eye;
             internal QuestScanGroup Group { get; private set; }
@@ -47,6 +76,12 @@ namespace SplatXR
                 Source = new QuestScanOrder.Source(owner.selection.Centers, n, Math.Min(n, capacity), true);
             }
 
+            internal bool Seed(QuestScanOrder target)
+            {
+                publication = target.Capture(Source, owner.joinedIds, owner.orderVersion);
+                return publication == QuestScanOrder.Result.Ok;
+            }
+
             internal void Attach(QuestScanGroup group)
             {
                 if (owner.cascading)
@@ -58,10 +93,11 @@ namespace SplatXR
                 owner.SetLiveQuality(default, false);
                 Group = group;
                 owner.groupSlot = this;
+                owner.joinedIds = null;
                 DetachPass();
                 owner.portalCommands?.Detach();
-                // Existing selector scratch may already be owned by a worker.
-                // Require a new accepted publication before the first group draw.
+                // Ask for a fresh order for this pose. Only an explicit seed can
+                // cover the first frame while that selection is pending.
                 owner.hasView = false;
             }
 

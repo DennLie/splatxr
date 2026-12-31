@@ -111,6 +111,55 @@ modes reject the request. A later change of camera can remove the queued
 command before rendering. Restore standalone room mode on a persistent
 failure. Disable any [extra brush marks](BrushMarks.md) while in the group.
 
+## Insert or remove one prop between frames
+
+After the first room and prop are drawing together, retain the group
+when editing its membership. Make one change before any renderer
+updates, immediately after a complete frame on the same camera. A
+failed request leaves the previous group intact.
+
+For insertion, set `prop.GroupJoinBudget` to the prop's local entry
+limit before loading its verified archive. Keep the mesh disabled
+while the library loads. This opts in to a single copy of the first
+accepted live order (four bytes per selected entry). The renderer
+takes the copy at publication, when it owns those IDs. A later order
+invalidates it. The default of zero keeps ordinary loads unchanged.
+
+Reserve space for the new model by reducing the local room budget
+while the existing group keeps drawing. Wait for a complete previous
+frame whose submitted count and accepted local budget both fit. Then
+call `TryInsert` with the zero-based **prop** index. Zero goes ahead
+of the other props. The background always remains first. Enable the
+new mesh immediately on success and update the host's ordered list
+before the next draw.
+
+```csharp
+int previous = unchecked(Time.frameCount - 1);
+var draw = roomRenderer.QuestLastSubmission;
+int remaining = group.Limit - currentReservations - nextReservation;
+if (remaining > 0 && group.QueuedInFrame(previous) && draw.InFrame(previous) &&
+    draw.PreparedProjection && draw.Splats > 0 && draw.Splats <= remaining &&
+    draw.Budget <= remaining && group.TryInsert(view, room, prop, index))
+{
+    propMesh.enabled = true;
+    activeProps.Insert(index, prop);
+}
+```
+
+For removal, call `group.TryRemove(view, room, prop)` before disabling
+or releasing the library. On success disable its mesh immediately,
+remove it from the host's list and return its reservation to the room.
+For the last prop, dispose the group normally. Use the same fallback
+if the group is waiting, a member was out of view, the hidden order
+is missing, or a request times out. Cancel the reservation on abort.
+
+A successful edit retains the surviving local publications and sort
+buffers. It detaches the old draw and clears the previous targets,
+count and contact point. The next frame must pass the usual pose,
+material, capacity and visibility checks before it can draw. Keep the
+waiting-room fallback and validate `QueuedInFrame` after the updates.
+Changing a group does not replace a collision or placement check.
+
 ## Moving through a detail transition
 
 A freshly published precise selection can reuse its spatial traversal

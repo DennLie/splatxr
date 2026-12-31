@@ -2207,6 +2207,7 @@ namespace SplatXR
                 }
             }
             else ForgetBlend();
+            if (JoinBudget != 0 || joinedIds != null) RememberJoin(order, count);
             groupSlot?.Publish(order, transition == null && coarse == null && saved.Ids == null);
         }
 
@@ -2332,6 +2333,7 @@ namespace SplatXR
             DisposeLiveQuality();
             // An outstanding worker owns only its managed snapshot. It can finish
             // without blocking the main thread or writing to a replacement renderer.
+            joinedIds = null;
             groupSlot?.Group.Dispose();
             scanPass?.Dispose();
             BrushLayer?.Release();

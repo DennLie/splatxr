@@ -16,9 +16,9 @@ namespace SplatXR
     /// </summary>
     public sealed partial class QuestScanGroup : IDisposable
     {
-        private readonly Slot[] slots;
-        private readonly QuestScanOrder.Member[] members;
-        private readonly QuestScanOrder.Member[] previous;
+        private Slot[] slots;
+        private QuestScanOrder.Member[] members;
+        private QuestScanOrder.Member[] previous;
         internal QuestScanOrder Order { get; private set; }
         internal QuestScanProjection Projection { get; private set; }
         internal MaterialPropertyBlock Display { get; private set; } = new MaterialPropertyBlock();
@@ -231,6 +231,89 @@ namespace SplatXR
                     16 * Capacity + Order.Offset(slot.Index), slot.Index == 0 ? spot : default)) return false;
             Projection.EndEyes(commands);
             return true;
+        }
+
+        private bool CanEdit(Camera view, QuestSceneLibrary room)
+        {
+            if (view != camera || !QueuedInFrame(unchecked(Time.frameCount - 1)) ||
+                !SupportsRoom(view, room) || !slots[0].Owns(room) ||
+                Projection != room.Current.Projection ||
+                !Projection.CanGroup(RequiredEntries(Capacity))) return false;
+            foreach (var slot in slots)
+                if (!slot.CanCarry(this, Frame)) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Join a hidden, newly loaded prop at a zero-based prop index. The
+        /// background stays first. Call before any renderer Update, after a
+        /// complete frame with room in Limit for the new selection. Opt in
+        /// with GroupJoinBudget before loading the prop and enable its mesh
+        /// immediately on success. A refusal leaves the group unchanged.
+        /// </summary>
+        public bool TryInsert(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop, int index)
+        {
+            if (slots.Length == 256 || (uint)index >= slots.Length ||
+                !CanEdit(view, room) || !SupportsPair(view, room, prop) ||
+                !prop.TryGetComponent<MeshRenderer>(out var mesh) || mesh.enabled ||
+                !prop.Current.CanJoin(Limit - Count)) return false;
+            int at = index + 1;
+            var extra = prop.Current.CreateSlot(Projection, Capacity, at);
+            if (extra == null || !extra.Seed(Order)) return false;
+            ChangeMembers(at, extra);
+            return true;
+        }
+
+        /// <summary>
+        /// Remove one prop while keeping the room and at least one other prop.
+        /// Call before any renderer Update, immediately after a complete group
+        /// frame on the same camera. Disable or release the removed prop before
+        /// it updates. The next draw must pass all checks again. A refusal leaves
+        /// this group intact, so the caller may fall back to a full rebind.
+        /// </summary>
+        public bool TryRemove(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop)
+        {
+            if (slots.Length < 3 || !prop || prop == room || !CanEdit(view, room)) return false;
+            for (int i = 1; i < slots.Length; ++i)
+            {
+                if (!slots[i].Owns(prop)) continue;
+                ChangeMembers(i, null);
+                return true;
+            }
+            return false;
+        }
+
+        private void ChangeMembers(int at, Slot extra)
+        {
+            // Allocate only the short member lists. Keep each surviving local
+            // publication, including its immutable source and version. The
+            // global targets, eye and contact are invalid for a different group.
+            int n = slots.Length + (extra == null ? -1 : 1);
+            var next = new Slot[n];
+            var inputs = new QuestScanOrder.Member[n];
+            var prior = new QuestScanOrder.Member[n];
+            Array.Copy(slots, next, at);
+            if (extra == null)
+                Array.Copy(slots, at + 1, next, at, n - at);
+            else
+            {
+                next[at] = extra;
+                Array.Copy(slots, at, next, at + 1, slots.Length - at);
+            }
+            slots[0].DetachPass();
+            if (extra == null) slots[at].Remove();
+            else extra.Attach(this);
+            for (int i = at; i < n; ++i) next[i].MoveTo(i);
+            slots = next;
+            members = inputs;
+            previous = prior;
+            camera = null;
+            frame = Frame = -1;
+            Count = LayerMask = offered = 0;
+            haveTargets = false;
+            manualSpot = default;
+            Order.Reset();
+            Status = QuestScanGroupStatus.Waiting;
         }
 
         /// <summary>Drop the whole command stream before releasing any participant.</summary>

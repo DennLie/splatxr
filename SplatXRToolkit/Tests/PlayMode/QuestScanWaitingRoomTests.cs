@@ -10,6 +10,22 @@ using CompressionLevel = System.IO.Compression.CompressionLevel;
 
 namespace SplatXR.Tests
 {
+
+    // The host changes membership before the participating renderers update.
+    [DefaultExecutionOrder(-900)]
+    internal sealed class ScanRemoveInput : MonoBehaviour
+    {
+        internal System.Action Next;
+        internal System.Exception Failure;
+        private void Update()
+        {
+            var step = Next;
+            Next = null;
+            if (step == null) return;
+            try { step(); } catch (System.Exception e) { Failure = e; }
+        }
+    }
+
     public sealed class QuestScanWaitingRoomTests
     {
         private static string WriteScene(ZipArchive zip, string name, float z, Vector3 rgb)
@@ -32,7 +48,22 @@ namespace SplatXR.Tests
         [UnityTest]
         public IEnumerator MovingEitherPropKeepsTheWholeGroupInOrderAndTheWaitingRoomExclusive() => Run(true);
 
-        private static IEnumerator Run(bool multiple)
+        [UnityTest]
+        public IEnumerator RemoveMiddleRetainsTheLastPropsOrderImmediately() => Run(true, 1);
+
+        [UnityTest]
+        public IEnumerator RemoveLastRetainsTheFirstPropsOrderImmediately() => Run(true, 2);
+
+        [UnityTest]
+        public IEnumerator InsertFirstPreservesLastAndUsesPreloadedSelection() => Run(true, insert: 1);
+
+        [UnityTest]
+        public IEnumerator AppendPreservesFirstAndUsesPreloadedSelection() => Run(true, insert: 2);
+
+        [UnityTest]
+        public IEnumerator UnpreparedInsertionLeavesTheOriginalPairIntact() => Run(true, insert: -1);
+
+        private static IEnumerator Run(bool multiple, int remove = 0, int insert = 0)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
                 !SystemInfo.supportsComputeShaders || SystemInfo.maxComputeBufferInputsCompute < 3 ||
@@ -79,6 +110,7 @@ namespace SplatXR.Tests
                 }
                 var library = go.AddComponent<QuestSceneLibrary>();
                 library.loadFirstOnEnable = false;
+                if (insert > 0 && layer == 29 - insert) library.GroupJoinBudget = 3;
                 go.SetActive(true);
                 library.LoadVerifiedArchive(archive, file, id);
                 return library;
@@ -147,6 +179,70 @@ namespace SplatXR.Tests
                     view.cullingMask &= ~(1 << 27);
                     Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, props));
                     view.cullingMask = mask;
+                }
+                if (insert != 0)
+                {
+                    int position = System.Math.Abs(insert) - 1;
+                    var joined = props[position];
+                    var prior = props[1 - position];
+                    Assert.IsTrue(QuestScanGroup.TryCreate(room, total, out group, prior));
+                    prior.GetComponent<MeshRenderer>().enabled = true;
+                    for (int i = 0; i < 120; ++i)
+                    {
+                        yield return null;
+                        if (group.QueuedInFrame(Time.frameCount)) break;
+                    }
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    Assert.AreEqual(6, group.Count);
+                    var currentOrder = group.Order;
+                    var input = root.AddComponent<ScanRemoveInput>();
+                    Assert.IsFalse(group.TryInsert(view, room, joined, position));
+                    int changed = -1;
+                    input.Next = () =>
+                    {
+                        Assert.IsFalse(group.TryInsert(view, room, null, position));
+                        Assert.IsFalse(group.TryInsert(view, room, room, position));
+                        Assert.IsFalse(group.TryInsert(view, room, prior, position));
+                        Assert.IsFalse(group.TryInsert(view, room, joined, -1));
+                        Assert.IsFalse(group.TryInsert(view, room, joined, 2));
+                        group.Limit = 8;
+                        Assert.IsFalse(group.TryInsert(view, room, joined, position));
+                        group.Limit = total;
+                        Assert.AreEqual(6, group.Count);
+                        Assert.AreSame(currentOrder, group.Order);
+                        var mesh = joined.GetComponent<MeshRenderer>();
+                        Assert.IsFalse(mesh.enabled);
+                        mesh.enabled = true;
+                        Assert.IsFalse(group.TryInsert(view, room, joined, position));
+                        mesh.enabled = false;
+                        bool added = group.TryInsert(view, room, joined, position);
+                        Assert.AreEqual(insert > 0, added);
+                        if (added)
+                        {
+                            Assert.Zero(Attached());
+                            Assert.Zero(group.Count);
+                            mesh.enabled = true;
+                        }
+                        changed = Time.frameCount;
+                    };
+                    yield return null;
+                    Assert.IsNull(input.Failure, input.Failure?.ToString());
+                    Assert.AreEqual(Time.frameCount, changed);
+                    Assert.IsTrue(group.QueuedInFrame(changed), group.Status.ToString());
+                    Assert.AreEqual(insert > 0 ? 9 : 6, group.Count);
+                    Assert.AreSame(currentOrder, group.Order);
+                    Assert.AreEqual(1, Attached());
+                    Assert.AreEqual(insert > 0, joined.GetComponent<BaseRendererSplatXR>().QuestLastSubmission.InFrame(changed));
+                    var image = Capture();
+                    Assert.Greater(image.g, image.b + .2f);
+                    Assert.Greater(image.g, image.r + .2f);
+                    other.transform.localPosition = Vector3.forward * 3f;
+                    yield return null;
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    var moved = Capture();
+                    Assert.Greater(insert > 0 ? moved.b : moved.r, moved.g + .2f);
+                    Assert.Greater(insert > 0 ? moved.b : moved.r, (insert > 0 ? moved.r : moved.b) + .2f);
+                    yield break;
                 }
                 Assert.IsTrue(QuestScanGroup.TryCreate(room, total, out group, props));
                 if (multiple) other.GetComponent<MeshRenderer>().enabled = true;
@@ -220,6 +316,65 @@ namespace SplatXR.Tests
                 Assert.AreEqual(total, group.Count);
                 Assert.AreEqual(1, Attached());
                 var paired = Capture();
+                if (remove != 0)
+                {
+                    var take = remove == 1 ? prop : other;
+                    var keep = remove == 1 ? other : prop;
+                    var before = group.Order;
+                    var input = root.AddComponent<ScanRemoveInput>();
+                    Assert.IsFalse(group.TryRemove(view, room, take), "Cannot change a submitted frame.");
+                    Assert.AreEqual(total, group.Count);
+                    int changed = -1;
+                    input.Next = () =>
+                    {
+                        Assert.IsFalse(group.TryRemove(null, room, take));
+                        Assert.IsFalse(group.TryRemove(view, room, null));
+                        Assert.IsFalse(group.TryRemove(view, room, room));
+                        Assert.IsFalse(group.TryRemove(view, take, keep));
+                        Assert.IsTrue(group.QueuedInFrame(Time.frameCount - 1));
+                        Assert.AreEqual(total, group.Count);
+                        Assert.IsTrue(group.TryRemove(view, room, take));
+                        Assert.AreSame(before, group.Order);
+                        Assert.AreEqual(QuestScanGroupStatus.Waiting, group.Status);
+                        Assert.Zero(group.Count);
+                        Assert.Zero(Attached(), "Discard the previous draw before detaching the prop.");
+                        Assert.IsFalse(group.TryRemove(view, room, keep));
+                        take.gameObject.SetActive(false);
+                        changed = Time.frameCount;
+                    };
+                    yield return null;
+                    Assert.IsNull(input.Failure, input.Failure?.ToString());
+                    Assert.AreEqual(Time.frameCount, changed);
+                    Assert.IsTrue(group.QueuedInFrame(changed), group.Status.ToString());
+                    Assert.AreEqual(6, group.Count);
+                    Assert.AreSame(before, group.Order);
+                    Assert.AreEqual(1, Attached());
+                    Assert.IsTrue(keep.GetComponent<BaseRendererSplatXR>().QuestLastSubmission.InFrame(changed));
+                    var retained = Capture();
+                    Assert.Greater(remove == 1 ? retained.g : retained.b, retained.r + .2f);
+                    Assert.Greater(remove == 1 ? retained.g : retained.b,
+                        (remove == 1 ? retained.b : retained.g) + .2f);
+                    keep.transform.localPosition = Vector3.forward * 3f;
+                    yield return null;
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    Assert.AreEqual(6, group.Count);
+                    var moved = Capture();
+                    Assert.Greater(moved.r, moved.g + .2f);
+                    Assert.Greater(moved.r, moved.b + .2f);
+                    input.Next = () =>
+                    {
+                        Assert.IsFalse(group.TryRemove(view, room, keep), "The last pair has to be disposed.");
+                        group.Limit = 5;
+                    };
+                    yield return null;
+                    Assert.IsNull(input.Failure, input.Failure?.ToString());
+                    Assert.IsFalse(group.QueuedInFrame(Time.frameCount));
+                    Assert.AreEqual(QuestScanGroupStatus.Capacity, group.Status);
+                    Assert.Zero(Attached());
+                    group.Dispose();
+                    Assert.IsFalse(group.TryRemove(view, room, keep));
+                    yield break;
+                }
                 if (multiple)
                 {
                     Assert.Greater(paired.g, paired.b + .2f);

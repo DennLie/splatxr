@@ -50,6 +50,11 @@ namespace SplatXR
 
         [Min(.05f), Tooltip("Soft main-thread upload budget per frame. GPU allocation and one 16K record chunk can take longer.")]
         public float uploadBudgetMs = 1f;
+
+        /// <summary>Optional local record ceiling for inserting a hidden scan into
+        /// an existing group. Set before loading. Zero disables the extra copy.
+        /// A successful insertion, a new order or disposal releases the copy.</summary>
+        public int GroupJoinBudget { get; set; }
         [Tooltip("Stream packed records through up to eight 512 KiB blocks into unbound GPU pages. Reduces temporary CPU storage. Decoding can wait for frames. Applies to the next load.")]
         public bool streamPackedData;
         [Tooltip("Called with the new file name once its first selection is ready. Use to switch matching scene content.")]
@@ -750,6 +755,9 @@ namespace SplatXR
                         candidate.ExtendDirectionalColors = useDirectionalColorsInEffectsAndPortals;
                         candidate.SetSphereShadow(shadowCaster, shadowDirection, shadowDistance, shadowStrength);
                         candidate.ReuseNearbyDetailOrder = reuseNearbyDetailOrder;
+                        if (GroupJoinBudget > 0 && !nextStart.HasValue &&
+                            TryGetComponent<MeshRenderer>(out var pendingMesh) && !pendingMesh.enabled)
+                            candidate.JoinBudget = GroupJoinBudget;
                         owner.DrawQuest(candidate, camera, source, left, right, prepareHidden: true);
                         if (nextStart.HasValue && candidate.HasOrder &&
                             (candidate.SubmittedCount <= 0 || !candidate.LastSubmission.InFrame(Time.frameCount)))
