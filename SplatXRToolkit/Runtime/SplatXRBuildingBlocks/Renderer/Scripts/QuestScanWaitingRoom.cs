@@ -13,30 +13,69 @@ namespace SplatXR
         /// The additional MeshRenderer may still be hidden while preparing.</summary>
         public static bool SupportsPair(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop)
         {
-            return view && view.isActiveAndEnabled && view == Camera.main &&
-                room && prop && room != prop && room.UseScanProjection &&
-                room.Current != null && prop.Current != null &&
-                room.Current.SupportsPairMember(view, room, true) &&
-                prop.Current.SupportsPairMember(view, prop, false);
+            return prop && room != prop && SupportsRoom(view, room) && SupportsProp(view, prop);
         }
 
+        /// <summary>Check one room and all 1 to 255 distinct props before binding.
+        /// Pass the same array to TryCreate. Prop meshes may still be hidden.</summary>
+        public static bool SupportsGroup(Camera view, QuestSceneLibrary room, QuestSceneLibrary[] objects)
+        {
+            if (objects == null || objects.Length < 1 || objects.Length > 255 || !SupportsRoom(view, room))
+                return false;
+            for (int i = 0; i < objects.Length; i++)
+            {
+                var scene = objects[i];
+                if (!scene || scene == room || !SupportsProp(view, scene)) return false;
+                for (int j = 0; j < i; j++)
+                    if (objects[j] == scene) return false;
+            }
+            return true;
+        }
+
+        private static bool SupportsRoom(Camera view, QuestSceneLibrary room) =>
+            view && view.isActiveAndEnabled && view == Camera.main && room && room.UseScanProjection &&
+            room.Current != null && room.Current.SupportsPairMember(view, room, true);
+
+        private static bool SupportsProp(Camera view, QuestSceneLibrary scene) =>
+            scene.Current != null && scene.Current.SupportsPairMember(view, scene, false);
+
+        /// <summary>After both Updates, draw only the room if the pair lacks a publication.</summary>
+        public bool TryQueueWaitingRoom(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop) =>
+            prop && TryQueueRoom(view, room, prop, null);
+
         /// <summary>
-        /// Optional, after both Updates. Only a missing publication can authorize this draw.
-        /// The background reuses this frame's validated local order, shader and projection.
-        /// The group stays Waiting with Count zero. No selection is rerun or partially merged.
+        /// Optional, after all Updates. Supply the props in binding order. Only a missing
+        /// publication can authorize this draw. The room reuses this frame's validated local
+        /// order, shader and projection. The group stays Waiting with Count zero.
+        /// No selection is rerun or partially merged.
         /// </summary>
-        public bool TryQueueWaitingRoom(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop)
+        public bool TryQueueWaitingRoomForGroup(Camera view, QuestSceneLibrary room, QuestSceneLibrary[] objects) =>
+            objects != null && TryQueueRoom(view, room, null, objects);
+
+        private bool TryQueueRoom(Camera view, QuestSceneLibrary room, QuestSceneLibrary prop,
+            QuestSceneLibrary[] objects)
         {
             int now = Time.frameCount;
             if (Status != QuestScanGroupStatus.Waiting || Frame != now || frame != now ||
-                offered != 0 || slots.Length != 2 || camera != view || !view ||
-                (view.cullingMask & LayerMask) != LayerMask || !SupportsPair(view, room, prop) ||
+                offered != 0 || (objects?.Length ?? 1) != slots.Length - 1 || camera != view ||
+                !SupportsRoom(view, room) || (view.cullingMask & LayerMask) != LayerMask ||
                 Projection != room.Current.Projection || !Projection.CanGroup(RequiredEntries(Capacity)))
                 return false;
+
             int n = room.Current.SubmittedCount;
-            if (n <= 0 || n > Limit || prop.Current.SubmittedCount > Limit - n ||
-                !slots[0].MayDrawAlone(this, room, view, members[0]) ||
-                !slots[1].MayDrawAlone(this, prop, view, members[1])) return false;
+            if (n <= 0 || n > Limit || !slots[0].MayDrawAlone(this, room, view, members[0])) return false;
+            // Each slot must still own the exact renderer that offered this frame. Checking
+            // against the binding rejects duplicates and reordering in one pass.
+            int remaining = Limit - n;
+            for (int i = 1; i < slots.Length; ++i)
+            {
+                var scene = objects == null ? prop : objects[i - 1];
+                if (!scene || !SupportsProp(view, scene) ||
+                    !slots[i].MayDrawAlone(this, scene, view, members[i])) return false;
+                int count = scene.Current.SubmittedCount;
+                if ((uint)count > (uint)remaining) return false;
+                remaining -= count;
+            }
             return slots[0].QueueWaitingRoom(view, n);
         }
     }

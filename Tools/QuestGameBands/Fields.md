@@ -241,10 +241,11 @@ renderer, such as `[DefaultExecutionOrder(-500)]`.
 The call returns whether the request was accepted. It expires in the same
 frame. A live field takes precedence. A normal idle scan uses the shared
 kernel and a capped mesh with zero music and zero motion strength. A direct
-or portal submission uses no warmup. Check `QuestSubmission.FlightWarmup`
-for the queued scan. `PreparedFlight` and `FragmentCount` still refer to
-active animation. A queued warmup does not guarantee that the camera
-presented that frame or that a driver will keep all state resident.
+or portal submission uses no warmup. In the intended camera's post-render
+callback, check the current frame's `QuestSubmission.FlightWarmup` and
+`library.HasAttachedWarmup(camera)` together. See the [loading example](Passages.md#preparing-effects-during-loading).
+`PreparedFlight` and `FragmentCount` still refer to active animation.
+Presentation and driver residency require separate measurements.
 
 ## Optional projection of both eyes
 

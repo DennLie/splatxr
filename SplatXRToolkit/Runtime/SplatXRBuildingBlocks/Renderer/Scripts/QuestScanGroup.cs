@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Slot = SplatXR.QuestSplatRenderer.GroupSlot;
@@ -23,7 +22,6 @@ namespace SplatXR
         internal QuestScanOrder Order { get; private set; }
         internal QuestScanProjection Projection { get; private set; }
         internal MaterialPropertyBlock Display { get; private set; } = new MaterialPropertyBlock();
-        private Four[] targets;
         private Camera camera;
         private Vector3 lastEye;
         private int frame = -1, offered, limit;
@@ -63,11 +61,6 @@ namespace SplatXR
                 limit = value;
             }
         }
-
-        // The shared projection buffer uses four uint4 rows per record.
-        // Its disjoint tail stores four destination indices per uint4 row.
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct Four { public int A, B, C, D; }
 
         /// <summary>Allocation to pass to PrepareScanProjection on the background only.</summary>
         public static int RequiredEntries(int maxTotal)
@@ -126,8 +119,7 @@ namespace SplatXR
             Projection = writer;
             members = new QuestScanOrder.Member[slots.Length];
             previous = new QuestScanOrder.Member[slots.Length];
-            Order = new QuestScanOrder(capacity);
-            targets = new Four[(capacity + 3) / 4];
+            Order = new QuestScanOrder(capacity, duoOnly: true);
             foreach (var slot in slots) slot.Attach(this);
         }
 
@@ -216,8 +208,7 @@ namespace SplatXR
                 haveTargets = false;
                 if (Order.Build(members, eye, limit, QuestScanOrder.Mode.Duo) != QuestScanOrder.Result.Ok ||
                     Order.Count != n) return QuestScanGroupStatus.InvalidOrder;
-                Order.Targets.AsSpan(0, n).CopyTo(MemoryMarshal.Cast<Four, int>(targets.AsSpan()));
-                if (!Projection.UploadTargets(targets, n, Capacity)) return QuestScanGroupStatus.Unsupported;
+                if (!Projection.UploadTargets(Order.Rows, n, Capacity)) return QuestScanGroupStatus.Unsupported;
                 Array.Copy(members, previous, slots.Length);
                 lastEye = eye;
                 haveTargets = true;
@@ -252,7 +243,6 @@ namespace SplatXR
             Order = null;
             Projection = null;
             Display = null;
-            targets = null;
             Array.Clear(slots, 0, slots.Length);
             Array.Clear(members, 0, members.Length);
             Array.Clear(previous, 0, previous.Length);

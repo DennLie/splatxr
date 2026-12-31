@@ -109,9 +109,10 @@ page layout consistent with gameplay.
 bool accepted = library.RequestScanWarmup(QuestFieldPattern.VoxelWave,
     sharedProjection: true, painting: QuestFieldPattern.Oil);
 
-// In the intended camera's post-render callback
+// In Camera.onPostRender, where camera is the scan's main camera
 QuestScanWarmup sample = library.LastScanWarmup;
-bool queued = sample.InFrame(Time.frameCount) && sample.SharedProjection &&
+bool queued = library.HasAttachedWarmup(camera) &&
+    sample.InFrame(Time.frameCount) && sample.SharedProjection &&
     sample.Pattern == QuestFieldPattern.VoxelWave &&
     sample.Painting == QuestFieldPattern.Oil;
 ```
@@ -120,6 +121,14 @@ Use `Off` alone for the base draw. Cover one representative per required
 family and the mixed style families in use. The probe draws an opaque
 private sample to a small isolated target and leaves the visible list
 untouched. An incompatible or missed draw consumes the request. Retry
-on another frame with compatible settings. The callback confirms a
-queued probe. Measure actual first-use time, dropped frames and steady
-cadence on the target device.
+on another frame with compatible settings. If both vertex and shared
+projection are selectable, request each family on both paths before
+moving to the next one. Bound the total loading time and retries per
+path. Record which slots were confirmed if the deadline expires.
+
+`HasAttachedWarmup` looks for the scan command on this camera at
+`BeforeForwardAlpha` in the current frame. The check queries the command
+list, so limit it to the loading callbacks. It also covers the separate
+[flight warmup](Fields.md#optional-first-use-during-loading). This is
+evidence of a queued probe only. Measure actual first-use time, dropped
+frames and steady cadence on the target device.

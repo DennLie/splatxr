@@ -142,6 +142,8 @@ namespace SplatXR.Tests
                     Assert.IsFalse(gpu.RequestScanWarmup(mode, !shared));
                     Submit();
                     var actual = Capture();
+                    Assert.IsTrue(gpu.HasAttachedWarmup(camera), mode.ToString());
+                    Assert.IsFalse(gpu.HasAttachedWarmup(null));
                     var hidden = gpu.LastScanWarmup;
                     Assert.IsTrue(hidden.InFrame(Time.frameCount), mode.ToString());
                     Assert.AreEqual(mode, hidden.Pattern);
@@ -161,6 +163,7 @@ namespace SplatXR.Tests
                     if (mode == QuestFieldPattern.Plasma) { Assert.AreNotEqual(plain, stamp); unpainted = stamp; }
                     Submit();
                     Assert.IsFalse(gpu.LastScanWarmup.InFrame(Time.frameCount));
+                    Assert.IsFalse(gpu.HasAttachedWarmup(camera));
                     AssertPixels(idle, Capture(), "Probe data did not leak into the next draw.");
                 }
 
@@ -212,12 +215,41 @@ namespace SplatXR.Tests
                     Assert.IsFalse(gpu.LastScanWarmup.InFrame(Time.frameCount), "A late lens cancels Duo.");
                     camera.ResetProjectionMatrix();
                 }
+                // An unchanged camera buffer count cannot prove the scan still owns its slot.
+                const CameraEvent stage = CameraEvent.BeforeForwardAlpha;
+                using (var foreign = new CommandBuffer { name = "Unrelated stage owner" })
+                {
+                    yield return null;
+                    Assert.IsTrue(gpu.RequestScanWarmup(QuestFieldPattern.VoxelWave, shared));
+                    Submit();
+                    Assert.IsTrue(gpu.HasAttachedWarmup(camera));
+                    int count = camera.commandBufferCount;
+                    var commands = camera.GetCommandBuffers(stage);
+                    Assert.AreEqual(1, commands.Length);
+                    camera.RemoveCommandBuffer(stage, commands[0]);
+                    camera.AddCommandBuffer(stage, foreign);
+                    try
+                    {
+                        Assert.AreEqual(count, camera.commandBufferCount);
+                        Capture();
+                        Assert.IsTrue(gpu.LastScanWarmup.InFrame(Time.frameCount));
+                        Assert.IsFalse(gpu.HasAttachedWarmup(camera), "The recorded probe did not survive.");
+                        yield return null;
+                        Assert.IsTrue(gpu.RequestScanWarmup(QuestFieldPattern.VoxelWave, shared));
+                        Submit();
+                        AssertPixels(idle, Capture());
+                        Assert.IsTrue(gpu.HasAttachedWarmup(camera), "The next probe repairs the binding.");
+                        Assert.AreEqual(count + 1, camera.commandBufferCount);
+                    }
+                    finally { camera.RemoveCommandBuffer(stage, foreign); }
+                }
                 yield return null;
                 Assert.IsTrue(gpu.RequestScanWarmup(QuestFieldPattern.VoxelWave, shared));
                 Submit();
                 camera.cullingMask = 0;
                 Capture();
                 Assert.IsFalse(gpu.LastScanWarmup.InFrame(Time.frameCount));
+                Assert.IsFalse(gpu.HasAttachedWarmup(camera));
                 Assert.Zero(camera.GetCommandBuffers(CameraEvent.BeforeForwardAlpha).Length);
             }
             finally

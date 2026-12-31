@@ -17,6 +17,18 @@ namespace SplatXR
     {
         private const CameraEvent Stage = QuestCameraBuffers.Stage;
         private int attachedCount;
+        private bool dormantFlight;
+
+        // Only used while loading. An unrelated buffer can replace this one
+        // without changing commandBufferCount. Recheck the stage and label.
+        internal bool HasAttachedWarmup(Camera view, bool flight)
+        {
+            if (!view || view != attached || frame != Time.frameCount ||
+                (flight ? !dormantFlight : !Warmup.InFrame(frame))) return false;
+            attachedCount = 0;
+            return QuestCameraBuffers.Contains(view, commands, ref attachedCount);
+        }
+
         private const string CompositeName = "Hidden/SplatXR/QuestScanComposite";
         private static readonly int LayerId = Shader.PropertyToID("_SplatXRScanLayer");
         private static readonly int EncodedId = Shader.PropertyToID("_SplatEncodedScan");
@@ -254,6 +266,8 @@ namespace SplatXR
             var hidden = probe?.Record(commands, camera, layerDesc, LayerId, scan, target, mesh,
                 material, raster, isolated, projection) ?? default;
             commands.ReleaseTemporaryRT(LayerId);
+            // Repair an equal-count substitution before submitting a loading probe.
+            if (warmup || probe != null) attachedCount = 0;
             if (attached != camera || !QuestCameraBuffers.Contains(camera, commands, ref attachedCount))
             {
                 Detach();
@@ -265,6 +279,7 @@ namespace SplatXR
             focusedSize = isolated ? new Vector2Int(layerDesc.width, layerDesc.height) : default;
             QuestFieldFragments.TrackDraw(ref queuedPieces, pieces);
             PreparedFlight = prepared;
+            dormantFlight = warmup && prepared;
             PreparedProjection = projected;
             Warmup = hidden;
             wingCount = shapes;
@@ -318,6 +333,7 @@ namespace SplatXR
             QuestFieldFragments.TrackDraw(ref queuedPieces, null);
             attached = null;
             PreparedFlight = false;
+            dormantFlight = false;
             PreparedProjection = false;
             taggedDraw = null;
             taggedWriter = null;

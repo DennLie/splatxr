@@ -183,7 +183,7 @@ namespace SplatXR
             return FindKernels(project, source);
         }
 
-        internal bool UploadTargets(QuestScanGroup.Four[] rows, int count, int maxTotal)
+        internal bool UploadTargets(QuestScanOrder.Four[] rows, int count, int maxTotal)
         {
             int n = (count + 3) / 4;
             if (count < 1 || count > maxTotal || rows.Length < n || buffer == null ||

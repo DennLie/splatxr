@@ -199,6 +199,13 @@ namespace SplatXR
         public QuestScanWarmup LastScanWarmup => Current?.LastScanWarmup ?? default;
 
         /// <summary>
+        /// In the scan camera's post-render callback, verify the current scan or
+        /// flight probe is still attached. This enumerates the camera stage.
+        /// Use during loading only. It cannot confirm GPU execution or presentation.
+        /// </summary>
+        public bool HasAttachedWarmup(Camera view) => !IsLoading && Current?.HasAttachedWarmup(view) == true;
+
+        /// <summary>
         /// Optionally build one reusable mesh of flying pieces for the current scan.
         /// Call once after sceneChanged, on the main thread. The entry point is in
         /// original scan units before the material scale. Zero means unavailable.

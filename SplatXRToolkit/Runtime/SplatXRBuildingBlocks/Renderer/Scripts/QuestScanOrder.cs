@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace SplatXR
@@ -85,14 +86,21 @@ namespace SplatXR
         // Direct: [global slot] -> (member slot << 24) | packed local ID.
         // Duo: [Offset(slot) + index in the submitted local GPU list] -> global slot.
         internal readonly uint[] Packed;
-        internal readonly int[] Targets;
+        // The shared projection buffer uses four uint4 rows per record.
+        // Its disjoint tail stores four destination indices per uint4 row.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Four { public int A, B, C, D; }
+
+        internal readonly Four[] Rows;
+        private Span<int> Output => MemoryMarshal.Cast<Four, int>(Rows.AsSpan()).Slice(0, keys.Length);
+        internal ReadOnlySpan<int> Targets => Output;
         internal int Count { get; private set; }
         internal long Revision { get; private set; }
         internal Mode Written { get; private set; }
         internal bool ReusedRoomKeys { get; private set; }
         internal int Offset(int slot) => (uint)slot < Slots && Revision != 0 ? offsets[slot] : -1;
 
-        internal QuestScanOrder(int capacity, int maxRankedRecords = 0)
+        internal QuestScanOrder(int capacity, int maxRankedRecords = 0, bool duoOnly = false)
         {
             if (capacity < 1 || capacity > QuestScenePackage.MaxRecords)
                 throw new ArgumentOutOfRangeException(nameof(capacity));
@@ -102,8 +110,8 @@ namespace SplatXR
             low = new int[capacity];
             sorted = new int[capacity];
             keys = new ushort[capacity];
-            Packed = new uint[capacity];
-            Targets = new int[capacity];
+            Packed = duoOnly ? null : new uint[capacity];
+            Rows = new Four[(capacity + 3) / 4];
         }
 
         // Release the cached background (and therefore its centers) at unload.
@@ -127,8 +135,7 @@ namespace SplatXR
             if (data.HasTraversal)
             {
                 if (data.Count > low.Length) return Result.Capacity;
-                Array.Copy(data.Ids, low, data.Count);
-                for (int i = 0; i < data.Count; i++) data.Ids[i] = low[data.Local[i]];
+                // CaptureScatter already owns the immutable traversal.
                 data.Ranked = data.HasTraversal = false;
                 ++data.Generation;
                 return Result.Ok;
@@ -164,7 +171,9 @@ namespace SplatXR
                 if (buckets[k] != higher || ends[k] < higher) return Result.InvalidSelection;
                 higher = ends[k];
             }
-            gpuIds.CopyTo(dst.Ids);
+            // The common case is a moving view. Keep the validated spatial
+            // IDs so that promotion requires no pass over the GPU order.
+            spatial.Slice(0, n).CopyTo(dst.Ids);
             Array.Copy(sorted, dst.Local, n);
             ends.CopyTo(dst.Ends);
             dst.Blend = default;
@@ -392,7 +401,7 @@ namespace SplatXR
             float.IsFinite(m.m20) && float.IsFinite(m.m21) && float.IsFinite(m.m22) && float.IsFinite(m.m23);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool Add(int i, float x, float y, float z)
+        private static bool Add(int i, float x, float y, float z, ushort[] keys, int[] buckets)
         {
             float distance = x * x + y * y + z * z;
             if (!float.IsFinite(distance)) return false;
@@ -420,23 +429,37 @@ namespace SplatXR
             }
             var ids = data.Ids;
             var centers = data.Centers;
+            var distances = keys;
+            var histogram = buckets;
+            int count = data.Count;
             if (m.m01 == 0 && m.m02 == 0 && m.m10 == 0 && m.m12 == 0 && m.m20 == 0 && m.m21 == 0)
             {
-                for (int i = 0; i < data.Count; i++)
+                float sx = m.m00, sy = m.m11, sz = m.m22;
+                if (sx == 1f && sy == 1f && sz == 1f)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly Vector3 p = ref centers[ids[i]];
+                        if (!Add(start + i, p.x + tx, p.y + ty, p.z + tz, distances, histogram)) return false;
+                    }
+                    return true;
+                }
+                for (int i = 0; i < count; i++)
                 {
                     ref readonly Vector3 p = ref centers[ids[i]];
-                    if (!Add(start + i, m.m00 * p.x + tx, m.m11 * p.y + ty, m.m22 * p.z + tz)) return false;
+                    if (!Add(start + i, sx * p.x + tx, sy * p.y + ty, sz * p.z + tz, distances, histogram))
+                        return false;
                 }
             }
             else
             {
-                for (int i = 0; i < data.Count; i++)
+                for (int i = 0; i < count; i++)
                 {
                     ref readonly Vector3 p = ref centers[ids[i]];
                     float x = m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + tx;
                     float y = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + ty;
                     float z = m.m20 * p.x + m.m21 * p.y + m.m22 * p.z + tz;
-                    if (!Add(start + i, x, y, z)) return false;
+                    if (!Add(start + i, x, y, z, distances, histogram)) return false;
                 }
             }
             return true;
@@ -446,7 +469,9 @@ namespace SplatXR
         // caller must retain the matching page, transform and blend snapshot.
         internal Result Build(ReadOnlySpan<Member> members, in Vector3 eye, int limit, Mode mode = Mode.Both)
         {
-            if ((uint)mode > (uint)Mode.Both) return Result.InvalidSource;
+            if ((uint)mode > (uint)Mode.Both || (mode != Mode.Duo && Packed == null))
+                return Result.InvalidSource;
+            Span<int> targets = Output;
             if (limit < 0 || limit > keys.Length) return Result.Capacity;
             if (members.Length > Slots) return Result.InvalidSlot;
             if (!Finite(eye)) return Result.InvalidPose;
@@ -474,28 +499,46 @@ namespace SplatXR
                 reuse = room.Data == background.Data && room.Generation == background.Generation &&
                     room.Matrix.Equals(background.Matrix) && roomEye.Equals(eye);
             }
-            if (reuse) Array.Copy(roomCounts, buckets, Classes);
+            // A ranked room already supplies every cumulative count. Only
+            // the unranked cache needs a separate histogram across frames.
+            bool reuseCounts = reuse && !room.Data.Ranked;
+            if (reuseCounts) Array.Copy(roomCounts, buckets, Classes);
             else { room = default; Array.Clear(buckets, 0, Classes); }
+            Source mergedRoom = null;
             int at = 0;
             for (int slot = 0; slot < Slots; slot++)
             {
                 int index = bySlot[slot] - 1;
                 if (index < 0) continue;
                 ref readonly var item = ref members[index];
-                if (slot != 0 || !reuse)
+                if (slot == 0 && item.Data.Ranked && mode == Mode.Duo)
+                    mergedRoom = item.Data;
+                else if (slot != 0 || !reuseCounts)
                 {
                     if (!CountKeys(item, eye, at)) return Result.InvalidPose;
-                    if (slot == 0)
-                    {
-                        Array.Copy(buckets, roomCounts, Classes);
-                        room = item;
-                        roomEye = eye;
-                    }
+                    if (slot == 0 && !item.Data.Ranked) Array.Copy(buckets, roomCounts, Classes);
                 }
+                if (slot == 0) { room = item; roomEye = eye; }
                 at += item.Data.Count;
             }
             int prefix = 0;
-            for (int key = Classes - 1; key >= 0; key--)
+            if (mergedRoom != null)
+            {
+                // A room entry wins ties against every prop. Between nonempty
+                // prop bins, the whole room run has one constant displacement.
+                int j = 0;
+                for (int key = Classes - 1; key >= 0; key--)
+                {
+                    int size = buckets[key];
+                    if (size == 0) continue;
+                    int end = mergedRoom.Ends[key];
+                    for (; j < end; j++) targets[j] = j + prefix;
+                    buckets[key] = end + prefix;
+                    prefix += size;
+                }
+                for (; j < mergedRoom.Count; j++) targets[j] = j + prefix;
+            }
+            else for (int key = Classes - 1; key >= 0; key--)
             {
                 int size = buckets[key];
                 buckets[key] = prefix;
@@ -511,8 +554,20 @@ namespace SplatXR
                 if (index < 0) continue;
                 Source data = members[index].Data;
                 uint owner = (uint)slot << 24;
+                if (slot == 0 && mergedRoom != null)
+                {
+                    at = data.Count;
+                    continue;
+                }
                 if (data.Ranked)
                 {
+                    var ids = data.Ids;
+                    if (mode != Mode.Duo && data.HasTraversal)
+                    {
+                        // Only the optional packed output needs GPU-ordered IDs.
+                        for (int i = 0; i < data.Count; i++) low[data.Local[i]] = ids[i];
+                        ids = low;
+                    }
                     // This source's equal-key runs are already in traversal order.
                     int j = 0;
                     for (int k = Classes - 1; k >= 0; --k)
@@ -522,17 +577,26 @@ namespace SplatXR
                         int dest = buckets[k];
                         for (; j < end; j++, dest++)
                         {
-                            if (mode != Mode.Duo) Packed[dest] = owner | (uint)data.Ids[j];
-                            if (mode != Mode.Direct) Targets[at + j] = dest;
+                            if (mode != Mode.Duo) Packed[dest] = owner | (uint)ids[j];
+                            if (mode != Mode.Direct) targets[at + j] = dest;
                         }
                         buckets[k] = dest;
                     }
                 }
+                else if (mode == Mode.Duo)
+                {
+                    var slice = targets.Slice(at, data.Count);
+                    var local = data.Local;
+                    var histogram = buckets;
+                    var distances = keys;
+                    for (int i = 0; i < slice.Length; i++)
+                        slice[local[i]] = histogram[distances[at + i]]++;
+                }
                 else for (int i = 0; i < data.Count; i++)
                 {
                     int destination = buckets[keys[at + i]]++;
-                    if (mode != Mode.Duo) Packed[destination] = owner | (uint)data.Ids[i];
-                    if (mode != Mode.Direct) Targets[at + data.Local[i]] = destination;
+                    Packed[destination] = owner | (uint)data.Ids[i];
+                    if (mode != Mode.Direct) targets[at + data.Local[i]] = destination;
                 }
                 at += data.Count;
             }

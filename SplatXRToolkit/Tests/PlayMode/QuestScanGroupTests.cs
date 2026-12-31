@@ -49,7 +49,44 @@ namespace SplatXR.Tests
                 new[] { new QuestScanOrder.Member(1, source, model) }, default, 3));
             CollectionAssert.AreEqual(new uint[] { 0x1000000, 0x1000002, 0x1000001 },
                 new System.ArraySegment<uint>(order.Packed, 0, 3));
-            CollectionAssert.AreEqual(new[] { 2, 1, 0 }, new System.ArraySegment<int>(order.Targets, 0, 3));
+            CollectionAssert.AreEqual(new[] { 2, 1, 0 }, order.Targets.Slice(0, 3).ToArray());
+        }
+
+        [Test]
+        public void RankedRoomWinsEqualDepthAcrossTwoPropsAndSurvivesMotion()
+        {
+            var order = new QuestScanOrder(7);
+            var matrix = Matrix4x4.identity;
+            QuestScanOrder.Source Source(params float[] z)
+            {
+                var centers = new Vector3[QuestScenePackage.RecordCount(z.Length)];
+                for (int i = 0; i < z.Length; ++i) centers[i].z = z[i];
+                return new QuestScanOrder.Source(centers, z.Length, z.Length, true);
+            }
+            var room = Source(2, 1, 2);
+            var first = Source(3, 2);
+            var second = Source(1, 3);
+            ushort near = QuestSplatSelection.PreciseDistanceKey(1);
+            ushort far = QuestSplatSelection.PreciseDistanceKey(4);
+            var ends = new int[65536];
+            for (int i = 0; i <= far; ++i) ends[i] = i <= near ? 3 : 2;
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.CaptureScatter(room,
+                new[] { 0, 2, 1 }, new[] { 0, 1, 2 }, new[] { far, near, far }, ends, 1, matrix, default));
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.Capture(first, new[] { 0, 1 }, 1));
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.Capture(second, new[] { 1, 0 }, 1));
+            var members = new[] { new QuestScanOrder.Member(2, second, matrix),
+                new QuestScanOrder.Member(0, room, matrix), new QuestScanOrder.Member(1, first, matrix) };
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.Build(members, default, 7, QuestScanOrder.Mode.Duo));
+            Assert.AreEqual(2, order.Rows.Length);
+            CollectionAssert.AreEqual(new[] { 2, 3, 5, 0, 4, 1, 6 }, order.Targets.ToArray());
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.Build(members, default, 7));
+            CollectionAssert.AreEqual(new uint[] { 0x1000000, 0x2000001, 0, 2, 0x1000001, 1, 0x2000000 },
+                order.Packed);
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.PrepareMotion(room));
+            matrix.m23 = 2;
+            members[1] = new QuestScanOrder.Member(0, room, matrix);
+            Assert.AreEqual(QuestScanOrder.Result.Ok, order.Build(members, default, 7, QuestScanOrder.Mode.Duo));
+            CollectionAssert.AreEqual(new[] { 0, 1, 2, 3, 5, 4, 6 }, order.Targets.ToArray());
         }
 
 #if UNITY_EDITOR
@@ -149,7 +186,7 @@ namespace SplatXR.Tests
                 Assert.AreEqual(6, group.Count);
                 Assert.AreEqual(1, Attached());
                 Assert.IsTrue(a.LastSubmission.PreparedProjection && b.LastSubmission.PreparedProjection);
-                CollectionAssert.AreEqual(new[] { 1, 3, 5, 0, 2, 4 }, group.Order.Targets);
+                CollectionAssert.AreEqual(new[] { 1, 3, 5, 0, 2, 4 }, group.Order.Targets.ToArray());
                 if (contact)
                 {
                     var foot = new Vector4(0, 0, 1, .28f);

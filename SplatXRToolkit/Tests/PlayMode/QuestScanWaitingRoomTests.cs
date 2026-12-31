@@ -27,7 +27,12 @@ namespace SplatXR.Tests
         }
 
         [UnityTest]
-        public IEnumerator OnlyTwoCompatibleOffersMayQueueTheWaitingRoomOnce()
+        public IEnumerator OnlyTwoCompatibleOffersMayQueueTheWaitingRoomOnce() => Run(false);
+
+        [UnityTest]
+        public IEnumerator MovingEitherPropKeepsTheWholeGroupInOrderAndTheWaitingRoomExclusive() => Run(true);
+
+        private static IEnumerator Run(bool multiple)
         {
             if (!QuestSplatRenderer.IsSupported || GraphicsSettings.currentRenderPipeline ||
                 !SystemInfo.supportsComputeShaders || SystemInfo.maxComputeBufferInputsCompute < 3 ||
@@ -36,7 +41,9 @@ namespace SplatXR.Tests
                  SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11))
                 Assert.Ignore("Requires linear Built-in PlayMode with a non-XR Duo compute view.");
             yield return null;
-            const int size = 512, mask = (1 << 29) | (1 << 28);
+            const int size = 512;
+            int mask = (1 << 29) | (1 << 28) | (multiple ? 1 << 27 : 0);
+            int total = multiple ? 9 : 6;
             string archive = Path.Combine(Application.temporaryCachePath,
                 "sxr-wait-" + System.Guid.NewGuid().ToString("N") + ".zip");
             string path = UnityEditor.AssetDatabase.GUIDToAssetPath("df7104a321fe4977b634b76f242af262");
@@ -104,26 +111,45 @@ namespace SplatXR.Tests
                 Assert.IsTrue(rt.Create());
                 view.targetTexture = rt;
                 Assert.AreEqual(view, Camera.main);
-                string redId, blueId;
+                string redId, blueId, greenId = null;
                 using (var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write))
                 using (var zip = new ZipArchive(output, ZipArchiveMode.Create))
                 {
                     redId = WriteScene(zip, "room.sxrq", 2f, Vector3.right);
                     blueId = WriteScene(zip, "prop.sxrq", 1f, Vector3.forward);
+                    if (multiple) greenId = WriteScene(zip, "second.sxrq", .5f, Vector3.up);
                 }
                 var room = Prepare("room.sxrq", redId, 29);
                 var prop = Prepare("prop.sxrq", blueId, 28);
+                var other = multiple ? Prepare("second.sxrq", greenId, 27) : null;
+                var props = multiple ? new[] { prop, other } : new[] { prop };
                 var a = room.GetComponent<BaseRendererSplatXR>();
                 var b = prop.GetComponent<BaseRendererSplatXR>();
-                bool WaitingRoom() => group.TryQueueWaitingRoom(view, room, prop);
-                for (int i = 0; i < 300 && (room.IsLoading || prop.IsLoading); ++i) yield return null;
+                bool WaitingRoom() => multiple ? group.TryQueueWaitingRoomForGroup(view, room, props) :
+                    group.TryQueueWaitingRoom(view, room, prop);
+                for (int i = 0; i < 300 && (room.IsLoading || prop.IsLoading || (other && other.IsLoading)); ++i) yield return null;
                 Assert.AreEqual(redId, room.CurrentContentId, room.LastError);
                 Assert.AreEqual(blueId, prop.CurrentContentId, prop.LastError);
                 Assert.IsTrue(room.PrepareScanProjection(Shader.Find("Hidden/SplatXR/QuestScanEyes"), project,
-                    Shader.Find("Hidden/SplatXR/QuestScanPrepared"), QuestScanGroup.RequiredEntries(6)));
+                    Shader.Find("Hidden/SplatXR/QuestScanPrepared"), QuestScanGroup.RequiredEntries(total)));
                 room.GetComponent<MeshRenderer>().enabled = true;
                 Assert.IsTrue(QuestScanGroup.SupportsPair(view, room, prop));
-                Assert.IsTrue(QuestScanGroup.TryCreate(room, 6, out group, prop));
+                Assert.IsTrue(QuestScanGroup.SupportsGroup(view, room, props));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, null));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, new QuestSceneLibrary[0]));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, new QuestSceneLibrary[256]));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, new[] { prop, null }));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, new[] { prop, prop }));
+                Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, new[] { prop, room }));
+                if (multiple)
+                {
+                    Assert.AreEqual(greenId, other.CurrentContentId, other.LastError);
+                    view.cullingMask &= ~(1 << 27);
+                    Assert.IsFalse(QuestScanGroup.SupportsGroup(view, room, props));
+                    view.cullingMask = mask;
+                }
+                Assert.IsTrue(QuestScanGroup.TryCreate(room, total, out group, props));
+                if (multiple) other.GetComponent<MeshRenderer>().enabled = true;
                 prop.GetComponent<MeshRenderer>().enabled = true;
                 Assert.IsFalse(WaitingRoom(), "No offers yet.");
                 yield return null;
@@ -132,6 +158,22 @@ namespace SplatXR.Tests
                 Assert.Zero(Attached(), "Binding must not opt in to drawing the background alone.");
                 Assert.IsFalse(a.QuestLastSubmission.InFrame(Time.frameCount));
                 Assert.IsFalse(b.QuestLastSubmission.InFrame(Time.frameCount));
+                Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, null));
+                Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, new[] { room }));
+                if (multiple)
+                {
+                    Assert.IsFalse(group.TryQueueWaitingRoom(view, room, prop));
+                    Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, new[] { prop }));
+                    Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, new[] { other, prop }));
+                    Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, new[] { prop, prop }));
+                    Assert.IsFalse(group.TryQueueWaitingRoomForGroup(view, room, new[] { prop, null }));
+                    view.cullingMask &= ~(1 << 27);
+                    Assert.IsFalse(WaitingRoom());
+                    view.cullingMask = mask;
+                    other.transform.localPosition = Vector3.forward;
+                    Assert.IsFalse(WaitingRoom(), "A stale offer from the last member is unsafe.");
+                    other.transform.localPosition = Vector3.zero;
+                }
                 view.cullingMask = 1 << 29;
                 Assert.IsFalse(WaitingRoom(), "A hidden prop invalidates the pair.");
                 view.cullingMask = mask;
@@ -146,9 +188,9 @@ namespace SplatXR.Tests
                 view.projectionMatrix = skew;
                 Assert.IsFalse(WaitingRoom(), "Oblique lens.");
                 view.ResetProjectionMatrix();
-                group.Limit = 5;
+                group.Limit = total - 1;
                 Assert.IsFalse(WaitingRoom(), "The complete candidate must fit.");
-                group.Limit = 6;
+                group.Limit = total;
                 Assert.Zero(Attached());
                 group.SetManualSpot(new Vector4(0, 0, 2, .28f));
                 Assert.IsTrue(WaitingRoom());
@@ -175,11 +217,30 @@ namespace SplatXR.Tests
                 }
                 Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
                 Assert.IsFalse(WaitingRoom());
-                Assert.AreEqual(6, group.Count);
+                Assert.AreEqual(total, group.Count);
                 Assert.AreEqual(1, Attached());
                 var paired = Capture();
-                Assert.Greater(paired.b, paired.r + .2f);
-                group.Limit = 5;
+                if (multiple)
+                {
+                    Assert.Greater(paired.g, paired.b + .2f);
+                    Assert.Greater(paired.g, paired.r + .2f);
+                    other.transform.localPosition = Vector3.forward * 3f;
+                    yield return null;
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    Assert.AreEqual(total, group.Count);
+                    var blue = Capture();
+                    Assert.Greater(blue.b, blue.g + .2f);
+                    Assert.Greater(blue.b, blue.r + .2f);
+                    prop.transform.localPosition = Vector3.forward * 2f;
+                    yield return null;
+                    Assert.IsTrue(group.QueuedInFrame(Time.frameCount));
+                    Assert.AreEqual(total, group.Count);
+                    var red = Capture();
+                    Assert.Greater(red.r, red.g + .2f);
+                    Assert.Greater(red.r, red.b + .2f);
+                }
+                else Assert.Greater(paired.b, paired.r + .2f);
+                group.Limit = total - 1;
                 yield return null;
                 Assert.AreEqual(QuestScanGroupStatus.Capacity, group.Status);
                 Assert.IsFalse(WaitingRoom());

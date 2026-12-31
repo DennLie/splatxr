@@ -308,6 +308,8 @@ namespace SplatXR
         internal Vector2Int FocusedScanSize => scanPass?.FocusedSize ?? default;
         private QuestScanProbe scanProbe;
         internal QuestScanWarmup LastScanWarmup => scanPass?.Warmup ?? default;
+        internal bool HasAttachedWarmup(Camera view) => LastSubmission.InFrame(Time.frameCount) &&
+            scanPass?.HasAttachedWarmup(view, LastSubmission.FlightWarmup) == true;
         internal RenderTexture WarmupStamp => scanProbe?.Stamp;
 
         internal bool RequestScanWarmup(QuestFieldPattern pattern, bool shared,

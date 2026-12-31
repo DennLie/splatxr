@@ -71,7 +71,7 @@ scan that needs it. Return to ordinary rendering for portals, directional
 colour, a sphere shadow, radial hit effects, temporary coverage and other
 incompatible settings. Release the group before a [passage](Passages.md).
 
-## Keep the room visible while a pair waits
+## Keep the room visible while a group waits
 
 For two compatible scans, check `QuestScanGroup.SupportsPair(camera, room, prop)`
 before displaying the prop. After both renderers have updated, an isolated
@@ -80,6 +80,30 @@ frame if the group reports `Waiting`. The room keeps its own verified order
 and settings. The group count remains zero. Read the room submission for
 what was drawn. No second selection runs.
 
+With several movable scans, cache the same array for admission, binding
+and fallback. For two 24,000-entry props at 300,000 total, give the room
+252,000 entries. Wait for the room's accepted list to fit the smaller
+budget before binding, then enable both prop meshes. The example uses
+the prepared projection and maximum capacity from above.
+
+```csharp
+const int groupBudget = 300000;
+var props = new[] { first, second };
+if (QuestScanGroup.SupportsGroup(camera, room, props) &&
+    QuestScanGroup.TryCreate(room, maxTotal, out var group, props))
+{
+    group.Limit = groupBudget;
+    activeGroup = group;
+    firstMesh.enabled = secondMesh.enabled = true;
+}
+
+// In LateUpdate, after the room and both props have submitted their offers.
+if (activeGroup != null && activeGroup.Status == QuestScanGroupStatus.Waiting)
+    activeGroup.TryQueueWaitingRoomForGroup(camera, room, props);
+```
+
+All members must match their original binding and this frame's transforms.
+A waiting frame draws the room alone. No subset of the props is merged.
 Missing offers, a changed view or material, over-capacity and incompatible
 modes reject the request. A later change of camera can remove the queued
 command before rendering. Restore standalone room mode on a persistent
